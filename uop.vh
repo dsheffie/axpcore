@@ -174,6 +174,28 @@ typedef enum logic [7:0]
    CMOV_LIT, //alpha cmov literal form, single uop : cond(srcA) ? rvimm : srcB(old rc)
    LDQU, //ldq_u : quad load, ea low 3 bits cleared at the agu
    STQU,
+   /* alpha IEEE floating point.  fp registers are arch 32-63 in the
+    * same rename space as the integers (f31 = arch 63 reads zero). */
+   FPU, //pipelined fp op (alpha_fpu in the mul pipe) : imm[3:0] = FOP_*, imm[5:4] = rounding qualifier
+   FDIV, //iterative divide / sqrt (alpha_fdiv) : imm[1:0] = FDOP_*, imm[5:4] = rounding qualifier
+   FCMP, //cmpt{un,eq,lt,le} : imm[1:0] = 0 un 1 eq 2 lt 3 le, true = 2.0
+   FCPYS,
+   FCPYSN,
+   FCPYSE,
+   FCVTLQ,
+   FCVTQL,
+   ITOFS, //int reg<31:0> as an S memory single -> fp register format
+   FTOIS, //fp register -> S memory single, sign-extended into an int reg
+   MTFPCR,
+   MFFPCR,
+   LDS, //S memory single -> fp register format
+   STS, //fp register format -> S memory single
+   FBEQ,
+   FBNE,
+   FBLT,
+   FBGE,
+   FBLE,
+   FBGT,
    II //illegal instruction
    } opcode_t;
 
@@ -185,6 +207,8 @@ function logic uses_mul(opcode_t op);
      MULHU:
        x = 1'b1;
      MULW:
+       x = 1'b1;
+     FPU:
        x = 1'b1;
      default:
        x = 1'b0;

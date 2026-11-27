@@ -28,6 +28,7 @@ module predecode(pc, insn, pd);
 	    begin
 	       pd = (insn[25:21] == 5'd31) ? 'd3 /* j */ : 'd5 /* call */;
 	    end
+	  6'h31, 6'h32, 6'h33, 6'h35, 6'h36, 6'h37, /* fp cond branches */
 	  6'h38, 6'h39, 6'h3a, 6'h3b, 6'h3c, 6'h3d, 6'h3e, 6'h3f: /* cond branches */
 	    begin
 	       pd = 'd1;

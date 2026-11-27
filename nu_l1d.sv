@@ -1,6 +1,7 @@
 `include "machine.vh"
 `include "rob.vh"
 `include "uop.vh"
+`include "alpha_fp.vh"
 
 `ifdef VERILATOR
 import "DPI-C" function void pt_l1d_pass1_hit(input longint cycle,
@@ -493,7 +494,7 @@ module nu_l1d(clk,
       
       b = 	(r.op == MEM_SB || r.op == MEM_LBU);
       s = 	(r.op == MEM_SH || r.op == MEM_LHU);
-      w = 	(r.op == MEM_SW || r.op == MEM_LW );
+      w = 	(r.op == MEM_SW || r.op == MEM_LW || r.op == MEM_LDS);
       d	= 	(r.op == MEM_SD || r.op == MEM_LD );         
       t_m = b ? 16'h0001 :
 	    s ? 16'h0003 :
@@ -1036,7 +1037,7 @@ module nu_l1d(clk,
      end // always_ff
 
    /* ---- store-to-load forwarding (port 2) ----
-    * A plain load (LBU/LHU/LW/LD, within one line) forwards from the
+    * A plain load (LBU/LHU/LW/LD/LDS, within one line) forwards from the
     * youngest older MQ store to its PA line that overlaps it, when that store
     * writes every byte the load reads (r9999's rule; a byte-wise merge of
     * several stores cost ~5K LUTs more).  That store must be a plain aligned
@@ -1086,12 +1087,13 @@ module nu_l1d(clk,
 	t_fwd_rsp_data = (r_req2.op == MEM_LBU) ? {56'd0, t_fwd_shift[7:0]} :
 			 (r_req2.op == MEM_LHU) ? {48'd0, t_fwd_shift[15:0]} :
 			 (r_req2.op == MEM_LW) ? {{32{t_fwd_shift[31]}}, t_fwd_shift[31:0]} :
+			 (r_req2.op == MEM_LDS) ? fp_lds_expand(t_fwd_shift[31:0]) :
 			 t_fwd_shift;
 	t_fwd_wait = r_got_req2 & t_fwd_any & !t_fwd_bad &
 		     !r_req2.is_store & !r_req2.is_atomic & !r_req2.is_ll &
 		     !r_req2.spans_cacheline & !r_req2.unaligned &
 		     ((r_req2.op == MEM_LBU) | (r_req2.op == MEM_LHU) |
-		      (r_req2.op == MEM_LW) | (r_req2.op == MEM_LD));
+		      (r_req2.op == MEM_LW) | (r_req2.op == MEM_LD) | (r_req2.op == MEM_LDS));
 	t_fwd_ok = t_fwd_wait & !t_fwd_nodata;
      end // always_comb
 
@@ -1663,6 +1665,11 @@ module nu_l1d(clk,
 	       t_rsp_data2 = {{32{t_shift_2[31]}}, t_shift_2[31:0]};
 	       t_rsp_dst_valid2 = r_req2.dst_valid & t_hit_cache2;
 	    end
+	  MEM_LDS:
+	    begin
+	       t_rsp_data2 = fp_lds_expand(t_shift_2[31:0]);
+	       t_rsp_dst_valid2 = r_req2.dst_valid & t_hit_cache2;
+	    end
 	  MEM_LD:
 	    begin
 	       t_rsp_data2 = t_shift_2[63:0];
@@ -1811,6 +1818,11 @@ module nu_l1d(clk,
 	    begin
 	       t_rsp_data = {48'd0, t_shift[15:0]};	       
 	       t_rsp_dst_valid = r_req.dst_valid & t_hit_cache;	       
+	    end
+	  MEM_LDS:
+	    begin
+	       t_rsp_data = fp_lds_expand(t_shift[31:0]);
+	       t_rsp_dst_valid = r_req.dst_valid & t_hit_cache;
 	    end
 	  MEM_LW:
 	    begin

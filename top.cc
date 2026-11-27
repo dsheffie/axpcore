@@ -610,6 +610,30 @@ int check_insn_bytes(long long pc, int data) {
 
 static long long lrc = -1;
 
+/* RTL architectural FP registers (retire ptrs 32-63 = f0-f31); the
+ * integer side lives in s->gpr */
+static uint64_t g_rtl_fpr[32] = {0};
+static void rtl_write_arch(state_t *st, int ptr, uint64_t v) {
+  if(ptr < 32) {
+    st->gpr[ptr] = v;
+  }
+  else {
+    g_rtl_fpr[ptr - 32] = v;
+  }
+}
+static bool alpha_fpr_diverged(alpha_state_t *a, uint64_t pc, const char *port) {
+  bool d = false;
+  for(int i = 0; i < 31; i++) {
+    if(a->fpr[i] != g_rtl_fpr[i]) {
+      std::cout << "alpha reg f" << i << " mismatch" << port << " : rtl "
+		<< std::hex << g_rtl_fpr[i] << ", sim " << a->fpr[i]
+		<< " at pc " << pc << std::dec << "\n";
+      d = true;
+    }
+  }
+  return d;
+}
+
 /* HW_TOPDOWN counters (core.sv, core_l1d_l1i.sv): the main loop sweeps pmu_sel
  * over 0..31 and keeps the latest value of each, as a board would read them */
 static bool g_pmu_report = false;
@@ -630,7 +654,7 @@ static void pmu_report() {
 }
 static uint64_t record_insns_retired = 0;
 
-static int pl_regs[32] = {0};
+static int pl_regs[64] = {0};
 
 struct pt_ {
   static const uint64_t NI = (~0UL);
@@ -1131,7 +1155,7 @@ int main(int argc, char **argv) {
     
 
     if(tb->retire_reg_valid) {
-      s->gpr[tb->retire_reg_ptr] = tb->retire_reg_data;
+      rtl_write_arch(s, tb->retire_reg_ptr, tb->retire_reg_data);
       //if(tb->retire_reg_ptr == R_a0) {      
       //std::cout << std::hex << "insn with pc " << tb->retire_pc << " updates a0 \n"
       //<< std::dec;
@@ -1367,6 +1391,9 @@ int main(int argc, char **argv) {
 	      adiverged = true;
 	    }
 	  }
+	  if(alpha_fpr_diverged(ssa, tb->retire_pc, "")) {
+	    adiverged = true;
+	  }
 	}
 	if(adiverged) {
 	  incorrect = true;
@@ -1555,7 +1582,7 @@ int main(int argc, char **argv) {
     }
     
     if(tb->retire_reg_two_valid) {
-      s->gpr[tb->retire_reg_two_ptr] = tb->retire_reg_two_data;
+      rtl_write_arch(s, tb->retire_reg_two_ptr, tb->retire_reg_two_data);
       //if(tb->retire_reg_two_ptr == R_a0) {
       //std::cout << std::hex << "insn two with pc " << tb->retire_two_pc << " updates a0 \n"
       //<< std::dec;
@@ -1579,6 +1606,9 @@ int main(int argc, char **argv) {
 			<< " at pc " << tb->retire_two_pc << std::dec << "\n";
 	      bdiverged = true;
 	    }
+	  }
+	  if(alpha_fpr_diverged(ssa, tb->retire_two_pc, " (port b)")) {
+	    bdiverged = true;
 	  }
 	  if(bdiverged) {
 	    incorrect = true;

@@ -58,7 +58,7 @@ typedef struct packed {
    logic	is_crack_lo;
    logic [`LG_BPU_TBL_SZ-1:0] bpu_idx;
    
-   logic [4:0] ldst;
+   logic [5:0] ldst;
    logic [(`LG_PRF_ENTRIES-1):0] pdst;
    logic [(`LG_PRF_ENTRIES-1):0] old_pdst;
 
@@ -131,6 +131,7 @@ typedef struct packed {
 typedef struct packed {
    logic [`LG_ROB_ENTRIES-1:0] rob_ptr;
    logic [`LG_PRF_ENTRIES-1:0] src_ptr;
+   logic 		       is_sts; /* alpha sts : narrow the data to S memory format */
 `ifdef ENABLE_CYCLE_ACCOUNTING
    logic [63:0] 	    fetch_cycle;
    logic [63:0]		    pc;

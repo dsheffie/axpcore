@@ -1,5 +1,6 @@
 `include "uop.vh"
 `include "rob.vh"
+`include "alpha_fp.vh"
 
 `ifdef VERILATOR
 import "DPI-C" function void pt_sched(input longint cycle,
@@ -376,6 +377,12 @@ module exec(clk,
    wire [63:0] w_shifter_out;
 
    logic	       t_start_mul,t_is_mulw,t_signed_mul;
+   /* floating point : t_is_fp marks an FPU op in the mul pipe, t_start_fdiv
+    * starts the iterative divider; FPCR (only <59:58>, the dynamic rounding
+    * mode, affects results) is written by the serializing mt_fpcr */
+   logic	       t_is_fp, t_start_fdiv, t_wr_fpcr;
+   logic [63:0]	       r_fpcr;
+   wire		       w_fdiv_free;
    
    logic	       t_is_clzw_ctzw_cpopw;
    
@@ -404,6 +411,11 @@ module exec(clk,
    uop_t t_uq_even_wdata, t_uq_odd_wdata;
    uop_t t_uq_even_rdata, t_uq_odd_rdata;
    uop_t uq, uq2, int_uop, int_uop2;
+   /* rounding : the qualifier in imm[5:4] (0 chopped 1 minus 2 normal
+    * 3 dynamic); dynamic takes FPCR<59:58> (0 chopped 1 minus 2 normal
+    * 3 plus), so both use the alpha_fpu rm encoding */
+   wire [1:0]	       w_fp_rm = (int_uop.imm[5:4] == 2'd3) ? r_fpcr[59:58] : int_uop.imm[5:4];
+   wire [31:0]	       w_ftois = fp_sts_narrow(t_srcA);
    /* wide fields of int_uop/int_uop2, read from the ROB-indexed table (below) */
    logic [`M_WIDTH-1:0]  r_int_pc, r_int_rvimm, r_int2_pc, r_int2_rvimm;
    logic [`M_WIDTH-17:0] r_int_jmp_imm, r_int2_jmp_imm;
@@ -671,8 +683,10 @@ module exec(clk,
      begin
 	t_dq0.rob_ptr = uq_uop.rob_ptr;	
 	t_dq0.src_ptr = uq_uop.srcB;
+	t_dq0.is_sts = (uq_uop.op == STS);
 	t_dq1.rob_ptr = uq_uop_two.rob_ptr;
 	t_dq1.src_ptr = uq_uop_two.srcB;
+	t_dq1.is_sts = (uq_uop_two.op == STS);
 `ifdef ENABLE_CYCLE_ACCOUNTING
 	t_dq0.fetch_cycle = uq_uop.fetch_cycle;
 	t_dq1.fetch_cycle = uq_uop_two.fetch_cycle;
@@ -909,6 +923,11 @@ module exec(clk,
 	  begin
 	     n_wb_bitvec[`MUL_LAT] = 1'b1;
 	  end
+	if(t_start_fdiv&r_start_int)
+	  begin
+	     /* the divider answers FDIV_LAT cycles after it starts */
+	     n_wb_bitvec[`FDIV_LAT-1] = 1'b1;
+	  end
      end // always_comb
 
    
@@ -958,47 +977,77 @@ module exec(clk,
    logic			     r_int_pred;
    /* alpha cmov condition codes, from decode's imm[2:0] :
     * 0=eq 1=ne 2=lt 3=ge 4=le 5=gt 6=lbs 7=lbc */
-   function logic alpha_cmov_cond(logic [2:0] c, logic [63:0] v);
+   function logic alpha_cmov_cond(logic [3:0] c, logic [63:0] v);
       logic x;
+      x = 1'b0;
       case(c)
-	3'd0:
+	/* fcmov (fp register as a T value, the ISS's predicates) */
+	4'd8:
+	  begin
+	     x = fp_fcmoveq(v);
+	  end
+	4'd9:
+	  begin
+	     x = !fp_fcmoveq(v);
+	  end
+	4'd10:
+	  begin
+	     x = fp_fcmovlt(v);
+	  end
+	4'd11:
+	  begin
+	     x = !fp_fcmovlt(v);
+	  end
+	4'd12:
+	  begin
+	     x = fp_fcmovle(v);
+	  end
+	4'd13:
+	  begin
+	     x = !fp_fcmovle(v);
+	  end
+	4'd0:
 	  begin
 	     x = (v == 'd0);
 	  end
-	3'd1:
+	4'd1:
 	  begin
 	     x = (v != 'd0);
 	  end
-	3'd2:
+	4'd2:
 	  begin
 	     x = v[63];
 	  end
-	3'd3:
+	4'd3:
 	  begin
 	     x = !v[63];
 	  end
-	3'd4:
+	4'd4:
 	  begin
 	     x = v[63] | (v == 'd0);
 	  end
-	3'd5:
+	4'd5:
 	  begin
 	     x = !v[63] & (v != 'd0);
 	  end
-	3'd6:
+	4'd6:
 	  begin
 	     x = v[0];
 	  end
-	3'd7:
+	4'd7:
 	  begin
 	     x = !v[0];
+	  end
+	default:
+	  begin
+	     x = 1'b0;
 	  end
       endcase // case (c)
       return x;
    endfunction // alpha_cmov_cond
 
    wire	w_int_uop_is_cmov_lo = (int_uop.op == CMOV_LO);
-   wire	w_cmov_pred = alpha_cmov_cond(int_uop.imm[2:0], t_srcA);
+   wire	w_cmov_pred = alpha_cmov_cond(int_uop.imm[3:0], t_srcA);
    wire	w_cmov_hi_pred = r_fwd_int_srcA ? r_int_pred :
 	r_cmov_pred[int_uop.srcA[`LG_PRF_ENTRIES-2:0]];
 
@@ -1298,7 +1347,9 @@ module exec(clk,
 									 );
 		
 		t_alu_entry_rdy[i] = r_alu_sched_valid[i] &&
-				     (uses_mul(r_alu_sched_uops[i].op) ?  !r_wb_bitvec[`MUL_LAT+2] : !r_wb_bitvec[1])
+				     ((r_alu_sched_uops[i].op == FDIV) ? (!r_wb_bitvec[`FDIV_LAT+1] & w_fdiv_free &
+									  !(r_start_int & (int_uop.op == FDIV))) :
+				      uses_mul(r_alu_sched_uops[i].op) ?  !r_wb_bitvec[`MUL_LAT+2] : !r_wb_bitvec[1])
 				     ? (
 					(t_alu_srcA_match[i] |r_alu_srcA_rdy[i]) & 
 					(t_alu_srcB_match[i] |r_alu_srcB_rdy[i]) 
@@ -1578,6 +1629,48 @@ module exec(clk,
 	  BGTZ:
 	    begin
 	       t_take_br2 = !t_srcA_2[63] & (t_srcA_2 != 'd0);
+	       t_mispred_br2 = int_uop2.br_pred != t_take_br2;
+	       t_pc_2 = t_take_br2 ? r_int2_rvimm : w_pc2_4;
+	       t_alu_valid2 = 1'b1;
+	    end
+	  FBEQ:
+	    begin
+	       t_take_br2 = fp_is_zero(t_srcA_2);
+	       t_mispred_br2 = int_uop2.br_pred != t_take_br2;
+	       t_pc_2 = t_take_br2 ? r_int2_rvimm : w_pc2_4;
+	       t_alu_valid2 = 1'b1;
+	    end
+	  FBNE:
+	    begin
+	       t_take_br2 = !fp_is_zero(t_srcA_2);
+	       t_mispred_br2 = int_uop2.br_pred != t_take_br2;
+	       t_pc_2 = t_take_br2 ? r_int2_rvimm : w_pc2_4;
+	       t_alu_valid2 = 1'b1;
+	    end
+	  FBLT:
+	    begin
+	       t_take_br2 = t_srcA_2[63] & !fp_is_zero(t_srcA_2);
+	       t_mispred_br2 = int_uop2.br_pred != t_take_br2;
+	       t_pc_2 = t_take_br2 ? r_int2_rvimm : w_pc2_4;
+	       t_alu_valid2 = 1'b1;
+	    end
+	  FBLE:
+	    begin
+	       t_take_br2 = t_srcA_2[63] | fp_is_zero(t_srcA_2);
+	       t_mispred_br2 = int_uop2.br_pred != t_take_br2;
+	       t_pc_2 = t_take_br2 ? r_int2_rvimm : w_pc2_4;
+	       t_alu_valid2 = 1'b1;
+	    end
+	  FBGE:
+	    begin
+	       t_take_br2 = !t_srcA_2[63] | fp_is_zero(t_srcA_2);
+	       t_mispred_br2 = int_uop2.br_pred != t_take_br2;
+	       t_pc_2 = t_take_br2 ? r_int2_rvimm : w_pc2_4;
+	       t_alu_valid2 = 1'b1;
+	    end
+	  FBGT:
+	    begin
+	       t_take_br2 = !t_srcA_2[63] & !fp_is_zero(t_srcA_2);
 	       t_mispred_br2 = int_uop2.br_pred != t_take_br2;
 	       t_pc_2 = t_take_br2 ? r_int2_rvimm : w_pc2_4;
 	       t_alu_valid2 = 1'b1;
@@ -1886,6 +1979,18 @@ module exec(clk,
 	  end
      end
    
+   always_ff@(posedge clk)
+     begin
+	if(reset)
+	  begin
+	     r_fpcr <= 64'd0;
+	  end
+	else if(t_wr_fpcr)
+	  begin
+	     r_fpcr <= t_srcA;
+	  end
+     end // always_ff
+
    mul m
      (
       .clk(clk), 
@@ -1894,6 +1999,11 @@ module exec(clk,
       .is_high(int_uop.op == MULHU),
       .go(t_start_mul&r_start_int),
       .is_mulw(t_is_mulw),
+      .is_fp(t_is_fp),
+      .fp_op(int_uop.imm[3:0]),
+      .fp_rm(w_fp_rm),
+      .go_fdiv(t_start_fdiv&r_start_int),
+      .fdiv_free(w_fdiv_free),
       .src_A(t_srcA),
       .src_B(w_opB),
       .rob_ptr_in(int_uop.rob_ptr),
@@ -1914,7 +2024,7 @@ module exec(clk,
 `endif
    
 	       
-   assign divide_ready = 1'b1;
+   assign divide_ready = w_fdiv_free;
    
    mem_req_t r_mem_req,n_mem_req;
    logic [1:0] n_mem_st, r_mem_st;
@@ -2151,6 +2261,9 @@ module exec(clk,
 	t_start_mul = 1'b0;
 	t_signed_mul = 1'b0;
 	t_is_mulw = 1'b0;
+	t_is_fp = 1'b0;
+	t_start_fdiv = 1'b0;
+	t_wr_fpcr = 1'b0;
 	
 	case(int_uop.op)
 	  //riscv
@@ -2271,7 +2384,7 @@ module exec(clk,
 	  CMOV_LIT:
 	    begin
 	       /* alpha literal-form cmov, single uop : srcB is old rc */
-	       t_result = alpha_cmov_cond(int_uop.imm[2:0], t_srcA) ? r_int_rvimm : t_srcB;
+	       t_result = alpha_cmov_cond(int_uop.imm[3:0], t_srcA) ? r_int_rvimm : t_srcB;
 	       t_wr_int_prf = 1'b1;
 	       t_alu_valid = 1'b1;
 	    end
@@ -2315,6 +2428,124 @@ module exec(clk,
 	       t_take_br = !t_srcA[63] & (t_srcA != 'd0);
 	       t_mispred_br = int_uop.br_pred != t_take_br;
 	       t_pc = t_take_br ? r_int_rvimm : w_pc4;
+	       t_alu_valid = 1'b1;
+	    end
+	  FBEQ:
+	    begin
+	       t_take_br = fp_is_zero(t_srcA);
+	       t_mispred_br = int_uop.br_pred != t_take_br;
+	       t_pc = t_take_br ? r_int_rvimm : w_pc4;
+	       t_alu_valid = 1'b1;
+	    end
+	  FBNE:
+	    begin
+	       t_take_br = !fp_is_zero(t_srcA);
+	       t_mispred_br = int_uop.br_pred != t_take_br;
+	       t_pc = t_take_br ? r_int_rvimm : w_pc4;
+	       t_alu_valid = 1'b1;
+	    end
+	  FBLT:
+	    begin
+	       t_take_br = t_srcA[63] & !fp_is_zero(t_srcA);
+	       t_mispred_br = int_uop.br_pred != t_take_br;
+	       t_pc = t_take_br ? r_int_rvimm : w_pc4;
+	       t_alu_valid = 1'b1;
+	    end
+	  FBLE:
+	    begin
+	       t_take_br = t_srcA[63] | fp_is_zero(t_srcA);
+	       t_mispred_br = int_uop.br_pred != t_take_br;
+	       t_pc = t_take_br ? r_int_rvimm : w_pc4;
+	       t_alu_valid = 1'b1;
+	    end
+	  FBGE:
+	    begin
+	       t_take_br = !t_srcA[63] | fp_is_zero(t_srcA);
+	       t_mispred_br = int_uop.br_pred != t_take_br;
+	       t_pc = t_take_br ? r_int_rvimm : w_pc4;
+	       t_alu_valid = 1'b1;
+	    end
+	  FBGT:
+	    begin
+	       t_take_br = !t_srcA[63] & !fp_is_zero(t_srcA);
+	       t_mispred_br = int_uop.br_pred != t_take_br;
+	       t_pc = t_take_br ? r_int_rvimm : w_pc4;
+	       t_alu_valid = 1'b1;
+	    end
+	  FPU:
+	    begin
+	       /* pipelined fp op : rides the multiplier's pipe and writeback slot */
+	       t_is_fp = 1'b1;
+	       t_start_mul = r_start_int&!ds_done;
+	    end
+	  FDIV:
+	    begin
+	       t_start_fdiv = r_start_int&!ds_done;
+	    end
+	  FCMP:
+	    begin
+	       t_result = ((int_uop.imm[1:0] == 2'd0) ? fp_cmp_un(t_srcA, t_srcB) :
+			   (int_uop.imm[1:0] == 2'd1) ? fp_cmp_eq(t_srcA, t_srcB) :
+			   (int_uop.imm[1:0] == 2'd2) ? fp_cmp_lt(t_srcA, t_srcB) :
+			   fp_cmp_le(t_srcA, t_srcB)) ? 64'h4000000000000000 : 64'd0;
+	       t_wr_int_prf = 1'b1;
+	       t_alu_valid = 1'b1;
+	    end
+	  FCPYS:
+	    begin
+	       t_result = {t_srcA[63], t_srcB[62:0]};
+	       t_wr_int_prf = 1'b1;
+	       t_alu_valid = 1'b1;
+	    end
+	  FCPYSN:
+	    begin
+	       t_result = {!t_srcA[63], t_srcB[62:0]};
+	       t_wr_int_prf = 1'b1;
+	       t_alu_valid = 1'b1;
+	    end
+	  FCPYSE:
+	    begin
+	       t_result = {t_srcA[63:52], t_srcB[51:0]};
+	       t_wr_int_prf = 1'b1;
+	       t_alu_valid = 1'b1;
+	    end
+	  FCVTLQ:
+	    begin
+	       /* longword in the <63:62>,<58:29> register layout -> quadword */
+	       t_result = {{32{t_srcB[63]}}, t_srcB[63:62], t_srcB[58:29]};
+	       t_wr_int_prf = 1'b1;
+	       t_alu_valid = 1'b1;
+	    end
+	  FCVTQL:
+	    begin
+	       t_result = {t_srcB[31:30], 3'd0, t_srcB[29:0], 29'd0};
+	       t_wr_int_prf = 1'b1;
+	       t_alu_valid = 1'b1;
+	    end
+	  ITOFS:
+	    begin
+	       t_result = fp_lds_expand(t_srcA[31:0]);
+	       t_wr_int_prf = 1'b1;
+	       t_alu_valid = 1'b1;
+	    end
+	  FTOIS:
+	    begin
+	       t_result = {{32{w_ftois[31]}}, w_ftois};
+	       t_wr_int_prf = 1'b1;
+	       t_alu_valid = 1'b1;
+	    end
+	  MTFPCR:
+	    begin
+	       /* serializing : runs alone at the head, so later dynamic-rounding
+		* ops all see the new value */
+	       t_wr_fpcr = r_start_int;
+	       t_alu_valid = 1'b1;
+	       t_pc = w_pc4;
+	    end
+	  MFFPCR:
+	    begin
+	       t_result = r_fpcr;
+	       t_wr_int_prf = 1'b1;
 	       t_alu_valid = 1'b1;
 	    end
 	  BLBC:
@@ -3220,7 +3451,7 @@ module exec(clk,
    always_comb
      begin
 	t_core_store_data.rob_ptr = mem_dq.rob_ptr;
-	t_core_store_data.data = t_mem_srcB;
+	t_core_store_data.data = mem_dq.is_sts ? {32'd0, fp_sts_narrow(t_mem_srcB)} : t_mem_srcB;
 `ifdef ENABLE_CYCLE_ACCOUNTING
 	t_core_store_data.fetch_cycle = mem_dq.fetch_cycle;
 `endif
@@ -3599,6 +3830,24 @@ module exec(clk,
 	       t_mem_tail.spans_cacheline = w_bad_32b_addr;
 	       t_mem_tail.unaligned = |w_agu_addr[1:0];
 	    end // case: LW
+	  LDS:
+	    begin
+	       t_mem_tail.is_load = 1'b1;
+	       t_mem_tail.op = w_bad_32b_addr ? MEM_NOP : MEM_LDS;
+	       t_mem_tail.dst_valid = mem_uop.dst_valid;
+	       t_mem_tail.spans_cacheline = w_bad_32b_addr;
+	       t_mem_tail.unaligned = |w_agu_addr[1:0];
+	    end
+	  STS:
+	    begin
+	       /* the store data is narrowed to S memory format in the
+		* store-data path (dq_t.is_sts) */
+	       t_mem_tail.op = w_bad_32b_addr ? MEM_NOP : MEM_SW;
+	       t_mem_tail.is_store = ~w_bad_32b_addr;
+	       t_mem_tail.dst_valid = 1'b0;
+	       t_mem_tail.spans_cacheline = w_bad_32b_addr;
+	       t_mem_tail.unaligned = |w_agu_addr[1:0];
+	    end
 	  LD:
 	    begin
 	       t_mem_tail.is_load = 1'b1;

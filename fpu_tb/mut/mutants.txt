@@ -1,0 +1,13 @@
+round ties-away D@(t_rb_d & (t_sb_d | m_in[11]))@t_rb_d
+round ties-away S@(t_rb_s & (t_sb_s | m_in[40]))@t_rb_s
+norm rs sticky misses one bit@9'(W - 64)@9'(W - 65)
+norm left cap@t_sh = (t_diff < {6'd0, t_lz}) ? t_diff[7:0] : t_lz;@t_sh = t_lz;
+add align sticky dropped@t_al[127:64] | {63'd0, |t_al[63:0]}@t_al[127:64]
+cvttq rb index@t_q_sig[6'(r_s1_q_sh - 7'd1)]@t_q_sig[6'(r_s1_q_sh)]
+cvttq ovf bound@(t_eb >= 11'd1086)@(t_eb >= 11'd1087)
+S NaN mask@t_spec_val[28:0] = 29'd0;@t_spec_val[0] = 1'b0;
+S emin@t_emin = is_s ? 14'd897 : 14'd1;@t_emin = is_s ? 14'd898 : 14'd1;
+zero sign rule@(rm == FRM_MINUS) : t_sa@1'b0 : t_sa
+ovf max-finite S@{sign, 8'hfe, {23{1'b1}}}@{sign, 8'hff, 23'd0}
+div rem sticky@.m_in({r_q, r_rem != 60'd0, 9'd0})@.m_in({r_q, 1'b0, 9'd0})
+sqrt odd exponent@n_rad = t_u[0] ? {t_mb, 59'd0} : {1'b0, t_mb, 58'd0};@n_rad = {1'b0, t_mb, 58'd0};

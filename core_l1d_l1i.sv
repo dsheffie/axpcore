@@ -162,10 +162,10 @@ module
    output logic					 iq_one_valid;
    output logic					 iq_none_valid;
    output logic					 in_branch_recovery;
-   output logic [4:0] 			  retire_reg_ptr;
+   output logic [5:0] 			  retire_reg_ptr;
    output logic [`M_WIDTH-1:0] 		  retire_reg_data;
    output logic 			  retire_reg_valid;
-   output logic [4:0]			  retire_reg_two_ptr;
+   output logic [5:0]			  retire_reg_two_ptr;
    output logic [`M_WIDTH-1:0] 		  retire_reg_two_data;
    output logic 			  retire_reg_two_valid;
    output logic 			  retire_valid;

@@ -237,11 +237,11 @@ module core(clk,
    input logic 	 core_mem_rsp_valid;
 
    		
-   output logic [4:0] 			  retire_reg_ptr;
+   output logic [5:0] 			  retire_reg_ptr;
    output logic [`M_WIDTH-1:0] 		  retire_reg_data;
    output logic 			  retire_reg_valid;
 
-   output logic [4:0] 			  retire_reg_two_ptr;
+   output logic [5:0] 			  retire_reg_two_ptr;
    output logic [`M_WIDTH-1:0] 		  retire_reg_two_data;
    output logic 			  retire_reg_two_valid;
 
@@ -372,8 +372,9 @@ module core(clk,
    
    logic [63:0]			   r_rsb [(1<<`LG_RET_STACK_ENTRIES)-1:0];
    
-   logic [`LG_PRF_ENTRIES-1:0] r_alloc_rat[31:0];
-   logic [`LG_PRF_ENTRIES-1:0] r_retire_rat[31:0];
+   /* arch registers: 0-31 integer r0-r31, 32-63 floating f0-f31 */
+   logic [`LG_PRF_ENTRIES-1:0] r_alloc_rat[63:0];
+   logic [`LG_PRF_ENTRIES-1:0] r_retire_rat[63:0];
 
    logic [N_ROB_ENTRIES-1:0] 	    uq_wait, mq_wait;
    
@@ -901,7 +902,7 @@ module core(clk,
    			       t_rob_head.complete_cycle,
    			       r_cycle,
 			       t_mrob_head.valid_dst ? 32'd1 : 32'd0,
-			       {27'd0, t_mrob_head.ldst},
+			       {26'd0, t_mrob_head.ldst},
 			       {{(64-`M_WIDTH){1'b0}},t_rob_head.data},
 			       t_rob_head.faulted ? 32'd1 : 32'd0,
 			       t_rob_head.faulted ? 32'd1 : 32'd0,
@@ -923,7 +924,7 @@ module core(clk,
    			       t_rob_next_head.complete_cycle,
    			       r_cycle,
 			       t_mrob_next_head.valid_dst ? 32'd1 : 32'd0,
-			       {27'd0, t_mrob_next_head.ldst},
+			       {26'd0, t_mrob_next_head.ldst},
 			       {{(64-`M_WIDTH){1'b0}},t_rob_next_head.data},		   
 			       t_rob_next_head.faulted ? 32'd1 : 32'd0,			       
 			       32'd0,
@@ -1480,12 +1481,12 @@ module core(clk,
      end // always_ff@ (posedge clk)
 
 
-   wire [`LG_PRF_ENTRIES-1:0] w_rn_srcA_1 = r_alloc_rat[t_uop.srcA[4:0]];
-   wire [`LG_PRF_ENTRIES-1:0] w_rn_srcB_1 = r_alloc_rat[t_uop.srcB[4:0]];
-   wire [`LG_PRF_ENTRIES-1:0] w_rn_srcA_2_ = r_alloc_rat[t_uop2.srcA[4:0]];
-   wire [`LG_PRF_ENTRIES-1:0] w_rn_srcB_2_ = r_alloc_rat[t_uop2.srcB[4:0]];
-   wire 		      w_srcA_match = t_uop.dst_valid & (t_uop2.srcA[4:0] == t_uop.dst[4:0]);
-   wire 		      w_srcB_match = t_uop.dst_valid & (t_uop2.srcB[4:0] == t_uop.dst[4:0]);
+   wire [`LG_PRF_ENTRIES-1:0] w_rn_srcA_1 = r_alloc_rat[t_uop.srcA[5:0]];
+   wire [`LG_PRF_ENTRIES-1:0] w_rn_srcB_1 = r_alloc_rat[t_uop.srcB[5:0]];
+   wire [`LG_PRF_ENTRIES-1:0] w_rn_srcA_2_ = r_alloc_rat[t_uop2.srcA[5:0]];
+   wire [`LG_PRF_ENTRIES-1:0] w_rn_srcB_2_ = r_alloc_rat[t_uop2.srcB[5:0]];
+   wire 		      w_srcA_match = t_uop.dst_valid & (t_uop2.srcA[5:0] == t_uop.dst[5:0]);
+   wire 		      w_srcB_match = t_uop.dst_valid & (t_uop2.srcB[5:0] == t_uop.dst[5:0]);
    wire [`LG_PRF_ENTRIES-1:0] w_rn_srcA_2 = w_srcA_match ? n_prf_entry : w_rn_srcA_2_;
    wire [`LG_PRF_ENTRIES-1:0] w_rn_srcB_2 = w_srcB_match ? n_prf_entry : w_rn_srcB_2_;
    
@@ -1495,15 +1496,16 @@ module core(clk,
      begin
 	if(reset)
 	  begin
-	     for(logic [`LG_PRF_ENTRIES-1:0] i_rat = 'd0; i_rat < 'd32; i_rat = i_rat + 'd1)
+	     for(logic [`LG_PRF_ENTRIES-1:0] i_rat = 'd0; i_rat < 'd64; i_rat = i_rat + 'd1)
 	       begin
 		  /* the register file hardwires reads of phys 0 to
-		   * zero.  alpha's zero register is r31, so map
-		   * r31 -> phys 0 (never renamed, never freed) and
-		   * r0 -> phys 31 (renames normally).  without this
-		   * swap phys 0 eventually gets freed, reallocated,
-		   * and reads back 0 - found by csmith */
-		  r_alloc_rat[i_rat[4:0]] <= (i_rat == 'd31) ? 'd0 :
+		   * zero.  alpha's zero registers are r31 and f31
+		   * (arch 63), so map both to phys 0 (never renamed,
+		   * never freed) and r0 -> phys 31 (renames normally).
+		   * without this swap phys 0 eventually gets freed,
+		   * reallocated, and reads back 0 - found by csmith.
+		   * phys 63 starts free. */
+		  r_alloc_rat[i_rat[5:0]] <= ((i_rat == 'd31) | (i_rat == 'd63)) ? 'd0 :
 					     (i_rat == 'd0) ? 'd31 : i_rat;
 	       end
 	  end
@@ -1515,12 +1517,12 @@ module core(clk,
 	  begin
 	     if(t_alloc && t_uop.dst_valid)
 	       begin
-		  r_alloc_rat[t_uop.dst[4:0]] <= n_prf_entry;
+		  r_alloc_rat[t_uop.dst[5:0]] <= n_prf_entry;
 		  //$display("dest reg %x for pc %x", t_uop.pc, n_prf_entry);
 	       end
 	     if(t_alloc_two &&t_uop2.dst_valid)
 	       begin
-		  r_alloc_rat[t_uop2.dst[4:0]] <= n_prf_entry2;
+		  r_alloc_rat[t_uop2.dst[5:0]] <= n_prf_entry2;
 		  //$display("dest reg %x for pc %x", t_uop2.pc, n_prf_entry2);
 	       end	     
 	  end
@@ -1531,9 +1533,9 @@ module core(clk,
      begin
 	if(reset)
 	  begin
-	     for(logic [`LG_PRF_ENTRIES-1:0] i_rat = 'd0; i_rat < 'd32; i_rat = i_rat + 'd1)
+	     for(logic [`LG_PRF_ENTRIES-1:0] i_rat = 'd0; i_rat < 'd64; i_rat = i_rat + 'd1)
 	       begin
-		  r_retire_rat[i_rat[4:0]] <= (i_rat == 'd31) ? 'd0 :
+		  r_retire_rat[i_rat[5:0]] <= ((i_rat == 'd31) | (i_rat == 'd63)) ? 'd0 :
 					      (i_rat == 'd0) ? 'd31 : i_rat;
 	       end
 	  end
@@ -1907,9 +1909,9 @@ module core(clk,
 	t_mrob_tail.bpu_idx = t_alloc_uop.bpu_idx;
 	
 	t_mrob_tail.valid_dst = t_uop.dst_valid & t_alloc;
-	t_mrob_tail.ldst = t_uop.dst_valid ? t_uop.dst[4:0] : 'd0;
+	t_mrob_tail.ldst = t_uop.dst_valid ? t_uop.dst[5:0] : 'd0;
 	t_mrob_tail.pdst = t_uop.dst_valid ? n_prf_entry : 'd0;
-	t_mrob_tail.old_pdst = t_uop.dst_valid ? r_alloc_rat[t_uop.dst[4:0]] : 'd0;
+	t_mrob_tail.old_pdst = t_uop.dst_valid ? r_alloc_rat[t_uop.dst[5:0]] : 'd0;
 
 	
 	t_mrob_next_tail.pc = t_alloc_uop2.pc;
@@ -1921,9 +1923,9 @@ module core(clk,
 	t_mrob_next_tail.is_crack_lo = (t_alloc_uop2.op == CMOV_LO);
 	t_mrob_next_tail.bpu_idx = t_alloc_uop2.bpu_idx;
 	t_mrob_next_tail.valid_dst = t_uop2.dst_valid;
-	t_mrob_next_tail.ldst = t_uop2.dst[4:0];
+	t_mrob_next_tail.ldst = t_uop2.dst[5:0];
 	t_mrob_next_tail.pdst = n_prf_entry2;
-	t_mrob_next_tail.old_pdst = (t_uop.dst_valid & (t_uop.dst == t_uop2.dst)) ? t_mrob_tail.pdst : r_alloc_rat[t_uop2.dst[4:0]];
+	t_mrob_next_tail.old_pdst = (t_uop.dst_valid & (t_uop.dst == t_uop2.dst)) ? t_mrob_tail.pdst : r_alloc_rat[t_uop2.dst[5:0]];
      end
 
    
@@ -2232,8 +2234,8 @@ module core(clk,
 	  begin
 	     for(integer i = 0; i < N_PRF_ENTRIES; i = i + 1)
 	       begin
-		  r_prf_free[i] <= (i < 32) ? 1'b0 : 1'b1;
-		  r_retire_prf_free[i] <= (i < 32) ? 1'b0 : 1'b1;
+		  r_prf_free[i] <= (i < 63) ? 1'b0 : 1'b1;
+		  r_retire_prf_free[i] <= (i < 63) ? 1'b0 : 1'b1;
 	       end
 	  end
 	else

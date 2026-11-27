@@ -396,9 +396,15 @@ void execAlpha(alpha_state_t *s) {
       s->fpr[31] = 0;
       break;
     case 0x26: /* sts : register format -> S memory single (narrow) */
+      if(s->log_store) {
+	s->log_store(pc, s->gpr[m.m.rb] + sext16(m.m.disp), sf_reg_to_s(s->fpr[m.m.ra]).v);
+      }
       s->store32(s->gpr[m.m.rb] + sext16(m.m.disp), sf_reg_to_s(s->fpr[m.m.ra]).v);
       break;
     case 0x27: /* stt */
+      if(s->log_store) {
+	s->log_store(pc, s->gpr[m.m.rb] + sext16(m.m.disp), s->fpr[m.m.ra]);
+      }
       s->store64(s->gpr[m.m.rb] + sext16(m.m.disp), s->fpr[m.m.ra]);
       break;
 

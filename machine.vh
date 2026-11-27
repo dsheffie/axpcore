@@ -54,7 +54,9 @@
 //page size
 `define LG_PG_SZ 12
 
-`define LG_PRF_ENTRIES 7
+/* 8: 64 arch registers (r0-r31, f0-f31), each of the 128 rename names
+ * has an ALU-bank and a MEM-bank copy */
+`define LG_PRF_ENTRIES 8
 
 //queue between decode and alloc
 `define LG_DQ_ENTRIES 2
@@ -87,7 +89,12 @@
 
 `define MUL_LAT 3
 
-`define MAX_LAT (`MUL_LAT+3)
+/* alpha_fdiv (iterative fp divide / sqrt) answers FDIV_LAT cycles after it
+ * starts, on the multiplier's writeback port; the writeback-slot vector
+ * reaches that far */
+`define FDIV_LAT 60
+
+`define MAX_LAT (`FDIV_LAT+2)
 
 
 // l1 cacheline length (in bytes)
@@ -119,6 +126,7 @@
 
 typedef enum logic [4:0] {
    MEM_LBU = 'd1,
+   MEM_LDS = 'd2,   /* alpha lds : 32-bit load, S memory format expanded to fp register format */
    MEM_LHU = 'd3,
    MEM_LW  = 'd4,
    MEM_SB  = 'd5,

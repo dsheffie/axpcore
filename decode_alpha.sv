@@ -65,6 +65,17 @@ module decode_alpha(
    wire		w_ra_is_z = (insn[25:21] == 5'd31);
    wire		w_rc_is_z = (insn[4:0] == 5'd31);
 
+   /* fp registers are arch 32-63 (f31 = arch 63, the fp zero) */
+   localparam FZP = (`LG_PRF_ENTRIES-6);
+   wire [`LG_PRF_ENTRIES-1:0] fa = {{FZP{1'b0}}, 1'b1, insn[25:21]};
+   wire [`LG_PRF_ENTRIES-1:0] fb = {{FZP{1'b0}}, 1'b1, insn[20:16]};
+   wire [`LG_PRF_ENTRIES-1:0] fc = {{FZP{1'b0}}, 1'b1, insn[4:0]};
+   /* fp operate : 11-bit function, low 6 bits pick the op, <7:6> the
+    * rounding qualifier (0 chopped 1 minus 2 normal 3 dynamic) */
+   wire [10:0]	w_ffunc = insn[15:5];
+   wire [5:0]	w_ffn = insn[10:5];
+   wire [1:0]	w_frq = insn[12:11];
+
    wire [6:0]	w_func = insn[11:5];
    wire		w_is_lit = insn[12];
    wire [7:0]	w_lit = insn[20:13];
@@ -653,6 +664,228 @@ module decode_alpha(
 		    uop.is_int = 1'b1;
 		 end
 	    end // case: 6'h13
+	  6'h14: /* ITFP : int -> fp moves (FIX) + sqrt */
+	    begin
+	       uop.dst = fc;
+	       uop.dst_valid = !w_rc_is_z;
+	       uop.is_int = 1'b1;
+	       case(w_ffn)
+		 6'h04: /* itofs : Ra<31:0> as an S memory single */
+		   begin
+		      uop.op = ITOFS;
+		      uop.srcA = ra;
+		      uop.srcA_valid = 1'b1;
+		   end
+		 6'h24: /* itoft : Ra raw */
+		   begin
+		      uop.op = ADDI;
+		      uop.srcA = ra;
+		      uop.srcA_valid = 1'b1;
+		      uop.rvimm = 'd0;
+		   end
+		 6'h0b: /* sqrts */
+		   begin
+		      uop.op = FDIV;
+		      uop.imm = {10'd0, w_frq, 4'd3};
+		      uop.srcB = fb;
+		      uop.srcB_valid = 1'b1;
+		   end
+		 6'h2b: /* sqrtt */
+		   begin
+		      uop.op = FDIV;
+		      uop.imm = {10'd0, w_frq, 4'd2};
+		      uop.srcB = fb;
+		      uop.srcB_valid = 1'b1;
+		   end
+		 default:
+		   begin
+		      uop.op = II;
+		   end
+	       endcase // case (w_ffn)
+	       if(w_rc_is_z && (uop.op != II))
+		 begin
+		    uop.op = NOP;
+		    uop.is_int = 1'b1;
+		 end
+	    end // case: 6'h14
+	  6'h16: /* FLTI : IEEE S/T arithmetic, compares, converts */
+	    begin
+	       uop.dst = fc;
+	       uop.dst_valid = !w_rc_is_z;
+	       uop.srcA = fa;
+	       uop.srcA_valid = 1'b1;
+	       uop.srcB = fb;
+	       uop.srcB_valid = 1'b1;
+	       uop.is_int = 1'b1;
+	       uop.op = FPU;
+	       case(w_ffn)
+		 6'h00: /* adds */
+		   begin
+		      uop.imm = {10'd0, w_frq, 4'd4};
+		   end
+		 6'h01: /* subs */
+		   begin
+		      uop.imm = {10'd0, w_frq, 4'd5};
+		   end
+		 6'h02: /* muls */
+		   begin
+		      uop.imm = {10'd0, w_frq, 4'd6};
+		   end
+		 6'h03: /* divs */
+		   begin
+		      uop.op = FDIV;
+		      uop.imm = {10'd0, w_frq, 4'd1};
+		   end
+		 6'h20: /* addt */
+		   begin
+		      uop.imm = {10'd0, w_frq, 4'd0};
+		   end
+		 6'h21: /* subt */
+		   begin
+		      uop.imm = {10'd0, w_frq, 4'd1};
+		   end
+		 6'h22: /* mult */
+		   begin
+		      uop.imm = {10'd0, w_frq, 4'd2};
+		   end
+		 6'h23: /* divt */
+		   begin
+		      uop.op = FDIV;
+		      uop.imm = {10'd0, w_frq, 4'd0};
+		   end
+		 6'h24: /* cmptun */
+		   begin
+		      uop.op = FCMP;
+		      uop.imm = 16'd0;
+		   end
+		 6'h25: /* cmpteq */
+		   begin
+		      uop.op = FCMP;
+		      uop.imm = 16'd1;
+		   end
+		 6'h26: /* cmptlt */
+		   begin
+		      uop.op = FCMP;
+		      uop.imm = 16'd2;
+		   end
+		 6'h27: /* cmptle */
+		   begin
+		      uop.op = FCMP;
+		      uop.imm = 16'd3;
+		   end
+		 6'h2c: /* cvtts (and cvtst) */
+		   begin
+		      uop.imm = {10'd0, w_frq, 4'd8};
+		   end
+		 6'h2f: /* cvttq */
+		   begin
+		      uop.imm = {10'd0, w_frq, 4'd9};
+		   end
+		 6'h3c: /* cvtqs */
+		   begin
+		      uop.imm = {10'd0, w_frq, 4'd11};
+		   end
+		 6'h3e: /* cvtqt */
+		   begin
+		      uop.imm = {10'd0, w_frq, 4'd10};
+		   end
+		 default:
+		   begin
+		      uop.op = II;
+		   end
+	       endcase // case (w_ffn)
+	       if(w_rc_is_z && (uop.op != II))
+		 begin
+		    uop.op = NOP;
+		    uop.is_int = 1'b1;
+		 end
+	    end // case: 6'h16
+	  6'h17: /* FLTL : copies, fp cmov, fpcr, longword converts */
+	    begin
+	       uop.dst = fc;
+	       uop.dst_valid = !w_rc_is_z;
+	       uop.srcA = fa;
+	       uop.srcA_valid = 1'b1;
+	       uop.srcB = fb;
+	       uop.srcB_valid = 1'b1;
+	       uop.is_int = 1'b1;
+	       case(w_ffunc)
+		 11'h010: /* cvtlq */
+		   begin
+		      uop.op = FCVTLQ;
+		   end
+		 11'h020: /* cpys */
+		   begin
+		      uop.op = FCPYS;
+		   end
+		 11'h021: /* cpysn */
+		   begin
+		      uop.op = FCPYSN;
+		   end
+		 11'h022: /* cpyse */
+		   begin
+		      uop.op = FCPYSE;
+		   end
+		 11'h024: /* mt_fpcr : Fa -> FPCR */
+		   begin
+		      uop.op = MTFPCR;
+		      uop.dst_valid = 1'b0;
+		      uop.srcB_valid = 1'b0;
+		      uop.serializing_op = 1'b1;
+		   end
+		 11'h025: /* mf_fpcr : FPCR -> Fa */
+		   begin
+		      uop.op = w_ra_is_z ? NOP : MFFPCR;
+		      uop.dst = fa;
+		      uop.dst_valid = !w_ra_is_z;
+		      uop.srcA_valid = 1'b0;
+		      uop.srcB_valid = 1'b0;
+		   end
+		 11'h02a: /* fcmoveq : the int cmov crack, fp predicates (imm 8-13) */
+		   begin
+		      uop.op = CMOV_LO;
+		      uop.imm = 16'd8;
+		   end
+		 11'h02b: /* fcmovne */
+		   begin
+		      uop.op = CMOV_LO;
+		      uop.imm = 16'd9;
+		   end
+		 11'h02c: /* fcmovlt */
+		   begin
+		      uop.op = CMOV_LO;
+		      uop.imm = 16'd10;
+		   end
+		 11'h02d: /* fcmovge */
+		   begin
+		      uop.op = CMOV_LO;
+		      uop.imm = 16'd11;
+		   end
+		 11'h02e: /* fcmovle */
+		   begin
+		      uop.op = CMOV_LO;
+		      uop.imm = 16'd12;
+		   end
+		 11'h02f: /* fcmovgt */
+		   begin
+		      uop.op = CMOV_LO;
+		      uop.imm = 16'd13;
+		   end
+		 11'h030, 11'h130, 11'h530: /* cvtql (/v /sv) */
+		   begin
+		      uop.op = FCVTQL;
+		   end
+		 default:
+		   begin
+		      uop.op = II;
+		   end
+	       endcase // case (w_ffunc)
+	       if(w_rc_is_z && (uop.op != II) && (uop.op != MTFPCR) && (uop.op != MFFPCR) && (uop.op != NOP))
+		 begin
+		    uop.op = NOP;
+		    uop.is_int = 1'b1;
+		 end
+	    end // case: 6'h17
 	  6'h18: /* MISC : barriers + rpcc */
 	    begin
 	       case(insn[15:0])
@@ -727,6 +960,17 @@ module decode_alpha(
 	       uop.srcA_valid = 1'b1;
 	       uop.is_int = 1'b1;
 	       case(w_func)
+		 7'h70: /* ftoit (FIX) : Fa -> Rc raw */
+		   begin
+		      uop.op = ADDI;
+		      uop.srcA = fa;
+		      uop.rvimm = 'd0;
+		   end
+		 7'h78: /* ftois (FIX) : Fa -> Rc in S memory format, sign-extended */
+		   begin
+		      uop.op = FTOIS;
+		      uop.srcA = fa;
+		   end
 		 7'h00: /* sextb */
 		   begin
 		      uop.op = w_is_lit ? ADDI : SEXTB;
@@ -777,6 +1021,48 @@ module decode_alpha(
 		    uop.is_int = 1'b1;
 		 end
 	    end // case: 6'h1c
+	  6'h22: /* lds */
+	    begin
+	       uop.op = w_ra_is_z ? NOP : LDS;
+	       uop.dst = fa;
+	       uop.dst_valid = !w_ra_is_z;
+	       uop.srcA = rb;
+	       uop.srcA_valid = 1'b1;
+	       uop.rvimm = w_disp16;
+	       uop.is_mem = !w_ra_is_z;
+	    end
+	  6'h23: /* ldt */
+	    begin
+	       uop.op = w_ra_is_z ? NOP : LD;
+	       uop.dst = fa;
+	       uop.dst_valid = !w_ra_is_z;
+	       uop.srcA = rb;
+	       uop.srcA_valid = 1'b1;
+	       uop.rvimm = w_disp16;
+	       uop.is_mem = !w_ra_is_z;
+	    end
+	  6'h26: /* sts */
+	    begin
+	       uop.op = STS;
+	       uop.srcA = rb;
+	       uop.srcA_valid = 1'b1;
+	       uop.srcB = fa;
+	       uop.srcB_valid = 1'b1;
+	       uop.rvimm = w_disp16;
+	       uop.is_mem = 1'b1;
+	       uop.is_store = 1'b1;
+	    end
+	  6'h27: /* stt */
+	    begin
+	       uop.op = SD;
+	       uop.srcA = rb;
+	       uop.srcA_valid = 1'b1;
+	       uop.srcB = fa;
+	       uop.srcB_valid = 1'b1;
+	       uop.rvimm = w_disp16;
+	       uop.is_mem = 1'b1;
+	       uop.is_store = 1'b1;
+	    end
 	  6'h28: /* ldl */
 	    begin
 	       uop.op = w_ra_is_z ? NOP : LW;
@@ -888,6 +1174,72 @@ module decode_alpha(
 	       uop.is_cheap_int = 1'b1;
 	       uop.is_br = 1'b1;
 	       uop.br_pred = 1'b1;
+	    end
+	  6'h31: /* fbeq : sign / zero bit test of Fa */
+	    begin
+	       uop.op = FBEQ;
+	       uop.srcA = fa;
+	       uop.srcA_valid = 1'b1;
+	       uop.rvimm = w_pc_imm;
+	       uop.is_int = 1'b1;
+	       uop.is_cheap_int = 1'b1;
+	       uop.is_br = 1'b1;
+	       uop.br_pred = insn_pred;
+	    end
+	  6'h32: /* fblt : sign / zero bit test of Fa */
+	    begin
+	       uop.op = FBLT;
+	       uop.srcA = fa;
+	       uop.srcA_valid = 1'b1;
+	       uop.rvimm = w_pc_imm;
+	       uop.is_int = 1'b1;
+	       uop.is_cheap_int = 1'b1;
+	       uop.is_br = 1'b1;
+	       uop.br_pred = insn_pred;
+	    end
+	  6'h33: /* fble : sign / zero bit test of Fa */
+	    begin
+	       uop.op = FBLE;
+	       uop.srcA = fa;
+	       uop.srcA_valid = 1'b1;
+	       uop.rvimm = w_pc_imm;
+	       uop.is_int = 1'b1;
+	       uop.is_cheap_int = 1'b1;
+	       uop.is_br = 1'b1;
+	       uop.br_pred = insn_pred;
+	    end
+	  6'h35: /* fbne : sign / zero bit test of Fa */
+	    begin
+	       uop.op = FBNE;
+	       uop.srcA = fa;
+	       uop.srcA_valid = 1'b1;
+	       uop.rvimm = w_pc_imm;
+	       uop.is_int = 1'b1;
+	       uop.is_cheap_int = 1'b1;
+	       uop.is_br = 1'b1;
+	       uop.br_pred = insn_pred;
+	    end
+	  6'h36: /* fbge : sign / zero bit test of Fa */
+	    begin
+	       uop.op = FBGE;
+	       uop.srcA = fa;
+	       uop.srcA_valid = 1'b1;
+	       uop.rvimm = w_pc_imm;
+	       uop.is_int = 1'b1;
+	       uop.is_cheap_int = 1'b1;
+	       uop.is_br = 1'b1;
+	       uop.br_pred = insn_pred;
+	    end
+	  6'h37: /* fbgt : sign / zero bit test of Fa */
+	    begin
+	       uop.op = FBGT;
+	       uop.srcA = fa;
+	       uop.srcA_valid = 1'b1;
+	       uop.rvimm = w_pc_imm;
+	       uop.is_int = 1'b1;
+	       uop.is_cheap_int = 1'b1;
+	       uop.is_br = 1'b1;
+	       uop.br_pred = insn_pred;
 	    end
 	  6'h38: /* blbc */
 	    begin

@@ -5,6 +5,11 @@ module compute_pht_idx(pc, hist, idx);
    input logic [`GBL_HIST_LEN-1:0] hist;
    output logic [`LG_PHT_SZ-1:0]   idx;
 
+`ifdef ENABLE_TAGE
+   /* bimodal under the TAGE tables: the history lives in the tagged tables */
+   assign idx = pc[19:4];
+`else
    assign idx = hist ^ pc[19:4] /*^ pc[33:18]) ^ pc[49:34]*/;
+`endif
    
 endmodule

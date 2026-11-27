@@ -799,6 +799,14 @@ endfunction
 			 n_page_fault = 1'b0;
 			 t_push_insn = 1'b1;
 		      end
+		    else
+		      begin
+			 /* hold the faulting pc until the fault uop can be pushed;
+			  * otherwise the default r_pc + 4 advance walks r_cache_pc
+			  * forward and the fault is reported at a later pc */
+			 n_pc = r_pc;
+			 n_cache_pc = r_cache_pc;
+		      end
 		 end
 	       else if(!w_tlb_hit & r_req && paging_active)
 		 begin
@@ -1489,7 +1497,10 @@ endfunction
 	  end
 	else if(n_restart_ack)
 	  begin
-	     n_spec_rs_tos = r_arch_rs_tos;
+	     /* n_arch, not r_arch: the retire of the mispredicted branch itself
+	      * (retired_call/ret, flopped in core) arrives the same cycle as
+	      * restart_valid, so r_arch_* is one push/pop stale here (r9999 e78b7b2) */
+	     n_spec_rs_tos = n_arch_rs_tos;
 	  end
 	else if(t_is_call & (!t_is_ret))
 	  begin
@@ -1514,6 +1525,11 @@ endfunction
 	else if(n_restart_ack)
 	  begin
 	     r_spec_return_stack <= r_arch_return_stack;
+	     /* the mispredicted call's own arch push lands this same cycle */
+	     if(retire_reg_valid && retire_valid && retired_call)
+	       begin
+		  r_spec_return_stack[r_arch_rs_tos] <= retired_call_ret_addr;
+	       end
 	  end
      end // always_ff@ (posedge clk)
 

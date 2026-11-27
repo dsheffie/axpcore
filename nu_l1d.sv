@@ -270,8 +270,8 @@ module nu_l1d(clk,
    logic 				  t_hit_cache2;
    logic 				  t_rsp_dst_valid2;
    logic [63:0] 			  t_rsp_data2;
-
-
+   wire [`PA_WIDTH-1:0]			  w_req2_pa;
+   
    
    logic [127:0]			  t_array_data;
    
@@ -435,7 +435,7 @@ module nu_l1d(clk,
       for(genvar i = 0; i < N_EB_ENTRIES; i=i+1)
 	begin
 	   assign w_eb_port1_hits[i] = r_eb_valid[i] ? (r_sb[i].addr[`PA_WIDTH-1:IDX_START] == t_mem_head.addr[`PA_WIDTH-1:IDX_START]) : 1'b0;
-	   assign w_eb_port2_hits[i] = r_eb_valid[i] ? (r_sb[i].addr[IDX_STOP-1:IDX_START] == t_cache_idx2) : 1'b0;
+	   assign w_eb_port2_hits[i] = r_eb_valid[i] ? (r_sb[i].addr[IDX_STOP-1:IDX_START] == w_req2_pa[IDX_STOP-1:IDX_START]) : 1'b0;
 	end
    endgenerate
 
@@ -546,7 +546,8 @@ module nu_l1d(clk,
                              FLUSH_CL_WAIT, //9			     
                              HANDLE_RELOAD, //10
 			     TLB_RELOAD, //11
-			     TLB_TURNAROUND //12
+			     TLB_TURNAROUND, //12
+			     POST_FLUSH_CACHE //13
                              } state_t;
 
    
@@ -808,12 +809,12 @@ module nu_l1d(clk,
 
    wire	w_queues_drained = (&r_mrq_credits) & w_eb_empty;
 
-   wire [`PA_WIDTH-1:0] w_req2_pa = {w_tlb_pa[`PA_WIDTH-1:`LG_PG_SZ], r_req2.addr[`LG_PG_SZ-1:0]};
+   assign w_req2_pa = {w_tlb_pa[`PA_WIDTH-1:`LG_PG_SZ], r_req2.addr[`LG_PG_SZ-1:0]};
 
    
    wire	w_could_early_req_any = t_push_miss & w_three_free_credits & w_port2_missed_no_alias &
 	(r_last_early_valid ? (r_last_early != w_req2_pa[31:4]) : 1'b1) &
-	!(r_hit_busy_line2 | r_fwd_busy_addr2 | w_hit_pop ) &
+	!(r_hit_busy_line2 | r_fwd_busy_addr2 | w_hit_pop | w_eb_port2_hit) &
 	(r_req2.is_load | r_req.is_store) &
 	w_tlb_hit & 
 	(rr_last_wr ? (rr_cache_idx[`LG_L1D_NUM_SETS-LG_ALIAS_BITS-1:0] !=  r_req2.addr[`LG_PG_SZ-1:IDX_START]) : 1'b1) &
@@ -1709,20 +1710,31 @@ module nu_l1d(clk,
 	  MEM_SCD:
 	    begin
 	       t_rsp_data = {63'd0, w_match_link};
-	       t_array_data = (t_store_shift & t_store_mask) | ((~t_store_mask) & t_data);
+	       /* a FAILED stx_c must not merge its data: t_array_data is
+		* forwarded to a same-line load via r_array_wr_data even when
+		* the array write is gated off (r9999 1c9ca15) */
+	       t_array_data = w_match_link ? ((t_store_shift & t_store_mask) | ((~t_store_mask) & t_data)) : t_data;
 	       t_wr_store = w_match_link && t_hit_cache && 
 			    (r_is_retry || r_did_reload) & (!r_req.has_cause);
 	       t_rsp_dst_valid = r_req.dst_valid & t_hit_cache;
-	       //n_link_reg_val = t_wr_store ? 1'b0 : r_link_reg_val;
+	       /* stx_c clears lock_flag whether or not it succeeds (Alpha ARM;
+		* the ISS clears lock_valid on every stx_c) */
+	       if(t_hit_cache & (r_is_retry | r_did_reload))
+		 begin
+		    n_link_reg_val = 1'b0;
+		 end
 	    end
 	  MEM_SCW:
 	    begin
 	       t_rsp_data = {63'd0, w_match_link};
-	       t_array_data = (t_store_shift & t_store_mask) | ((~t_store_mask) & t_data);
+	       t_array_data = w_match_link ? ((t_store_shift & t_store_mask) | ((~t_store_mask) & t_data)) : t_data;
 	       t_wr_store = w_match_link & t_hit_cache & 
 			    (r_is_retry | r_did_reload) & (!r_req.has_cause);
 	       t_rsp_dst_valid = r_req.dst_valid & t_hit_cache;
-	       //n_link_reg_val = t_wr_store ? 1'b0 : r_link_reg_val;	       
+	       if(t_hit_cache & (r_is_retry | r_did_reload))
+		 begin
+		    n_link_reg_val = 1'b0;
+		 end
 	    end
 	  
 	  default:
@@ -2254,7 +2266,7 @@ module nu_l1d(clk,
 		 end
 	       
 	       /* not qualified on r_got_req */
-	       if(!mem_q_empty & !t_got_miss & !r_lock_cache & !n_pending_tlb_miss &!w_eb_port1_hit & !w_eb_full & w_two_free_credits)
+	       if(!mem_q_empty & !t_got_miss & !r_lock_cache & !n_pending_tlb_miss &!w_eb_port1_hit & w_eb_empty & w_two_free_credits)
 		 begin		    
 		    if(!t_mh_block & (r_mq_inflight[r_mq_head_ptr[`LG_MRQ_ENTRIES-1:0]] == 1'b0)  )
 		      begin
@@ -2375,6 +2387,7 @@ module nu_l1d(clk,
 		    n_port1_req_addr = {r_tag_out,r_cache_idx[LG_MAX_SET-1:0],4'd0};
 		    n_port1_req_opcode = MEM_SW;
 		    n_port1_req_store_data = t_data;
+	            t_mark_invalid = 1'b1;
 		    n_state = FLUSH_CL_WAIT;
 		    n_inhibit_write = 1'b1;
 		    n_port1_req_valid = 1'b1;	       
@@ -2391,12 +2404,20 @@ module nu_l1d(clk,
 	    begin
 	       	if(w_queues_drained)
 		  begin
-		     n_state = n_flush_was_active ? ACTIVE : TLB_RELOAD;
+		     n_state = r_flush_was_active ? ACTIVE : TLB_RELOAD;
 		     n_flush_was_active = 1'b0;
 		     n_inhibit_write = 1'b0;
 		     n_l2_probe_ack = 1'b1;
 		  end	       
-	    end
+	   end
+	  POST_FLUSH_CACHE:
+	   begin
+	      if(w_queues_drained)
+	        begin
+	          n_state = ACTIVE;
+	          n_flush_complete = 1'b1;
+	        end
+	   end
 	  FLUSH_CACHE:
 	    begin
 	       t_cache_idx = r_cache_idx + 'd1;
@@ -2411,8 +2432,10 @@ module nu_l1d(clk,
 		    t_cache_idx = r_cache_idx + 'd1;
 		    if(r_cache_idx == (L1D_NUM_SETS-1))
 		      begin
-			 n_state = ACTIVE;
-			 n_flush_complete = 1'b1;
+			 /* completion is signalled by POST_FLUSH_CACHE once the
+			  * queues drain; pulsing here too let the L2 flush start
+			  * with the L1D's write-backs still in flight */
+			 n_state = POST_FLUSH_CACHE;
 		      end
 		 end
 	       else
@@ -2434,9 +2457,8 @@ module nu_l1d(clk,
 	       //$display("stuck in flush cache at cycle %d", r_cycle);
 	       	if(mem_rsp_valid)
 		  begin
-		     n_state = ACTIVE;
+		     n_state = POST_FLUSH_CACHE;
 		     n_inhibit_write = 1'b0;
-		     n_flush_complete = 1'b1;
 		  end
 	    end	  
 	  FLUSH_CACHE_WAIT:

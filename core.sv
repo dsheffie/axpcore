@@ -1156,8 +1156,11 @@ module core(clk,
 		    		   & t_rob_head_complete
 		    		   & t_rob_next_head_complete
 				   & (t_mrob_head.is_br   ? !t_mrob_next_head.is_br : 1'b1)
-				   & (t_mrob_head.is_ret  ? !t_mrob_next_head.is_ret : 1'b1)
-				   & (t_mrob_head.is_call ? !t_mrob_next_head.is_call : 1'b1);
+				   /* the arch return stack (l1i) applies one call OR one ret
+				    * per cycle (retired_call/retired_ret, one ret addr), so
+				    * any call/ret pair -- incl. ret+call -- retires singly */
+				   & ((t_mrob_head.is_ret | t_mrob_head.is_call) ?
+				      !(t_mrob_next_head.is_ret | t_mrob_next_head.is_call) : 1'b1);
 
 		 end // if (t_can_retire_rob_head)
 	       else if(!t_dq_empty)

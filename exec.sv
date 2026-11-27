@@ -390,9 +390,23 @@ module exec(clk,
 
 
    logic [N_ROB_ENTRIES-1:0] 	    r_uq_wait, r_mq_wait;
-   /* non mem uop queue */
-   uop_t r_uq[N_UQ_ENTRIES];
+   /* non mem uop queue: banked by entry parity into LUTRAM (r9999 f939744).
+    * The two pushes go to tail/tail+1 and the two reads to head/head+1, which
+    * always differ in parity, so each bank needs one write and one read port
+    * (same trick as r_rob_even/odd).  As flops the full uops cost a 2-write-port
+    * data mux per bit plus an N:1 read mux. */
+   localparam N_UQ_BANK = N_UQ_ENTRIES/2;
+   (* ram_style = "distributed" *) uop_t r_uq_even[N_UQ_BANK];
+   (* ram_style = "distributed" *) uop_t r_uq_odd[N_UQ_BANK];
+   logic [`LG_UQ_ENTRIES-2:0] r_uq_even_raddr, r_uq_odd_raddr;
+   logic [`LG_UQ_ENTRIES-2:0] t_uq_even_waddr, t_uq_odd_waddr;
+   logic t_uq_even_we, t_uq_odd_we;
+   uop_t t_uq_even_wdata, t_uq_odd_wdata;
+   uop_t t_uq_even_rdata, t_uq_odd_rdata;
    uop_t uq, uq2, int_uop, int_uop2;
+   /* wide fields of int_uop/int_uop2, read from the ROB-indexed table (below) */
+   logic [`M_WIDTH-1:0]  r_int_pc, r_int_rvimm, r_int2_pc, r_int2_rvimm;
+   logic [`M_WIDTH-17:0] r_int_jmp_imm, r_int2_jmp_imm;
    uop_t t_uq, t_uq2;
    
    logic 			    r_start_int2;
@@ -685,8 +699,10 @@ module exec(clk,
 
    always_comb
      begin
-	t_uq = r_uq[r_uq_head_ptr[`LG_UQ_ENTRIES-1:0]];
-	t_uq2 = r_uq[r_uq_next_head_ptr[`LG_UQ_ENTRIES-1:0]];
+	t_uq_even_rdata = r_uq_even[r_uq_even_raddr];
+	t_uq_odd_rdata = r_uq_odd[r_uq_odd_raddr];
+	t_uq = r_uq_head_ptr[0] ? t_uq_odd_rdata : t_uq_even_rdata;
+	t_uq2 = r_uq_head_ptr[0] ? t_uq_even_rdata : t_uq_odd_rdata;
      end
 
    wire w_alu_sched_avail = ((&r_alu_sched_valid) == 1'b0) & (t_flash_clear == 1'b0);
@@ -770,25 +786,60 @@ module exec(clk,
 	  end
      end // always_comb
 
+   /* bank write ports: a push-two writes uq_uop at tail and uq_uop_two at
+    * tail+1; a push-one writes whichever of the two is the int op at tail */
+   always_comb
+     begin
+	t_uq_even_waddr = r_uq_tail_ptr[0] ? r_uq_next_tail_ptr[`LG_UQ_ENTRIES-1:1] : r_uq_tail_ptr[`LG_UQ_ENTRIES-1:1];
+	t_uq_odd_waddr = r_uq_tail_ptr[0] ? r_uq_tail_ptr[`LG_UQ_ENTRIES-1:1] : r_uq_next_tail_ptr[`LG_UQ_ENTRIES-1:1];
+	t_uq_even_we = t_push_two_int | (t_push_one_int & !r_uq_tail_ptr[0]);
+	t_uq_odd_we = t_push_two_int | (t_push_one_int & r_uq_tail_ptr[0]);
+	t_uq_even_wdata = ((t_push_two_int & r_uq_tail_ptr[0]) | (t_push_one_int & !uq_uop.is_int)) ? uq_uop_two : uq_uop;
+	t_uq_odd_wdata = ((t_push_two_int & !r_uq_tail_ptr[0]) | (t_push_one_int & !uq_uop.is_int)) ? uq_uop_two : uq_uop;
+     end // always_comb
+
    always_ff@(posedge clk)
      begin
-	if(t_push_two_int)
+	if(t_uq_even_we)
 	  begin
-	     //if(uq_uop.op == RET) $display("pushing RET with srcA = %x", uq_uop.srcA);
-	     //if(uq_uop_two.op == RET) $display("pushing RET with srcA = %x", uq_uop_two.srcA);
-	     r_uq[r_uq_tail_ptr[`LG_UQ_ENTRIES-1:0]] <= uq_uop;
-	     r_uq[r_uq_next_tail_ptr[`LG_UQ_ENTRIES-1:0]] <= uq_uop_two;	     
+	     r_uq_even[t_uq_even_waddr] <= t_uq_even_wdata;
 	  end
-	else if(t_push_one_int)
+	if(t_uq_odd_we)
 	  begin
-	     //if(uq_uop.op == RET) $display("pushing RET with srcA = %x, pc %x", 
-	     //uq_uop.is_int ? uq_uop.srcA : uq_uop_two.srcA,
-	     //uq_uop.is_int ? uq_uop.pc : uq_uop_two.pc,
-	     //);
-	     r_uq[r_uq_tail_ptr[`LG_UQ_ENTRIES-1:0]] <= uq_uop.is_int ? uq_uop : uq_uop_two;
+	     r_uq_odd[t_uq_odd_waddr] <= t_uq_odd_wdata;
 	  end
-	
      end // always_ff@ (posedge clk)
+
+   /* bank read addresses are registered from the next head pointers so the
+    * LUTRAM address comes straight from a flop (no parity mux in front) */
+   always_ff@(posedge clk)
+     begin
+	if(reset | t_flash_clear)
+	  begin
+	     r_uq_even_raddr <= 'd0;
+	     r_uq_odd_raddr <= 'd0;
+	  end
+	else
+	  begin
+	     r_uq_even_raddr <= n_uq_head_ptr[0] ? n_uq_next_head_ptr[`LG_UQ_ENTRIES-1:1] : n_uq_head_ptr[`LG_UQ_ENTRIES-1:1];
+	     r_uq_odd_raddr <= n_uq_head_ptr[0] ? n_uq_head_ptr[`LG_UQ_ENTRIES-1:1] : n_uq_next_head_ptr[`LG_UQ_ENTRIES-1:1];
+	  end
+     end // always_ff@ (posedge clk)
+
+`ifdef VERILATOR
+   always_ff@(negedge clk)
+     begin
+	/* the build has no --assert, so check with $stop */
+	if(!reset && ((r_uq_next_head_ptr != (r_uq_head_ptr + {{`LG_UQ_ENTRIES{1'b0}},1'b1})) ||
+		      (r_uq_next_tail_ptr != (r_uq_tail_ptr + {{`LG_UQ_ENTRIES{1'b0}},1'b1})) ||
+		      (r_uq_even_raddr != (r_uq_head_ptr[0] ? r_uq_next_head_ptr[`LG_UQ_ENTRIES-1:1] : r_uq_head_ptr[`LG_UQ_ENTRIES-1:1])) ||
+		      (r_uq_odd_raddr != (r_uq_head_ptr[0] ? r_uq_head_ptr[`LG_UQ_ENTRIES-1:1] : r_uq_next_head_ptr[`LG_UQ_ENTRIES-1:1]))))
+	  begin
+	     $display("UQ: bank read address out of step: head %d nhead %d tail %d ntail %d er %d or %d", r_uq_head_ptr, r_uq_next_head_ptr, r_uq_tail_ptr, r_uq_next_tail_ptr, r_uq_even_raddr, r_uq_odd_raddr);
+	     $stop;
+	  end
+     end
+`endif
    
    logic [63:0]        r_cycle, r_retired_insns, r_branches, r_branch_faults, r_indirect_branch_faults;
 
@@ -962,8 +1013,8 @@ module exec(clk,
 
    /* alpha reg-or-lit8 operand B : decode clears srcB_valid for the
     * literal form and parks the literal in rvimm */
-   wire [63:0]	w_opB = int_uop.srcB_valid ? t_srcB : int_uop.rvimm;
-   wire [63:0]	w_opB_2 = int_uop2.srcB_valid ? t_srcB_2 : int_uop2.rvimm;
+   wire [63:0]	w_opB = int_uop.srcB_valid ? t_srcB : r_int_rvimm;
+   wire [63:0]	w_opB_2 = int_uop2.srcB_valid ? t_srcB_2 : r_int2_rvimm;
 
    wire [63:0]	w_zapper_out;
    alpha_zapper zap0
@@ -1041,6 +1092,79 @@ module exec(clk,
      begin
 	int_uop2 <= t_picked_uop2;
      end
+
+   /* Wide-immediate table (r9999 f939744, widened for alpha): the 64b pc,
+    * the 64b rvimm (immediates and precomputed branch targets) and the 48b
+    * jmp_imm (upper bits of the predicted indirect target) live in a
+    * ROB-indexed LUTRAM instead of riding in every uop-queue and scheduler
+    * entry.  Written when the uop is pushed to the issue queues; read with
+    * each pipe's picked rob_ptr into r_int*_{pc,rvimm,jmp_imm}, which line up
+    * with int_uop / int_uop2.  The two uops pushed in one cycle hold adjacent
+    * ROB slots, so banking by rob_ptr[0] gives each bank one write port; the
+    * two pipes read independently (2 read ports = 2 LUTRAM copies, still far
+    * below the flops).  uop_t is unchanged: synthesis drops the now-unread
+    * bits from r_uq and the ALU schedulers. */
+   localparam N_WIT_BANK = N_ROB_ENTRIES/2;
+   localparam WIT_W = `M_WIDTH + `M_WIDTH + (`M_WIDTH-16);
+   (* ram_style = "distributed" *) logic [WIT_W-1:0] r_wit_even[N_WIT_BANK];
+   (* ram_style = "distributed" *) logic [WIT_W-1:0] r_wit_odd[N_WIT_BANK];
+   logic t_wit_even_we, t_wit_odd_we, t_wit_even_two, t_wit_odd_two;
+   uop_t t_wit_even_uop, t_wit_odd_uop;
+   logic [`LG_ROB_ENTRIES-2:0] t_wit_raddr, t_wit_raddr2;
+   logic [WIT_W-1:0] t_wit_rd, t_wit_rd2;
+
+   always_comb
+     begin
+	t_wit_even_two = uq_push_two & !uq_uop_two.rob_ptr[0];
+	t_wit_odd_two = uq_push_two & uq_uop_two.rob_ptr[0];
+	t_wit_even_we = (uq_push & !uq_uop.rob_ptr[0]) | t_wit_even_two;
+	t_wit_odd_we = (uq_push & uq_uop.rob_ptr[0]) | t_wit_odd_two;
+	t_wit_even_uop = t_wit_even_two ? uq_uop_two : uq_uop;
+	t_wit_odd_uop = t_wit_odd_two ? uq_uop_two : uq_uop;
+	t_wit_raddr = t_picked_uop.rob_ptr[`LG_ROB_ENTRIES-1:1];
+	t_wit_raddr2 = t_picked_uop2.rob_ptr[`LG_ROB_ENTRIES-1:1];
+	t_wit_rd = t_picked_uop.rob_ptr[0] ? r_wit_odd[t_wit_raddr] : r_wit_even[t_wit_raddr];
+	t_wit_rd2 = t_picked_uop2.rob_ptr[0] ? r_wit_odd[t_wit_raddr2] : r_wit_even[t_wit_raddr2];
+     end // always_comb
+
+   always_ff@(posedge clk)
+     begin
+	if(t_wit_even_we)
+	  begin
+	     r_wit_even[t_wit_even_uop.rob_ptr[`LG_ROB_ENTRIES-1:1]] <= {t_wit_even_uop.pc, t_wit_even_uop.rvimm, t_wit_even_uop.jmp_imm};
+	  end
+	if(t_wit_odd_we)
+	  begin
+	     r_wit_odd[t_wit_odd_uop.rob_ptr[`LG_ROB_ENTRIES-1:1]] <= {t_wit_odd_uop.pc, t_wit_odd_uop.rvimm, t_wit_odd_uop.jmp_imm};
+	  end
+     end // always_ff@ (posedge clk)
+
+   always_ff@(posedge clk)
+     begin
+	{r_int_pc, r_int_rvimm, r_int_jmp_imm} <= t_wit_rd;
+	{r_int2_pc, r_int2_rvimm, r_int2_jmp_imm} <= t_wit_rd2;
+     end // always_ff@ (posedge clk)
+
+`ifdef VERILATOR
+   always_ff@(posedge clk)
+     begin
+	if(!reset && uq_push && uq_push_two && (uq_uop.rob_ptr[0] == uq_uop_two.rob_ptr[0]))
+	  begin
+	     $display("WIT: two pushes to the same bank, rob_ptr %d and %d", uq_uop.rob_ptr, uq_uop_two.rob_ptr);
+	     $stop;
+	  end
+	if(!reset && r_start_int && ((r_int_pc != int_uop.pc) || (r_int_rvimm != int_uop.rvimm) || (r_int_jmp_imm != int_uop.jmp_imm)))
+	  begin
+	     $display("WIT: pipe 0 table mismatch at rob_ptr %d: pc %x vs %x", int_uop.rob_ptr, r_int_pc, int_uop.pc);
+	     $stop;
+	  end
+	if(!reset && r_start_int2 && ((r_int2_pc != int_uop2.pc) || (r_int2_rvimm != int_uop2.rvimm) || (r_int2_jmp_imm != int_uop2.jmp_imm)))
+	  begin
+	     $display("WIT: pipe 1 table mismatch at rob_ptr %d: pc %x vs %x", int_uop2.rob_ptr, r_int2_pc, int_uop2.pc);
+	     $stop;
+	  end
+     end // always_ff@ (posedge clk)
+`endif
    
    always_ff@(posedge clk)
      begin
@@ -1289,7 +1413,7 @@ module exec(clk,
    
   
 
-   mwidth_add npc_2 (.A(int_uop2.pc), .B(64'd4), .Y(w_pc2_4));
+   mwidth_add npc_2 (.A(r_int2_pc), .B(64'd4), .Y(w_pc2_4));
  
    logic  t_sub2, t_addi_2;
    wire [31:0] w_s_sub32, w_c_sub32;
@@ -1298,7 +1422,7 @@ module exec(clk,
 
 
    csa #(.N(32)) csa0 (.a(t_srcA[31:0]), 
-		       .b( (t_addi ? int_uop.rvimm[31:0] : (t_sub ? ~t_srcB[31:0] : t_srcB[31:0]))), 
+		       .b( (t_addi ? r_int_rvimm[31:0] : (t_sub ? ~t_srcB[31:0] : t_srcB[31:0]))), 
 		       .cin(t_sub ? 32'd1 : 32'd0), 
 		       .s(w_s_sub32), 
 		       .cout(w_c_sub32) );
@@ -1332,7 +1456,7 @@ module exec(clk,
    addsub #(.W(64)) as0 
      (
       .A(w_srcA_shl), 
-      .B(t_addi ? int_uop.rvimm : w_opB), 
+      .B(t_addi ? r_int_rvimm : w_opB), 
       .is_sub(t_sub), 
       .Y(w_as64_)
       );
@@ -1340,7 +1464,7 @@ module exec(clk,
    addsub #(.W(64)) as1
      (
       .A(w_srcA_shl_2), 
-      .B(t_addi_2 ? int_uop2.rvimm : w_opB_2), 
+      .B(t_addi_2 ? r_int2_rvimm : w_opB_2), 
       .is_sub(t_sub2), 
       .Y(w_as64_2_)
       );
@@ -1353,9 +1477,9 @@ module exec(clk,
    
    
    wire [`M_WIDTH-1:0] w_indirect_target2;
-   mwidth_add itgt (.A(t_srcA_2), .B(int_uop2.rvimm), .Y(w_indirect_target2));
+   mwidth_add itgt (.A(t_srcA_2), .B(r_int2_rvimm), .Y(w_indirect_target2));
 
-   wire [63:0] w_fe_indirect_target2 = {int_uop2.jmp_imm,int_uop2.imm};
+   wire [63:0] w_fe_indirect_target2 = {r_int2_jmp_imm,int_uop2.imm};
    
    wire	       w_mispredicted_indirect2 = w_indirect_target2 != w_fe_indirect_target2;
    
@@ -1370,7 +1494,7 @@ module exec(clk,
 	t_addi_2 = 1'b0;
 	t_take_br2 = 1'b0;
 	t_mispred_br2= 1'b0;
-	t_pc_2 = int_uop2.pc;
+	t_pc_2 = r_int2_pc;
 	t_left_shift2 = 1'b0;
 	t_signed_shift2 = 1'b0;
 	t_circular_shift2 = 1'b0;
@@ -1386,7 +1510,7 @@ module exec(clk,
 	    begin
 	       t_take_br2 = 1'b1;
 	       t_mispred_br2 = int_uop2.br_pred != 1'b1;
-	       t_pc_2 = int_uop2.rvimm;
+	       t_pc_2 = r_int2_rvimm;
 	       t_result2 = w_pc2_4;
 	       t_alu_valid2 = 1'b1;
 	       t_wr_int_prf2 = 1'b1;
@@ -1420,56 +1544,56 @@ module exec(clk,
 	    begin
 	       t_take_br2 = (t_srcA_2 == 'd0);
 	       t_mispred_br2 = int_uop2.br_pred != t_take_br2;
-	       t_pc_2 = t_take_br2 ? int_uop2.rvimm : w_pc2_4;
+	       t_pc_2 = t_take_br2 ? r_int2_rvimm : w_pc2_4;
 	       t_alu_valid2 = 1'b1;
 	    end
 	  BNEZ:
 	    begin
 	       t_take_br2 = (t_srcA_2 != 'd0);
 	       t_mispred_br2 = int_uop2.br_pred != t_take_br2;
-	       t_pc_2 = t_take_br2 ? int_uop2.rvimm : w_pc2_4;
+	       t_pc_2 = t_take_br2 ? r_int2_rvimm : w_pc2_4;
 	       t_alu_valid2 = 1'b1;
 	    end
 	  BLTZ:
 	    begin
 	       t_take_br2 = t_srcA_2[63];
 	       t_mispred_br2 = int_uop2.br_pred != t_take_br2;
-	       t_pc_2 = t_take_br2 ? int_uop2.rvimm : w_pc2_4;
+	       t_pc_2 = t_take_br2 ? r_int2_rvimm : w_pc2_4;
 	       t_alu_valid2 = 1'b1;
 	    end
 	  BGEZ:
 	    begin
 	       t_take_br2 = !t_srcA_2[63];
 	       t_mispred_br2 = int_uop2.br_pred != t_take_br2;
-	       t_pc_2 = t_take_br2 ? int_uop2.rvimm : w_pc2_4;
+	       t_pc_2 = t_take_br2 ? r_int2_rvimm : w_pc2_4;
 	       t_alu_valid2 = 1'b1;
 	    end
 	  BLEZ:
 	    begin
 	       t_take_br2 = t_srcA_2[63] | (t_srcA_2 == 'd0);
 	       t_mispred_br2 = int_uop2.br_pred != t_take_br2;
-	       t_pc_2 = t_take_br2 ? int_uop2.rvimm : w_pc2_4;
+	       t_pc_2 = t_take_br2 ? r_int2_rvimm : w_pc2_4;
 	       t_alu_valid2 = 1'b1;
 	    end
 	  BGTZ:
 	    begin
 	       t_take_br2 = !t_srcA_2[63] & (t_srcA_2 != 'd0);
 	       t_mispred_br2 = int_uop2.br_pred != t_take_br2;
-	       t_pc_2 = t_take_br2 ? int_uop2.rvimm : w_pc2_4;
+	       t_pc_2 = t_take_br2 ? r_int2_rvimm : w_pc2_4;
 	       t_alu_valid2 = 1'b1;
 	    end
 	  BLBC:
 	    begin
 	       t_take_br2 = !t_srcA_2[0];
 	       t_mispred_br2 = int_uop2.br_pred != t_take_br2;
-	       t_pc_2 = t_take_br2 ? int_uop2.rvimm : w_pc2_4;
+	       t_pc_2 = t_take_br2 ? r_int2_rvimm : w_pc2_4;
 	       t_alu_valid2 = 1'b1;
 	    end
 	  BLBS:
 	    begin
 	       t_take_br2 = t_srcA_2[0];
 	       t_mispred_br2 = int_uop2.br_pred != t_take_br2;
-	       t_pc_2 = t_take_br2 ? int_uop2.rvimm : w_pc2_4;
+	       t_pc_2 = t_take_br2 ? r_int2_rvimm : w_pc2_4;
 	       t_alu_valid2 = 1'b1;
 	    end
 	  CMPEQ:
@@ -1593,7 +1717,7 @@ module exec(clk,
 `endif
 	  ANDI:
 	    begin
-	       t_result2 = int_uop2.rvimm & t_srcA_2;
+	       t_result2 = r_int2_rvimm & t_srcA_2;
 	       t_alu_valid2 = 1'b1;
 	       t_wr_int_prf2 = 1'b1;
 	    end
@@ -1949,12 +2073,12 @@ module exec(clk,
    
    wire [`M_WIDTH-1:0] w_pc4;
    wire [`M_WIDTH-1:0] w_indirect_target;
-   mwidth_add add2 (.A(t_srcA), .B(int_uop.rvimm), .Y(w_indirect_target));
+   mwidth_add add2 (.A(t_srcA), .B(r_int_rvimm), .Y(w_indirect_target));
 
-   wire [63:0]	       w_fe_indirect_target = {int_uop.jmp_imm,int_uop.imm};
+   wire [63:0]	       w_fe_indirect_target = {r_int_jmp_imm,int_uop.imm};
    wire		       w_mispredicted_indirect = w_indirect_target != w_fe_indirect_target;
       
-   mwidth_add add3 (.A(int_uop.pc), .B(64'd4), .Y(w_pc4));
+   mwidth_add add3 (.A(r_int_pc), .B(64'd4), .Y(w_pc4));
 
    
    wire		       w_signed_A_lt_B = $signed(t_srcA) < $signed(w_opB);
@@ -2005,7 +2129,7 @@ module exec(clk,
 	t_is_clzw_ctzw_cpopw = 1'b0;
 	t_sub = 1'b0;
 	t_addi = 1'b0;
-	t_pc = int_uop.pc;
+	t_pc = r_int_pc;
 	t_result ='d0;
 	t_has_cause = 1'b0;
 	t_cause = MISALIGNED_FETCH;
@@ -2111,7 +2235,7 @@ module exec(clk,
 	    end
 	  ANDI:
 	    begin
-	       t_result = t_srcA & int_uop.rvimm;
+	       t_result = t_srcA & r_int_rvimm;
 	       t_wr_int_prf = 1'b1;
 	       t_alu_valid = 1'b1;
 	    end
@@ -2147,7 +2271,7 @@ module exec(clk,
 	  CMOV_LIT:
 	    begin
 	       /* alpha literal-form cmov, single uop : srcB is old rc */
-	       t_result = alpha_cmov_cond(int_uop.imm[2:0], t_srcA) ? int_uop.rvimm : t_srcB;
+	       t_result = alpha_cmov_cond(int_uop.imm[2:0], t_srcA) ? r_int_rvimm : t_srcB;
 	       t_wr_int_prf = 1'b1;
 	       t_alu_valid = 1'b1;
 	    end
@@ -2155,56 +2279,56 @@ module exec(clk,
 	    begin
 	       t_take_br = (t_srcA == 'd0);
 	       t_mispred_br = int_uop.br_pred != t_take_br;
-	       t_pc = t_take_br ? int_uop.rvimm : w_pc4;
+	       t_pc = t_take_br ? r_int_rvimm : w_pc4;
 	       t_alu_valid = 1'b1;
 	    end
 	  BNEZ:
 	    begin
 	       t_take_br = (t_srcA != 'd0);
 	       t_mispred_br = int_uop.br_pred != t_take_br;
-	       t_pc = t_take_br ? int_uop.rvimm : w_pc4;
+	       t_pc = t_take_br ? r_int_rvimm : w_pc4;
 	       t_alu_valid = 1'b1;
 	    end
 	  BLTZ:
 	    begin
 	       t_take_br = t_srcA[63];
 	       t_mispred_br = int_uop.br_pred != t_take_br;
-	       t_pc = t_take_br ? int_uop.rvimm : w_pc4;
+	       t_pc = t_take_br ? r_int_rvimm : w_pc4;
 	       t_alu_valid = 1'b1;
 	    end
 	  BGEZ:
 	    begin
 	       t_take_br = !t_srcA[63];
 	       t_mispred_br = int_uop.br_pred != t_take_br;
-	       t_pc = t_take_br ? int_uop.rvimm : w_pc4;
+	       t_pc = t_take_br ? r_int_rvimm : w_pc4;
 	       t_alu_valid = 1'b1;
 	    end
 	  BLEZ:
 	    begin
 	       t_take_br = t_srcA[63] | (t_srcA == 'd0);
 	       t_mispred_br = int_uop.br_pred != t_take_br;
-	       t_pc = t_take_br ? int_uop.rvimm : w_pc4;
+	       t_pc = t_take_br ? r_int_rvimm : w_pc4;
 	       t_alu_valid = 1'b1;
 	    end
 	  BGTZ:
 	    begin
 	       t_take_br = !t_srcA[63] & (t_srcA != 'd0);
 	       t_mispred_br = int_uop.br_pred != t_take_br;
-	       t_pc = t_take_br ? int_uop.rvimm : w_pc4;
+	       t_pc = t_take_br ? r_int_rvimm : w_pc4;
 	       t_alu_valid = 1'b1;
 	    end
 	  BLBC:
 	    begin
 	       t_take_br = !t_srcA[0];
 	       t_mispred_br = int_uop.br_pred != t_take_br;
-	       t_pc = t_take_br ? int_uop.rvimm : w_pc4;
+	       t_pc = t_take_br ? r_int_rvimm : w_pc4;
 	       t_alu_valid = 1'b1;
 	    end
 	  BLBS:
 	    begin
 	       t_take_br = t_srcA[0];
 	       t_mispred_br = int_uop.br_pred != t_take_br;
-	       t_pc = t_take_br ? int_uop.rvimm : w_pc4;
+	       t_pc = t_take_br ? r_int_rvimm : w_pc4;
 	       t_alu_valid = 1'b1;
 	    end
 	  CMPEQ:
@@ -2279,7 +2403,7 @@ module exec(clk,
 	    begin
 	       t_take_br = 1'b1;
 	       t_mispred_br = int_uop.br_pred != t_take_br;
-	       t_pc = int_uop.rvimm;
+	       t_pc = r_int_rvimm;
 	       t_result = w_pc4;
 	       t_alu_valid = 1'b1;
 	       t_wr_int_prf = 1'b1;
@@ -2748,7 +2872,7 @@ module exec(clk,
 `ifdef VERILATOR
 	       if(t_rd_csr_en)
 		 begin
-		    $display("read csr %d unimplemented for pc %x", int_uop.imm[5:0], int_uop.pc);
+		    $display("read csr %d unimplemented for pc %x", int_uop.imm[5:0], r_int_pc);
 		    $stop();
 		 end
 `endif
@@ -3051,7 +3175,7 @@ module exec(clk,
 		 begin
 `ifdef VERILATOR		 		    
 		    $display("write csr implement %d for pc %x opcode %d", 
-			     int_uop.imm[5:0], int_uop.pc, int_uop.op);
+			     int_uop.imm[5:0], r_int_pc, int_uop.op);
 		    $stop();
 `endif		    
 		 end

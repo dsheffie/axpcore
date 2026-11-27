@@ -26,11 +26,26 @@
 `define LG_MEM_SCHED_ENTRIES 2
 
 
-//gshare branch predictor
+//direction predictor: gshare, or (ENABLE_TAGE) r9999's mini-TAGE -- the PHT becomes a
+//PC-indexed bimodal under two tagged tables (T1: 16b history, T2: 48b) of
+//2^LG_TAGE_SZ entries; their folds in l1i_2way.sv are written for 10b index, 9b tag.
+`define ENABLE_TAGE
 `define LG_PHT_SZ 16
-`define LG_BPU_TBL_SZ 16
+`define LG_BPU_TBL_SZ 7
 
-`define GBL_HIST_LEN 16
+/* mini-ITTAGE (r9999 6f7b6c8): one tagged indirect-target table over the BTB;
+ * its folds use the newest 16 history bits */
+`define ENABLE_ITTAGE
+`define LG_ITT_SZ 8
+`define ITT_TAG_W 9
+
+`ifdef ENABLE_TAGE
+ `define GBL_HIST_LEN 48
+ `define LG_TAGE_SZ 10
+ `define TAGE_TAG_W 9
+`else
+ `define GBL_HIST_LEN 16
+`endif
 
 //page size
 `define LG_PG_SZ 12

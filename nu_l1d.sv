@@ -284,6 +284,8 @@ module nu_l1d(clk,
    logic				  t_pop_eb, t_push_eb;
    
    logic 				  t_push_miss;
+   /* load lookups for the access/hit counters (superdupersparc 11aaad1) */
+   logic 				  t_ctr_load_hit, t_ctr_load_miss;
    
    logic 				  t_mh_block, t_cm_block, t_cm_block2,
 					  t_cm_block_stall;
@@ -526,6 +528,19 @@ module nu_l1d(clk,
    logic 			  r_mq_is_unaligned[N_MQ_ENTRIES-1:0];
 
    mem_op_t r_mq_op[N_MQ_ENTRIES-1:0];
+   /* store data held in the store's MQ slot: captured from the core's store-data
+    * queue as soon as its head names a store that is in the MQ, so a younger
+    * load can forward from it before the store retires */
+   logic [63:0] 		  r_mq_sd[N_MQ_ENTRIES-1:0];
+   logic [N_MQ_ENTRIES-1:0] 	  r_mq_sd_valid;
+   logic [N_MQ_ENTRIES-1:0] 	  t_sd_cap_hit;
+   logic 			  t_sd_capture, t_head_sd_ack;
+   logic 			  t_fwd_ok, t_fwd_wait;
+   /* a covered load whose store data is not ready yet holds port 2 and replays
+    * its lookup (r_fwd_replay) until the data arrives, at most 31 times */
+   logic 			  n_fwd_replay, r_fwd_replay, r_fwd_is_replay, t_fwd_replay_go;
+   logic [4:0] 			  r_fwd_wait_cnt;
+   logic [63:0] 		  t_fwd_rsp_data;
    
    logic [`M_WIDTH-3:0] 	  r_mq_word_addr[N_MQ_ENTRIES-1:0];
    wire [BYTES_PER_CL-1:0] 	  w_store_byte_en;  
@@ -952,6 +967,133 @@ module nu_l1d(clk,
 	       end
 	  end
      end // always_ff@ (posedge clk)
+
+   always_ff@(posedge clk)
+     begin
+	if(reset)
+	  begin
+	     r_fwd_replay <= 1'b0;
+	     r_fwd_is_replay <= 1'b0;
+	     r_fwd_wait_cnt <= 'd0;
+	  end
+	else
+	  begin
+	     r_fwd_replay <= n_fwd_replay | (r_fwd_replay & !t_fwd_replay_go);
+	     r_fwd_is_replay <= t_fwd_replay_go;
+	     r_fwd_wait_cnt <= core_mem_va_req_ack ? 5'd0 : (n_fwd_replay ? r_fwd_wait_cnt + 5'd1 : r_fwd_wait_cnt);
+	  end
+     end // always_ff
+
+   /* ---- store data capture ---- */
+   always_comb
+     begin
+	for(integer i = 0; i < N_MQ_ENTRIES; i = i + 1)
+	  begin
+	     t_sd_cap_hit[i] = core_store_data_valid & r_mq_addr_valid[i] & !r_mq_sd_valid[i] &
+			       (r_mem_q[i].is_store | r_mem_q[i].is_atomic) &
+			       (r_mem_q[i].rob_ptr == core_store_data.rob_ptr);
+	  end
+     end // always_comb
+
+   always_comb
+     begin
+	/* the MQ head taking it straight from the queue wins */
+	t_sd_capture = (|t_sd_cap_hit) & !t_head_sd_ack;
+	core_store_data_ack = t_head_sd_ack | t_sd_capture;
+     end // always_comb
+
+   always_ff@(posedge clk)
+     begin
+	for(integer i = 0; i < N_MQ_ENTRIES; i = i + 1)
+	  begin
+	     if(t_sd_capture & t_sd_cap_hit[i])
+	       begin
+		  r_mq_sd[i] <= core_store_data.data;
+	       end
+	  end
+     end // always_ff
+
+   always_ff@(posedge clk)
+     begin
+	if(reset)
+	  begin
+	     r_mq_sd_valid <= 'd0;
+	  end
+	else
+	  begin
+	     for(integer i = 0; i < N_MQ_ENTRIES; i = i + 1)
+	       begin
+		  if(t_push_miss & (r_mq_tail_ptr[`LG_MRQ_ENTRIES-1:0] == i[`LG_MRQ_ENTRIES-1:0]))
+		    begin
+		       r_mq_sd_valid[i] <= 1'b0;
+		    end
+		  else if(t_sd_capture & t_sd_cap_hit[i])
+		    begin
+		       r_mq_sd_valid[i] <= 1'b1;
+		    end
+	       end
+	  end
+     end // always_ff
+
+   /* ---- store-to-load forwarding (port 2) ----
+    * A plain load (LBU/LHU/LW/LD, within one line) forwards from the
+    * youngest older MQ store to its PA line that overlaps it, when that store
+    * writes every byte the load reads (r9999's rule; a byte-wise merge of
+    * several stores cost ~5K LUTs more).  That store must be a plain aligned
+    * SB/SH/SW/SD whose data is captured or arriving this cycle; any same-line
+    * SC in the MQ keeps the old path (the load waits in the MQ).  MQ entries
+    * are all older than r_req2 (port 2 is in program order). */
+   logic [15:0]  t_fwd_ld_mask;
+   logic 	 t_fwd_any, t_fwd_bad, t_fwd_nodata, t_fwd_atomic;
+   logic [`LG_MRQ_ENTRIES-1:0] t_fwd_idx, t_fwd_y;
+   logic 	 t_fwd_same_line;
+   logic [63:0]  t_fwd_st_data, t_fwd_shift;
+   logic [3:0] 	 t_fwd_rel;
+   always_comb
+     begin
+	t_fwd_ld_mask = t_mq_mask;
+	t_fwd_any = 1'b0;
+	t_fwd_atomic = 1'b0;
+	t_fwd_idx = 'd0;
+	t_fwd_y = 'd0;
+	t_fwd_same_line = 1'b0;
+	/* oldest to youngest, so the last overlapping store found is the youngest */
+	for(integer k = 0; k < N_MQ_ENTRIES; k = k + 1)
+	  begin
+	     t_fwd_idx = r_mq_head_ptr[`LG_MRQ_ENTRIES-1:0] + k[`LG_MRQ_ENTRIES-1:0];
+	     t_fwd_same_line = r_mq_addr_valid[t_fwd_idx] &
+			       (r_mem_q[t_fwd_idx].addr[`PA_WIDTH-1:`LG_L1D_CL_LEN] == w_req2_pa[`PA_WIDTH-1:`LG_L1D_CL_LEN]);
+	     if(t_fwd_same_line & r_mem_q[t_fwd_idx].is_atomic)
+	       begin
+		  t_fwd_atomic = 1'b1;
+	       end
+	     if(t_fwd_same_line & r_mem_q[t_fwd_idx].is_store & (|(r_mq_mask[t_fwd_idx] & t_fwd_ld_mask)))
+	       begin
+		  t_fwd_any = 1'b1;
+		  t_fwd_y = t_fwd_idx;
+	       end
+	  end
+	/* data: captured, or arriving from the store-data queue this cycle */
+	t_fwd_nodata = !(r_mq_sd_valid[t_fwd_y] | t_sd_cap_hit[t_fwd_y]);
+	t_fwd_bad = t_fwd_atomic | r_mq_is_unaligned[t_fwd_y] |
+		    !((r_mq_op[t_fwd_y] == MEM_SB) | (r_mq_op[t_fwd_y] == MEM_SH) |
+		      (r_mq_op[t_fwd_y] == MEM_SW) | (r_mq_op[t_fwd_y] == MEM_SD)) |
+		    ((r_mq_mask[t_fwd_y] & t_fwd_ld_mask) != t_fwd_ld_mask);
+	t_fwd_st_data = r_mq_sd_valid[t_fwd_y] ? r_mq_sd[t_fwd_y] : core_store_data.data;
+	/* the load starts t_fwd_rel bytes into the (covering) store */
+	t_fwd_rel = r_req2.addr[`LG_L1D_CL_LEN-1:0] - r_mem_q[t_fwd_y].addr[`LG_L1D_CL_LEN-1:0];
+	t_fwd_shift = t_fwd_st_data >> {t_fwd_rel[2:0], 3'd0};
+	t_fwd_rsp_data = (r_req2.op == MEM_LBU) ? {56'd0, t_fwd_shift[7:0]} :
+			 (r_req2.op == MEM_LHU) ? {48'd0, t_fwd_shift[15:0]} :
+			 (r_req2.op == MEM_LW) ? {{32{t_fwd_shift[31]}}, t_fwd_shift[31:0]} :
+			 t_fwd_shift;
+	t_fwd_wait = r_got_req2 & t_fwd_any & !t_fwd_bad &
+		     !r_req2.is_store & !r_req2.is_atomic & !r_req2.is_ll &
+		     !r_req2.spans_cacheline & !r_req2.unaligned &
+		     ((r_req2.op == MEM_LBU) | (r_req2.op == MEM_LHU) |
+		      (r_req2.op == MEM_LW) | (r_req2.op == MEM_LD));
+	t_fwd_ok = t_fwd_wait & !t_fwd_nodata;
+     end // always_comb
 
    wire [N_MQ_ENTRIES-1:0] w_hit_busy_addrs;
    logic [N_MQ_ENTRIES-1:0] r_hit_busy_addrs;
@@ -1771,19 +1913,13 @@ module nu_l1d(clk,
 
    always_comb
      begin
-	n_cache_hits = r_cache_hits;
-	n_cache_misses = r_cache_misses;
-	n_cache_accesses = r_cache_accesses;
-	if(r_got_req2)
-	  begin
-	     n_cache_accesses = r_cache_accesses + 64'd1;
-	  end
-	if(r_state == HANDLE_RELOAD)
-	  begin
-	     n_cache_misses = r_cache_misses + 64'd1;
-	  end
-	
-	n_cache_hits = r_cache_accesses - r_cache_misses;
+	/* count load lookups (superdupersparc 11aaad1): a fast hit, or a tag miss.
+	 * Stores, atomics, TLB misses and present-but-busy replays are not
+	 * counted (every accepted port-2 request used to count as an access but
+	 * only reloads as misses, so replays showed up as hits) */
+	n_cache_hits = r_cache_hits + {63'd0, t_ctr_load_hit};
+	n_cache_misses = r_cache_misses + {63'd0, t_ctr_load_miss};
+	n_cache_accesses = r_cache_accesses + {63'd0, t_ctr_load_hit | t_ctr_load_miss};
      end // always_comb
    
 
@@ -1803,6 +1939,9 @@ module nu_l1d(clk,
 	n_stall_store = 1'b0;
 	
 	t_push_miss = 1'b0;
+	n_fwd_replay = 1'b0;
+	t_ctr_load_hit = 1'b0;
+	t_ctr_load_miss = 1'b0;
 	t_req2_pa = r_req2;
 	n_pending_tlb_miss  = r_pending_tlb_miss;
 	n_pending_tlb_zero_page = r_pending_tlb_zero_page;
@@ -1892,7 +2031,22 @@ module nu_l1d(clk,
 		  t_core_mem_rsp.mark_page_dirty = w_tlb_st_not_dirty;
 		  t_core_mem_rsp.addr = r_req2.addr;
 	       end // if (r_req2.is_store)
-	     else if(w_port2_rd_hit & !r_got_rd_retry)
+	     else if(t_fwd_ok & !r_got_rd_retry)
+	       begin
+		  /* every byte of the load is written by older stores still in the MQ:
+		   * answer from them (youngest writer per byte) */
+		  t_core_mem_rsp.data = t_fwd_rsp_data;
+		  t_core_mem_rsp.dst_valid = r_req2.dst_valid;
+		  t_core_mem_rsp_valid = 1'b1;
+		  t_ctr_load_hit = 1'b1;
+	       end
+	     else if(t_fwd_wait & (r_fwd_wait_cnt != 5'd31))
+	       begin
+		  /* covered, but a store's data (or the response slot) is not free
+		   * yet: hold port 2 and look again */
+		  n_fwd_replay = 1'b1;
+	       end
+	     else if(w_port2_rd_hit & !r_got_rd_retry & !r_fwd_is_replay)
 	       begin
 `ifdef DEBUG
 		  $display("cycle %d load on port2 hit cache for pc %x, addr %x, got data %x, t_data2 = %x, t_shift_2 = %x, shift = %d", 
@@ -1904,6 +2058,7 @@ module nu_l1d(clk,
                   t_core_mem_rsp.dst_valid = t_rsp_dst_valid2;
                   t_core_mem_rsp_valid = 1'b1;
 		  t_core_mem_rsp.has_cause = r_req2.spans_cacheline;
+		  t_ctr_load_hit = 1'b1;
 `ifdef VERILATOR
 		  pt_l1d_pass1_hit(r_cycle,
 				   {{ (32-`LG_ROB_ENTRIES){1'b0}}, r_req2.rob_ptr});				   
@@ -1912,6 +2067,7 @@ module nu_l1d(clk,
 	     else
 	   begin
 		  t_push_miss = 1'b1;
+		  t_ctr_load_miss = !w_port2_hit_cache;
 	       end
 	  end // if (r_got_req2)
      end // always_comb
@@ -2076,7 +2232,7 @@ module nu_l1d(clk,
 	n_req = r_req;
 
 	t_tlb_xlat_replay = 1'b0;
-	core_store_data_ack = 1'b0;
+	t_head_sd_ack = 1'b0;
 	
 	n_port1_req_valid = 1'b0;
 	n_port1_req_uc = 1'b0;
@@ -2272,12 +2428,15 @@ module nu_l1d(clk,
 		      begin
 			 if(t_mem_head.is_store | t_mem_head.is_atomic)
 			   begin
-			      if(w_st_amo_grad && (core_store_data_valid ? (t_mem_head.rob_ptr == core_store_data.rob_ptr) : 1'b0) )
+			      if(w_st_amo_grad && (r_mq_sd_valid[r_mq_head_ptr[`LG_MRQ_ENTRIES-1:0]] |
+						   (core_store_data_valid ? (t_mem_head.rob_ptr == core_store_data.rob_ptr) : 1'b0)) )
 				begin
 				   t_pop_mq = 1'b1;
-				   core_store_data_ack = 1'b1;
+				   t_head_sd_ack = !r_mq_sd_valid[r_mq_head_ptr[`LG_MRQ_ENTRIES-1:0]];
 				   n_req = t_mem_head;
-				   n_req.data = core_store_data.data;
+				   n_req.data = r_mq_sd_valid[r_mq_head_ptr[`LG_MRQ_ENTRIES-1:0]] ?
+						r_mq_sd[r_mq_head_ptr[`LG_MRQ_ENTRIES-1:0]] :
+						core_store_data.data;
 				   t_cache_idx = t_mem_head.addr[IDX_STOP-1:IDX_START];
 				   t_cache_tag = t_mem_head.addr[`PA_WIDTH-1:`LG_PG_SZ];
 				   t_addr = t_mem_head.addr;
@@ -2541,7 +2700,10 @@ module nu_l1d(clk,
 	t_tlb_xlat = 1'b0;
 	n_tlb_addr = r_tlb_addr;
 	
-	t_accept = t_new_req & (t_got_req ? n_last_wr : 1'b1) & !w_reload_line;
+	/* a held load replays under the same rule as a new request: not while
+	 * port 1 answers a read this cycle (the response's rob_ptr is shared) */
+	t_fwd_replay_go = r_fwd_replay & (t_got_req ? n_last_wr : 1'b1);
+	t_accept = t_new_req & (t_got_req ? n_last_wr : 1'b1) & !w_reload_line & !n_fwd_replay & !r_fwd_replay;
 
 	if(w_got_reload_pf)
 	  begin
@@ -2551,7 +2713,7 @@ module nu_l1d(clk,
 	     n_req2.cause = (r_req2.is_store | r_req2.is_atomic) ? 
 			    STORE_PAGE_FAULT : LOAD_PAGE_FAULT;
 	  end
-	else if(t_replay_req2)
+	else if(t_replay_req2 | t_fwd_replay_go)
 	  begin
 	     t_cache_idx2 = r_req2.addr[IDX_STOP-1:IDX_START];
 	     t_cache_tag2 = r_req2.addr[`PA_WIDTH-1:`LG_PG_SZ];

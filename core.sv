@@ -69,6 +69,8 @@ module core(clk,
 	    clear_tlb,
 	    paging_active,
 	    page_table_root,
+	    pmu_sel,
+	    pmu_value,
 	    mode64,
 	    head_of_rob_ptr_valid,
 	    head_of_rob_ptr,
@@ -172,6 +174,9 @@ module core(clk,
    output	      clear_tlb;
    output logic	      paging_active;
    output logic [63:0] page_table_root;
+   /* HW_TOPDOWN counter select / value (registered; see the counter bank) */
+   input logic [3:0]  pmu_sel;
+   output logic [47:0] pmu_value;
    
    output logic	mode64;
    output logic head_of_rob_ptr_valid;
@@ -2620,4 +2625,89 @@ module core(clk,
 `endif
    
    
+   /* top-down slot classification for the HW_TOPDOWN counters (r9999 6bab220).
+    * Allocation is the dispatch point: 2 slots per cycle.  w_td_avail = how many
+    * uops the decode queue offers; t_td_be0/1 = why an offered slot did not
+    * allocate:
+    *   1 ROB full  2 uop queue full  3 free list short  4 oldest-first pending
+    *   (axpcore has none: always 0)  5 pending fault  6 other  7 pairing rule
+    *   (slot 1 only: serializing second uop) */
+   wire [1:0] w_td_avail = t_dq_empty ? 2'd0 : (t_dq_next_empty ? 2'd1 : 2'd2);
+   logic [2:0] t_td_be0, t_td_be1;
+   always_comb
+     begin
+	t_td_be0 = 3'd0;
+	t_td_be1 = 3'd0;
+	if((w_td_avail != 2'd0) & !t_alloc)
+	  begin
+	     t_td_be0 = t_rob_full ? 3'd1 :
+			t_uq_full ? 3'd2 :
+			!t_enough_iprfs ? 3'd3 :
+			r_pending_fault ? 3'd5 : 3'd6;
+	  end
+	if((w_td_avail == 2'd2) & t_alloc & !t_alloc_two)
+	  begin
+	     t_td_be1 = t_rob_next_full ? 3'd1 :
+			t_uq_next_full ? 3'd2 :
+			!t_enough_next_iprfs ? 3'd3 :
+			t_uop2.serializing_op ? 3'd7 : 3'd6;
+	  end
+     end // always_comb
+
+`ifdef HW_TOPDOWN
+   /* HW_TOPDOWN: synthesizable top-down counters.  pmu_sel picks one, pmu_value
+    * is that counter one cycle later (core_l1d_l1i adds a stage).  The events
+    * are flopped first (r_td_*) so each 48-bit adder sees only flops.
+    *   0 cycles                     1 uops retired        2 uops allocated
+    *   3 frontend-latency slots (ACTIVE, nothing offered: 2 per cycle)
+    *   4 frontend-bandwidth slots (ACTIVE, one offered: 1 per cycle)
+    *   5..11 offered-but-not-allocated slots by reason 1..7 (above)
+    *   12 cycles outside ACTIVE (restart, drain, traps, serialization)
+    *   13..15 read 0 */
+   localparam N_PMU = 13;
+   logic [47:0] r_pmu[N_PMU-1:0];
+   logic [1:0] 	r_td_avail, r_td_nalloc, r_td_nret;
+   logic [2:0] 	r_td_be0, r_td_be1;
+   logic 	r_td_active;
+   logic [1:0] 	t_pmu_inc[N_PMU-1:0];
+   logic [47:0] r_pmu_value;
+   assign pmu_value = r_pmu_value;
+   always_ff@(posedge clk)
+     begin
+	r_td_active <= (r_state == ACTIVE);
+	r_td_avail <= w_td_avail;
+	r_td_nalloc <= t_alloc ? (t_alloc_two ? 2'd2 : 2'd1) : 2'd0;
+	r_td_nret <= t_retire ? (t_retire_two ? 2'd2 : 2'd1) : 2'd0;
+	r_td_be0 <= t_td_be0;
+	r_td_be1 <= t_td_be1;
+     end // always_ff
+   always_comb
+     begin
+	t_pmu_inc[0] = 2'd1;
+	t_pmu_inc[1] = r_td_nret;
+	t_pmu_inc[2] = r_td_nalloc;
+	t_pmu_inc[3] = (r_td_active & (r_td_avail == 2'd0)) ? 2'd2 : 2'd0;
+	t_pmu_inc[4] = (r_td_active & (r_td_avail == 2'd1)) ? 2'd1 : 2'd0;
+	for(integer k = 1; k < 8; k = k + 1)
+	  begin
+	     /* be0 is set only when nothing allocated, be1 only when one did: at
+	      * most one of them names a reason in a cycle */
+	     t_pmu_inc[4 + k] = !r_td_active ? 2'd0 :
+				(r_td_be0 == k[2:0]) ? r_td_avail :
+				(r_td_be1 == k[2:0]) ? 2'd1 : 2'd0;
+	  end
+	t_pmu_inc[12] = r_td_active ? 2'd0 : 2'd1;
+     end // always_comb
+   always_ff@(posedge clk)
+     begin
+	for(integer k = 0; k < N_PMU; k = k + 1)
+	  begin
+	     r_pmu[k] <= reset ? 48'd0 : (r_pmu[k] + {46'd0, t_pmu_inc[k]});
+	  end
+	r_pmu_value <= (pmu_sel < N_PMU) ? r_pmu[pmu_sel] : 48'd0;
+     end // always_ff
+`else
+   assign pmu_value = 48'd0;
+`endif
+
 endmodule

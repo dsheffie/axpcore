@@ -609,6 +609,25 @@ int check_insn_bytes(long long pc, int data) {
 }
 
 static long long lrc = -1;
+
+/* HW_TOPDOWN counters (core.sv, core_l1d_l1i.sv): the main loop sweeps pmu_sel
+ * over 0..31 and keeps the latest value of each, as a board would read them */
+static bool g_pmu_report = false;
+static uint64_t g_pmu_val[32] = {0};
+static void pmu_report() {
+  static const char *names[22] = {
+    "cycles", "retired", "allocated", "fe_lat_slots", "fe_bw_slots",
+    "be_rob_full", "be_uq_full", "be_freelist", "be_oldest_first", "be_pending_fault",
+    "be_other", "be_pairing", "not_active_cyc", "-", "-", "-",
+    "l1i_acc", "l1i_hit", "l1d_acc", "l1d_hit", "l2_acc", "l2_hit"
+  };
+  for(int i = 0; i < 22; i++) {
+    if(names[i][0] == '-') {
+      continue;
+    }
+    std::cout << "[pmu] " << i << " " << names[i] << " = " << g_pmu_val[i] << "\n";
+  }
+}
 static uint64_t record_insns_retired = 0;
 
 static int pl_regs[32] = {0};
@@ -965,6 +984,7 @@ int main(int argc, char **argv) {
       ("pipeend", po::value<uint64_t>(&pipeend)->default_value(~0UL), "when to stop logging")
       ("pipeip", po::value<uint64_t>(&pipeip)->default_value(0), "when to start logging")
       ("pipeipcnt", po::value<uint64_t>(&pipeipcnt)->default_value(0), "when to start logging")      
+      ("pmu", po::value<bool>(&g_pmu_report)->default_value(false), "print the HW_TOPDOWN counters (read through pmu_sel/pmu_value) at exit")
       ("maxcycle", po::value<uint64_t>(&max_cycle)->default_value(1UL<<34), "maximum cycles")
       ("maxicnt", po::value<uint64_t>(&max_icnt)->default_value(1UL<<50), "maximum icnt")
       ("trace,t", po::value<bool>(&trace_retirement)->default_value(false), "trace retired instruction stream")
@@ -1730,6 +1750,9 @@ int main(int argc, char **argv) {
       got_putchar = false;
     }
     ++cycle;
+    /* HW_TOPDOWN: sweep the select; pmu_value is the select of two cycles ago */
+    g_pmu_val[(cycle - 2) & 31] = tb->pmu_value;
+    tb->pmu_sel = cycle & 31;
     if((cycle & (((1UL<<16) -1))) == 0) {
       //printf("%lu mem ops\n", num_mem_ops);
       mem_txn_log << cycle << "," << num_mem_ops << "\n";
@@ -2074,6 +2097,10 @@ int main(int argc, char **argv) {
     std::cout << "instructions retired = " << insns_retired << "\n";
   }
   
+  if(g_pmu_report) {
+    pmu_report();
+  }
+
   std::cout << "simulation took " << t0 << " seconds, " << (insns_retired/t0)
 	    << " insns per second\n";
 

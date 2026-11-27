@@ -108,7 +108,7 @@ module l1i_2way(clk,
    input logic 			took_branch;
    input logic 			branch_fault;
    
-   input logic [`LG_BPU_TBL_SZ-1:0] bpu_idx;
+   input logic [`LG_PHT_SZ-1:0] bpu_idx;
 
    
    output insn_fetch_t insn;
@@ -166,65 +166,6 @@ module l1i_2way(clk,
    logic 				  r_take_br;
    
    logic [(`M_WIDTH-1):0] 		  r_btb[BTB_ENTRIES-1:0];
-   /* branch-predictor update state kept in the front end (291b0cb, bpu_update_indirection):
-    * every pushed fetch group writes its predictor metadata here and its insns carry only
-    * r_bpu_idx; at retire the core hands back bpu_idx and l1i looks the state up.
-    * 2^LG_BPU_TBL_SZ entries >> the insns that can be in flight (FQ + DQ + ROB + stages),
-    * so a live entry never wraps. */
-   localparam N_BPU_TBL = 1 << `LG_BPU_TBL_SZ;
-   logic [`LG_PHT_SZ-1:0] 		  r_bpu_tbl[N_BPU_TBL-1:0];
-   logic [`LG_BPU_TBL_SZ-1:0] 		  r_bpu_idx;
-   logic 				  t_bpu_alloc;
-   wire [`LG_PHT_SZ-1:0] 		  w_branch_pht_idx = r_bpu_tbl[bpu_idx];
-   /* BTB: indexed by pc ^ the newest history bits (the original gshare hash, kept
-    * separate from the PHT index so a bimodal PHT does not change indirect prediction) */
-   wire [`LG_BTB_SZ-1:0] 		  w_btb_n_idx;
-   logic [`LG_BTB_SZ-1:0] 		  r_btb_idx;
-   logic [`LG_BTB_SZ-1:0] 		  r_bpu_btb_idx[N_BPU_TBL-1:0];
-`ifdef ENABLE_ITTAGE
-   /* r9999 mini-ITTAGE.  Entry: [ITT_W-1] valid, [ITT_W-2 -: ITT_TAG_W] tag,
-    * [M_WIDTH+1:M_WIDTH] conf, [M_WIDTH-1:0] target */
-   localparam ITT_W = 1 + `ITT_TAG_W + 2 + `M_WIDTH;
-   logic [`LG_ITT_SZ-1:0] 		  t_itt_n_idx, r_itt_idx;
-   logic [`ITT_TAG_W-1:0] 		  t_itt_n_tag, r_itt_tag;
-   logic [ITT_W-1:0] 			  r_itt_out, t_itt_wr_data;
-   logic 				  t_itt_hit, t_itt_wr;
-   logic [`LG_ITT_SZ-1:0] 		  r_bpu_itt_idx[N_BPU_TBL-1:0];
-   logic [`ITT_TAG_W-1:0] 		  r_bpu_itt_tag[N_BPU_TBL-1:0];
-   logic 				  r_bpu_itt_hit[N_BPU_TBL-1:0];
-   logic [ITT_W-1:0] 			  r_bpu_itt_ent[N_BPU_TBL-1:0];
-   logic [`LG_ITT_SZ-1:0] 		  t_ittu_idx;
-   logic [`ITT_TAG_W-1:0] 		  t_ittu_tag;
-   logic 				  t_ittu_hit;
-   logic [1:0] 				  t_ittu_conf;
-   logic [ITT_W-1:0] 			  t_ittu_ent;
-`endif
-   /* direction bits after the TAGE override, in r_pht_out_vec's layout (bit 2k+1 = slot k) */
-   logic [7:0] 				  t_pht_pred_vec;
-`ifdef ENABLE_TAGE
-   /* r9999 mini-TAGE (l1i.sv 9a7e9df/3d0a7ab).  Tagged entry: [16] valid, [15:7] tag,
-    * [6:5] slot, [4:2] 3b ctr, [1:0] useful */
-   localparam T1_W = 1 + `TAGE_TAG_W + 2 + 3 + 2;
-   logic [`LG_TAGE_SZ-1:0] 		  t_t1_n_idx, r_t1_idx, t_t2_n_idx, r_t2_idx;
-   logic [`TAGE_TAG_W-1:0] 		  t_t1_n_tag, r_t1_tag, t_t2_n_tag, r_t2_tag;
-   logic [T1_W-1:0] 			  r_t1_out, r_t2_out;
-   logic 				  t_t1_hit, t_t2_hit;
-   /* fetch-time copies per bpu entry (blind update at retire) */
-   logic [`LG_TAGE_SZ-1:0] 		  r_bpu_t1_idx[N_BPU_TBL-1:0], r_bpu_t2_idx[N_BPU_TBL-1:0];
-   logic [`TAGE_TAG_W-1:0] 		  r_bpu_t1_tag[N_BPU_TBL-1:0], r_bpu_t2_tag[N_BPU_TBL-1:0];
-   logic 				  r_bpu_t1_hit[N_BPU_TBL-1:0], r_bpu_t2_hit[N_BPU_TBL-1:0];
-   logic [T1_W-1:0] 			  r_bpu_t1_ent[N_BPU_TBL-1:0], r_bpu_t2_ent[N_BPU_TBL-1:0];
-   /* retire stage, aligned with r_pht_update / r_pht_update_out */
-   logic [`LG_TAGE_SZ-1:0] 		  r_t1u_idx, r_t2u_idx;
-   logic [`TAGE_TAG_W-1:0] 		  r_t1u_tag, r_t2u_tag;
-   logic 				  r_t1u_hit, r_t2u_hit;
-   logic [T1_W-1:0] 			  r_t1u_ent, r_t2u_ent;
-   logic 				  t_t1_provider, t_t2_provider, t_t1_wr, t_t2_wr;
-   logic 				  t_prov_pred, t_alt_pred, t_t1_free, t_t2_free;
-   logic [2:0] 				  t_t1_ctr, t_t2_ctr;
-   logic [1:0] 				  t_t1_u, t_t2_u, t_pht_old;
-   logic [T1_W-1:0] 			  t_t1_wr_data, t_t2_wr_data;
-`endif
    
    
    logic [(`N_PD_BITS*WORDS_PER_CL)-1:0]  w_jump_out0, w_jump_out1;
@@ -597,13 +538,13 @@ endfunction
 	  end
 	else if(branch_pc_is_indirect & branch_pc_valid)
 	  begin
-	     r_btb[r_bpu_btb_idx[bpu_idx]] <= target_pc;
+	     r_btb[bpu_idx[(`LG_BTB_SZ-1):0]] <= target_pc;
 	  end	
      end // always_ff@ (posedge clk)
 
    always_ff@(posedge clk)
      begin
-	r_btb_pc <= reset ? 'd0 : r_btb[w_btb_n_idx];
+	r_btb_pc <= reset ? 'd0 : r_btb[n_pht_idx[(`LG_BTB_SZ-1):0]];
      end
 
 
@@ -684,15 +625,15 @@ endfunction
 	t_insn_data3 = select_cl32(w_array, t_insn_idx + 2'd2);
 	t_insn_data4 = select_cl32(w_array, t_insn_idx + 2'd3);
 
-	r_pht_out = t_insn_idx == 2'd0 ? t_pht_pred_vec[1:0] :
-		    t_insn_idx == 2'd1 ? t_pht_pred_vec[3:2] :
-		    t_insn_idx == 2'd2 ? t_pht_pred_vec[5:4] :
-		    t_pht_pred_vec[7:6];
+	r_pht_out = t_insn_idx == 2'd0 ? r_pht_out_vec[1:0] :
+		    t_insn_idx == 2'd1 ? r_pht_out_vec[3:2] :
+		    t_insn_idx == 2'd2 ? r_pht_out_vec[5:4] :
+		    r_pht_out_vec[7:6];
 	
-	t_tcb0 = (((t_pd0 == 'd1) & (t_pht_pred_vec[1]==1'b0)) | (t_pd0 == 'd0))==1'b0;
-	t_tcb1 = (((t_pd1 == 'd1) & (t_pht_pred_vec[3]==1'b0)) | (t_pd1 == 'd0))==1'b0;
-	t_tcb2 = (((t_pd2 == 'd1) & (t_pht_pred_vec[5]==1'b0)) | (t_pd2 == 'd0))==1'b0;
-	t_tcb3 = (((t_pd3 == 'd1) & (t_pht_pred_vec[7]==1'b0)) | (t_pd3 == 'd0))==1'b0;	
+	t_tcb0 = (((t_pd0 == 'd1) & (r_pht_out_vec[1]==1'b0)) | (t_pd0 == 'd0))==1'b0;
+	t_tcb1 = (((t_pd1 == 'd1) & (r_pht_out_vec[3]==1'b0)) | (t_pd1 == 'd0))==1'b0;
+	t_tcb2 = (((t_pd2 == 'd1) & (r_pht_out_vec[5]==1'b0)) | (t_pd2 == 'd0))==1'b0;
+	t_tcb3 = (((t_pd3 == 'd1) & (r_pht_out_vec[7]==1'b0)) | (t_pd3 == 'd0))==1'b0;	
 	
 	t_spec_branch_marker = ({1'b1,
 				 t_tcb3,
@@ -745,10 +686,10 @@ endfunction
 	endcase
 
 	t_branch_idx = t_taken_branch_idx[1:0] + t_insn_idx;
-	t_pht_out = t_branch_idx=='d0 ? t_pht_pred_vec[1:0] :
-		    t_branch_idx=='d1 ? t_pht_pred_vec[3:2] :
-		    t_branch_idx=='d2 ? t_pht_pred_vec[5:4] :
-		    t_pht_pred_vec[7:6];
+	t_pht_out = t_branch_idx=='d0 ? r_pht_out_vec[1:0] :
+		    t_branch_idx=='d1 ? r_pht_out_vec[3:2] :
+		    t_branch_idx=='d2 ? r_pht_out_vec[5:4] :
+		    r_pht_out_vec[7:6];
 	
 	t_first_pd = select_pd(w_jump, t_branch_idx);
 	
@@ -970,11 +911,7 @@ endfunction
 			      t_is_cflow = 1'b1;			 
 			      t_take_br = 1'b1;
 			      t_is_call = (t_pd == 'd6);
-`ifdef ENABLE_ITTAGE
-			      n_pc = t_itt_hit ? r_itt_out[`M_WIDTH-1:0] : r_btb_pc;
-`else
 			      n_pc = r_btb_pc;
-`endif
 			      t_push_insn = 1'b1;			      
 			   end
 			 else if(t_pd == 'd7)
@@ -1226,7 +1163,7 @@ endfunction
 	t_insn.pc = r_cache_pc;
 	t_insn.pred_target = n_pc;
 	t_insn.pred = t_taken_branch_idx=='d0;
-	t_insn.bpu_idx = r_bpu_idx;
+	t_insn.bpu_idx = r_pht_idx;
 `ifdef	ENABLE_CYCLE_ACCOUNTING
 	t_insn.fetch_cycle = r_cycle;
 `endif
@@ -1236,7 +1173,7 @@ endfunction
 	t_insn2.pc = w_cache_pc4;
 	t_insn2.pred_target = n_pc;
 	t_insn2.pred = t_taken_branch_idx=='d1;
-	t_insn2.bpu_idx = r_bpu_idx;
+	t_insn2.bpu_idx = r_pht_idx;
 `ifdef	ENABLE_CYCLE_ACCOUNTING
 	t_insn2.fetch_cycle = r_cycle;
 `endif
@@ -1246,7 +1183,7 @@ endfunction
 	t_insn3.pc = w_cache_pc8;
 	t_insn3.pred_target = n_pc;
 	t_insn3.pred = t_taken_branch_idx=='d2;
-	t_insn3.bpu_idx = r_bpu_idx;
+	t_insn3.bpu_idx = r_pht_idx;
 `ifdef	ENABLE_CYCLE_ACCOUNTING
 	t_insn3.fetch_cycle = r_cycle;
 `endif
@@ -1256,7 +1193,7 @@ endfunction
 	t_insn4.pc = w_cache_pc12;
 	t_insn4.pred_target = n_pc;
 	t_insn4.pred = t_taken_branch_idx=='d3;
-	t_insn4.bpu_idx = r_bpu_idx;
+	t_insn4.bpu_idx = r_pht_idx;
 `ifdef	ENABLE_CYCLE_ACCOUNTING
 	t_insn4.fetch_cycle = r_cycle;
 `endif
@@ -1278,177 +1215,6 @@ endfunction
 	t_last_ram_value = w_hit1;
      end
    
-   always_comb
-     begin
-	t_bpu_alloc = t_push_insn | t_push_insn2 | t_push_insn3 | t_push_insn4;
-     end
-
-   always_ff@(posedge clk)
-     begin
-	if(t_bpu_alloc)
-	  begin
-	     r_bpu_tbl[r_bpu_idx] <= r_pht_idx;
-	     r_bpu_btb_idx[r_bpu_idx] <= r_btb_idx;
-`ifdef ENABLE_ITTAGE
-	     r_bpu_itt_idx[r_bpu_idx] <= r_itt_idx;
-	     r_bpu_itt_tag[r_bpu_idx] <= r_itt_tag;
-	     r_bpu_itt_hit[r_bpu_idx] <= t_itt_hit;
-	     r_bpu_itt_ent[r_bpu_idx] <= r_itt_out;
-`endif
-`ifdef ENABLE_TAGE
-	     r_bpu_t1_idx[r_bpu_idx] <= r_t1_idx;
-	     r_bpu_t1_tag[r_bpu_idx] <= r_t1_tag;
-	     r_bpu_t1_hit[r_bpu_idx] <= t_t1_hit;
-	     r_bpu_t1_ent[r_bpu_idx] <= r_t1_out;
-	     r_bpu_t2_idx[r_bpu_idx] <= r_t2_idx;
-	     r_bpu_t2_tag[r_bpu_idx] <= r_t2_tag;
-	     r_bpu_t2_hit[r_bpu_idx] <= t_t2_hit;
-	     r_bpu_t2_ent[r_bpu_idx] <= r_t2_out;
-`endif
-	  end
-     end
-
-   always_ff@(posedge clk)
-     begin
-	r_bpu_idx <= reset ? 'd0 : (t_bpu_alloc ? r_bpu_idx + 'd1 : r_bpu_idx);
-	r_btb_idx <= w_btb_n_idx;
-     end
-
-`ifdef ENABLE_TAGE
-   always_ff@(posedge clk)
-     begin
-	r_t1_idx <= t_t1_n_idx;
-	r_t1_tag <= t_t1_n_tag;
-	r_t2_idx <= t_t2_n_idx;
-	r_t2_tag <= t_t2_n_tag;
-	r_t1u_idx <= r_bpu_t1_idx[bpu_idx];
-	r_t1u_tag <= r_bpu_t1_tag[bpu_idx];
-	r_t1u_hit <= r_bpu_t1_hit[bpu_idx];
-	r_t1u_ent <= r_bpu_t1_ent[bpu_idx];
-	r_t2u_idx <= r_bpu_t2_idx[bpu_idx];
-	r_t2u_tag <= r_bpu_t2_tag[bpu_idx];
-	r_t2u_hit <= r_bpu_t2_hit[bpu_idx];
-	r_t2u_ent <= r_bpu_t2_ent[bpu_idx];
-     end
-
-   ram1r1w #(.WIDTH(T1_W), .LG_DEPTH(`LG_TAGE_SZ)) t1
-     (
-      .clk(clk),
-      .rd_addr(t_t1_n_idx),
-      .wr_addr(t_init_pht ? r_init_pht_idx[`LG_TAGE_SZ-1:0] : r_t1u_idx),
-      .wr_data(t_t1_wr_data),
-      .wr_en(t_t1_wr),
-      .rd_data(r_t1_out)
-      );
-
-   ram1r1w #(.WIDTH(T1_W), .LG_DEPTH(`LG_TAGE_SZ)) t2
-     (
-      .clk(clk),
-      .rd_addr(t_t2_n_idx),
-      .wr_addr(t_init_pht ? r_init_pht_idx[`LG_TAGE_SZ-1:0] : r_t2u_idx),
-      .wr_data(t_t2_wr_data),
-      .wr_en(t_t2_wr),
-      .rd_data(r_t2_out)
-      );
-`endif
-
-   assign w_btb_n_idx = r_spec_gbl_hist[`LG_BTB_SZ-1:0] ^ n_cache_pc[`LG_BTB_SZ+3:4];
-
-`ifdef ENABLE_ITTAGE
-   /* mini-ITTAGE lookup + retire update (r9999 l1i.sv) */
-   always_comb
-     begin
-	t_itt_n_idx = n_cache_pc[`LG_ITT_SZ+1:2] ^ r_spec_gbl_hist[7:0] ^ r_spec_gbl_hist[15:8];
-	t_itt_n_tag = n_cache_pc[`LG_ITT_SZ+`ITT_TAG_W+1:`LG_ITT_SZ+2] ^ r_spec_gbl_hist[15:7] ^ {r_spec_gbl_hist[6:0], 2'd0};
-	t_itt_hit = r_itt_out[ITT_W-1] && (r_itt_out[ITT_W-2:`M_WIDTH+2] == r_itt_tag);
-	t_ittu_idx = r_bpu_itt_idx[bpu_idx];
-	t_ittu_tag = r_bpu_itt_tag[bpu_idx];
-	t_ittu_hit = r_bpu_itt_hit[bpu_idx];
-	t_ittu_ent = r_bpu_itt_ent[bpu_idx];
-	t_ittu_conf = t_ittu_ent[`M_WIDTH+1:`M_WIDTH];
-	t_itt_wr = 1'b0;
-	t_itt_wr_data = {1'b1, t_ittu_tag, t_ittu_conf, target_pc};
-	if(t_init_pht)
-	  begin
-	     t_itt_wr = 1'b1;
-	     t_itt_wr_data = 'd0;
-	  end
-	else if(branch_pc_valid && branch_pc_is_indirect)
-	  begin
-	     if(t_ittu_hit)
-	       begin
-		  /* the ITT provided: confirm, or weaken and finally replace the target */
-		  t_itt_wr = 1'b1;
-		  if(!branch_fault)
-		    begin
-		       t_itt_wr_data = {1'b1, t_ittu_tag, (t_ittu_conf == 2'd3) ? 2'd3 : t_ittu_conf + 2'd1, target_pc};
-		    end
-		  else if(t_ittu_conf != 2'd0)
-		    begin
-		       t_itt_wr_data = {t_ittu_ent[ITT_W-1:`M_WIDTH+2], t_ittu_conf - 2'd1, t_ittu_ent[`M_WIDTH-1:0]};
-		    end
-		  else
-		    begin
-		       t_itt_wr_data = {1'b1, t_ittu_tag, 2'd0, target_pc};
-		    end
-	       end
-	     else if(branch_fault)
-	       begin
-		  /* the BTB provided and missed: allocate here if free, else age it */
-		  t_itt_wr = 1'b1;
-		  t_itt_wr_data = (!t_ittu_ent[ITT_W-1] || (t_ittu_conf == 2'd0)) ?
-				  {1'b1, t_ittu_tag, 2'd0, target_pc} :
-				  {t_ittu_ent[ITT_W-1:`M_WIDTH+2], t_ittu_conf - 2'd1, t_ittu_ent[`M_WIDTH-1:0]};
-	       end
-	  end
-     end // always_comb
-
-   ram1r1w #(.WIDTH(ITT_W), .LG_DEPTH(`LG_ITT_SZ)) itt
-     (
-      .clk(clk),
-      .rd_addr(t_itt_n_idx),
-      .wr_addr(t_init_pht ? r_init_pht_idx[`LG_ITT_SZ-1:0] : t_ittu_idx),
-      .wr_data(t_itt_wr_data),
-      .wr_en(t_itt_wr),
-      .rd_data(r_itt_out)
-      );
-
-   always_ff@(posedge clk)
-     begin
-	r_itt_idx <= t_itt_n_idx;
-	r_itt_tag <= t_itt_n_tag;
-     end
-`endif
-
-   always_comb
-     begin
-	t_pht_pred_vec = r_pht_out_vec;
-`ifdef ENABLE_TAGE
-	/* index/tag from the same pc + history the PHT read uses, so the registered
-	 * reads line up with r_cache_pc (r9999 folds: 10b index, 9b tag) */
-	t_t1_n_idx = n_cache_pc[`LG_TAGE_SZ+3:4] ^ r_spec_gbl_hist[9:0] ^ {4'd0, r_spec_gbl_hist[15:10]};
-	t_t1_n_tag = n_cache_pc[`LG_TAGE_SZ+`TAGE_TAG_W+3:`LG_TAGE_SZ+4] ^ r_spec_gbl_hist[15:7] ^
-		     {r_spec_gbl_hist[6:0], 2'd0};
-	/* T2 folds all 48 history bits */
-	t_t2_n_idx = n_cache_pc[`LG_TAGE_SZ+3:4] ^ r_spec_gbl_hist[9:0] ^ r_spec_gbl_hist[19:10] ^
-		     r_spec_gbl_hist[29:20] ^ r_spec_gbl_hist[39:30] ^ {2'd0, r_spec_gbl_hist[47:40]};
-	t_t2_n_tag = n_cache_pc[`LG_TAGE_SZ+`TAGE_TAG_W+3:`LG_TAGE_SZ+4] ^ r_spec_gbl_hist[47:39] ^
-		     r_spec_gbl_hist[38:30] ^ r_spec_gbl_hist[29:21] ^ r_spec_gbl_hist[20:12] ^
-		     r_spec_gbl_hist[11:3] ^ {r_spec_gbl_hist[2:0], 6'd0};
-	t_t1_hit = r_t1_out[16] && (r_t1_out[15:7] == r_t1_tag);
-	t_t2_hit = r_t2_out[16] && (r_t2_out[15:7] == r_t2_tag);
-	if(t_t1_hit)
-	  begin
-	     t_pht_pred_vec[{r_t1_out[6:5], 1'b1}] = r_t1_out[4];
-	  end
-	/* longest matching history wins its slot */
-	if(t_t2_hit)
-	  begin
-	     t_pht_pred_vec[{r_t2_out[6:5], 1'b1}] = r_t2_out[4];
-	  end
-`endif
-     end // always_comb
-
    //compute_pht_idx cpi0 (.pc(n_cache_pc), .hist(r_spec_gbl_hist), .idx(n_pht_idx));
    compute_pht_idx cpi0 (.pc({n_cache_pc[63:4], 4'd0}), .hist(r_spec_gbl_hist), .idx(n_pht_idx));
 
@@ -1467,12 +1233,6 @@ endfunction
    always_comb
      begin
 	t_pht_val = 'd0;
-`ifdef ENABLE_TAGE
-	t_pht_old = (r_branch_pc[3:2] == 2'd0) ? r_pht_update_out[1:0] :
-		    (r_branch_pc[3:2] == 2'd1) ? r_pht_update_out[3:2] :
-		    (r_branch_pc[3:2] == 2'd2) ? r_pht_update_out[5:4] :
-		    r_pht_update_out[7:6];
-`endif
 	case(r_branch_pc[3:2])
 	  2'd0:
 	    t_pht_val = r_pht_update_out[1:0];
@@ -1529,99 +1289,6 @@ endfunction
 	  2'd3:
 	    t_pht_val_vec = {t_pht_val, r_pht_update_out[5:0]};
 	endcase // case (r_branch_pc[4:3])
-`ifdef ENABLE_TAGE
-	/* tagged-table update from the fetch-time copies (blind writes, no read at
-	 * retire).  Provider = the longest table that hit for this branch's slot (T2,
-	 * then T1), else the bimodal; alt = the next shorter one.  Only the provider
-	 * trains.  A provider mispredict allocates in the first longer table whose
-	 * entry is free (!valid || u == 0), else ages every longer candidate. */
-	t_t2_provider = r_t2u_hit && (r_t2u_ent[6:5] == r_branch_pc[3:2]);
-	t_t1_provider = !t_t2_provider && r_t1u_hit && (r_t1u_ent[6:5] == r_branch_pc[3:2]);
-	t_t1_free = !r_t1u_ent[16] || (r_t1u_ent[1:0] == 2'd0);
-	t_t2_free = !r_t2u_ent[16] || (r_t2u_ent[1:0] == 2'd0);
-	t_prov_pred = t_t2_provider ? r_t2u_ent[4] : t_t1_provider ? r_t1u_ent[4] : t_pht_old[1];
-	t_alt_pred = (t_t2_provider && r_t1u_hit && (r_t1u_ent[6:5] == r_branch_pc[3:2])) ? r_t1u_ent[4] :
-		     t_pht_old[1];
-	t_t1_ctr = r_t1u_ent[4:2];
-	t_t1_u = r_t1u_ent[1:0];
-	t_t2_ctr = r_t2u_ent[4:2];
-	t_t2_u = r_t2u_ent[1:0];
-	t_t1_wr = 1'b0;
-	t_t2_wr = 1'b0;
-	t_t1_wr_data = r_t1u_ent;
-	t_t2_wr_data = r_t2u_ent;
-	if(t_init_pht)
-	  begin
-	     t_t1_wr = 1'b1;
-	     t_t1_wr_data = 'd0;
-	     t_t2_wr = 1'b1;
-	     t_t2_wr_data = 'd0;
-	  end
-	else if(r_pht_update)
-	  begin
-	     /* train the provider (the bimodal only when it provided) */
-	     if(t_t2_provider)
-	       begin
-		  t_do_pht_wr = 1'b0;
-		  t_t2_ctr = r_take_br ? ((t_t2_ctr == 3'd7) ? 3'd7 : t_t2_ctr + 3'd1) :
-			     ((t_t2_ctr == 3'd0) ? 3'd0 : t_t2_ctr - 3'd1);
-		  if((t_prov_pred == r_take_br) && (t_prov_pred != t_alt_pred) && (t_t2_u != 2'd3))
-		    begin
-		       t_t2_u = t_t2_u + 2'd1;
-		    end
-		  t_t2_wr = 1'b1;
-		  t_t2_wr_data = {1'b1, r_t2u_ent[15:7], r_t2u_ent[6:5], t_t2_ctr, t_t2_u};
-	       end
-	     else if(t_t1_provider)
-	       begin
-		  t_do_pht_wr = 1'b0;
-		  t_t1_ctr = r_take_br ? ((t_t1_ctr == 3'd7) ? 3'd7 : t_t1_ctr + 3'd1) :
-			     ((t_t1_ctr == 3'd0) ? 3'd0 : t_t1_ctr - 3'd1);
-		  if((t_prov_pred == r_take_br) && (t_prov_pred != t_alt_pred) && (t_t1_u != 2'd3))
-		    begin
-		       t_t1_u = t_t1_u + 2'd1;
-		    end
-		  t_t1_wr = 1'b1;
-		  t_t1_wr_data = {1'b1, r_t1u_ent[15:7], r_t1u_ent[6:5], t_t1_ctr, t_t1_u};
-	       end
-	     /* provider mispredicted: allocate in a longer table */
-	     if(t_prov_pred != r_take_br)
-	       begin
-		  if(!t_t2_provider && !t_t1_provider)
-		    begin
-		       if(t_t1_free)
-			 begin
-			    t_t1_wr = 1'b1;
-			    t_t1_wr_data = {1'b1, r_t1u_tag, r_branch_pc[3:2], r_take_br ? 3'd4 : 3'd3, 2'd0};
-			 end
-		       else if(t_t2_free)
-			 begin
-			    t_t2_wr = 1'b1;
-			    t_t2_wr_data = {1'b1, r_t2u_tag, r_branch_pc[3:2], r_take_br ? 3'd4 : 3'd3, 2'd0};
-			 end
-		       else
-			 begin
-			    t_t1_wr = 1'b1;
-			    t_t1_wr_data = {r_t1u_ent[16:2], r_t1u_ent[1:0] - 2'd1};
-			    t_t2_wr = 1'b1;
-			    t_t2_wr_data = {r_t2u_ent[16:2], r_t2u_ent[1:0] - 2'd1};
-			 end
-		    end
-		  else if(t_t1_provider)
-		    begin
-		       t_t2_wr = 1'b1;
-		       if(t_t2_free)
-			 begin
-			    t_t2_wr_data = {1'b1, r_t2u_tag, r_branch_pc[3:2], r_take_br ? 3'd4 : 3'd3, 2'd0};
-			 end
-		       else
-			 begin
-			    t_t2_wr_data = {r_t2u_ent[16:2], r_t2u_ent[1:0] - 2'd1};
-			 end
-		    end
-	       end
-	  end
-`endif
      end // always_comb
 
    
@@ -1641,7 +1308,7 @@ endfunction
 	     r_pht_idx <= n_pht_idx;
 	     r_last_spec_gbl_hist <= r_spec_gbl_hist;
 	     r_pht_update <= branch_pc_valid;
-	     r_pht_update_idx <= w_branch_pht_idx;
+	     r_pht_update_idx <= bpu_idx;
 	     r_take_br <= took_branch;
 	     r_branch_pc <= branch_pc;
 	  end
@@ -1710,7 +1377,7 @@ endfunction
      (
       .clk(clk),
       .rd_addr0(n_pht_idx),
-      .rd_addr1(w_branch_pht_idx),
+      .rd_addr1(bpu_idx),
       .wr_addr(t_init_pht ? r_init_pht_idx : r_pht_update_idx),
       .wr_data(t_init_pht ? 8'b01010101 : t_pht_val_vec),
       .wr_en(t_init_pht || t_do_pht_wr),

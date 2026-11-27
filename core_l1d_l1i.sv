@@ -73,6 +73,8 @@ module
 		   l1d_cache_hits,
 		   l2_cache_accesses,
 		   l2_cache_hits,
+		   pmu_sel,
+		   pmu_value,
 		   l1i_tlb_accesses,
 		   l1i_tlb_hits,		   
 		   l1d_tlb_accesses,
@@ -130,6 +132,10 @@ module
    output logic [63:0] 			l1d_cache_hits;
    output logic [63:0] 			l2_cache_accesses;
    output logic [63:0] 			l2_cache_hits;   
+   /* HW_TOPDOWN counters: 0-15 the core's (core.sv), 16-21 the L1I/L1D/L2
+    * access and hit counts; pmu_value follows pmu_sel two cycles later */
+   input logic [4:0] 			pmu_sel;
+   output logic [47:0] 			pmu_value;
 
    output logic [63:0] l1i_tlb_accesses;
    output logic [63:0] l1i_tlb_hits;
@@ -798,6 +804,24 @@ module
 	      .tlb_accesses(w_l1i_tlb_accesses)	      
 	      );
    	      
+   /* two stages on both sides: the core registers its pick, this side registers
+    * the cache counters' pick, then the final select (pmu_sel[4] a cycle late) */
+   wire [47:0] w_core_pmu_value;
+   logic [47:0] r_cache_pmu, r_pmu_value;
+   logic 	r_pmu_sel4;
+   assign pmu_value = r_pmu_value;
+   always_ff@(posedge clk)
+     begin
+	r_pmu_sel4 <= pmu_sel[4];
+	r_cache_pmu <= (pmu_sel[3:0] == 4'd0) ? l1i_cache_accesses[47:0] :
+		       (pmu_sel[3:0] == 4'd1) ? l1i_cache_hits[47:0] :
+		       (pmu_sel[3:0] == 4'd2) ? l1d_cache_accesses[47:0] :
+		       (pmu_sel[3:0] == 4'd3) ? l1d_cache_hits[47:0] :
+		       (pmu_sel[3:0] == 4'd4) ? l2_cache_accesses[47:0] :
+		       (pmu_sel[3:0] == 4'd5) ? l2_cache_hits[47:0] : 48'd0;
+	r_pmu_value <= r_pmu_sel4 ? r_cache_pmu : w_core_pmu_value;
+     end // always_ff
+
    core cpu (
 	     .clk(clk),
 	     .reset(reset),
@@ -814,6 +838,8 @@ module
 	     .clear_tlb(w_clear_tlb),
 	     .paging_active(w_paging_active),
 	     .page_table_root(w_page_table_root),
+	     .pmu_sel(pmu_sel[3:0]),
+	     .pmu_value(w_core_pmu_value),
 	     .mode64(w_mode64),
 	     .resume(resume),
 	     .memq_empty(memq_empty),
@@ -1134,6 +1160,8 @@ module core_l1d_l1i(clk,
 		     .l1i_tlb_hits(),
 		     .l1d_tlb_accesses(),
 		     .l1d_tlb_hits(),		     		     
+		     .pmu_sel(5'd0),
+		     .pmu_value(),
                      .monitor_ack(monitor_ack),
 		     .took_irq(took_irq),
                      .got_break(got_break),

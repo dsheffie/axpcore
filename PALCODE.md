@@ -355,3 +355,62 @@ no page tables at all.
 stqp / putc / rd_impure / wr_int.  our htif monitor path substitutes
 for the serial port initially.
 
+## TLB substrate: 21164 ITB/DTB, starting from r9999 `tlb.sv` (2026-11-28)
+
+Sources: Alpha 21164 HRM EC-QAEQD-TE (Jul 1996; local ~/alpha-fw/docs/21164_hrm.pdf) section 2.1.1.4, 2.1.4.1, 5.1.1-5.1.7,
+5.2.1-5.2.13; Alpha Architecture Ref Manual section 11 (PTE GH); PAL maps of NT A221164/A221264 and 164LX SRM OSF+VMS
+PALs (~/alpha-fw/nt4/pal/SUBSTRATE_*.md, ~/alpha-fw/164lx/unpack/README.md).
+
+**Size is not architectural.** No PAL we run indexes an entry. The 21164 itself: ITB 48-entry, DTB 64-entry (dual read
+ported), both fully associative, not-last-used (NLU) replacement. Keep `N_TLB_ENTRIES` a knob; start at 48 (r9999's
+characterised CAM) with the micro-TLB plan in front.
+
+**Keep from r9999 `tlb.sv`:** fully-assoc CAM + `r_tlb_written` valid bits; `find_lowest_set_bit` hit select (also makes
+the HRM-sanctioned VMS case "same VA in two DTB entries with identical data" harmless); registered outputs; `active=0`
+bypass path (becomes superpage); ASID|G match -> ASN|ASM; fixed-slice PageMask mux -> GH; separate I and D instances
+(henry's duplicate JTLB becomes the architecture, no shared table to keep coherent).
+
+**Delete:** even/odd page pair (pfn1/v1/d1/c1 + odd select: half the PTE storage, one mux off the crit path); TLBR/TLBP
+readback/probe; MIPS Random/Wired index. 8 KB base page (offset va[12:0]).
+
+**Entry contents (HRM write formats):**
+- ITB (Fig 5-2): VA<42:13> tag, ASN<6:0>, ASM, GH<1:0>, KRE ERE SRE URE, PFN<39:13>. No FOE, no write enables: FOE and
+  execute-protection beyond the 4 read enables are PALcode's job (it simply doesn't fill / takes IACCVIO).
+- DTB (Fig 5-30): VA<42:13> tag, ASN<6:0>, ASM, GH<1:0>, FOR FOW, KRE ERE SRE URE, KWE EWE SWE UWE, PFN<39:13>.
+  PTE valid bit is NOT stored.
+- ASN is 7 bits (MAX_ASN=127) on both, from ITB_ASN<10:4> / DTB_ASN<63:57>.
+
+**Fill protocol (NLU pointer, hardware-chosen slot):**
+- ITB: hardware latches ITB_TAG = faulting VA<42:13> on ITBMISS/IACCVIO (ITB_TAG is write-only, PAL never writes it on
+  21164). `HW_MTPR ITB_PTE` writes tag+PTE atomically into the NLU slot and bumps the pointer.
+- DTB: `HW_MTPR DTB_PTE` goes to a holding register; `HW_MTPR DTB_TAG` writes tag+held PTE into the NLU slot and bumps.
+- Copy exact: one pointer per TB, incremented by every `ITB_PTE` / `DTB_TAG` write (and by `*_PTE` reads), reset to entry 0
+  by `*_IA` and chip reset (which also clears valid bits). HRM calls it not-last-used; its observable behaviour is the
+  pointer described here, so that is what we build.
+
+**Invalidates (all match-based, no index):**
+- `*_IA`: clear every valid bit (+ reset pointer).
+- `*_IAP`: clear valid where ASM==0.
+- `*_IS`: invalidate the entry whose VA matches IS<42:13> AND (ASN == current ITB_ASN/DTB_ASN OR ASM). That is exactly a
+  normal lookup with the IS value as VA -> reuse the CAM search port, write 0 into the hit's valid bit.
+  HRM note: DTB_IS takes effect before the Ibox trap point; aborted only on ITB miss, PC mispredict, or user mode.
+
+**Readback: COPY EXACT, slow path OK (dsheffie 11-28: "copy back can be very slow if need be").** Read `*_PTE`
+-> copy the entry at the pointer into `*_PTE_TEMP`, return 0, bump the pointer; read `*_PTE_TEMP` -> the data, in the
+HRM read format (ITB Fig 5-3 with GHD<2:0> thermometer at <31:29>; DTB Fig 5-31). Only NT EV5 CALL_PAL 0x31 uses it,
+so it can be multi-cycle: the HW_MFPR holds (IPR reads already serialize in PALmode) while a registered, pipelined
+N:1 mux (or a 1-entry-per-cycle walk) produces the entry. Keep it off the lookup path entirely.
+
+**GH (large pages): COPY EXACT (dsheffie 11-28: "may" behaviour is often assumed by software).** ARM says hardware MAY
+map a whole GH block with one entry; the 21164/21264 do, so we do too: every entry honours GH<1:0> (8K/64K/512K/4M =
+mask 3-bit VA groups <15:13>,<18:16>,<21:19> in tag compare and pass them from VA into PA), via the r9999 pagemask
+fixed-slice mux (4 sizes instead of 7). Consequence kept exact: `*_IS` of any VA in a GH block drops the whole block.
+
+**Superpages (bypass, kernel mode only):**
+- ICSR SPE<1> / MCSR SP<1>: VA<42:41>=2 -> PA<39:13>=VA<39:13> (VA<40> ignored). OSF/VMS.
+- ICSR SPE<0> / MCSR SP<0> ("NT mode"): VA<42:30>=0x1FFE -> PA<39:30>=0, PA<29:13>=VA<29:13>. NT; the HRM says 21164-Pn
+  must always have SP<0> set.
+
+**Faults:** 43-bit VA; a non-sign-extended VA sets MM_STAT BAD_VA (+ACV). MM_STAT{WR,ACV,FOR,FOW,DTB_MISS,BAD_VA,RA,
+OPCODE}, VA and VA_FORM lock on a fault and unlock when the VA register is read (the `hw_mfpr zero,VA` in every NT
+refill path). Mode for the protection check = DTB_CM, or ALT_MODE for `/a` HW_LD/ST.

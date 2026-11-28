@@ -100,6 +100,33 @@ against ES40-Emu running the same ROM/disk.
 - exit : toy PAL rewritten for EV6 runs; phase1_test byte-identical
   with and without PAL; user-mode regressions unchanged
 
+**status 2026-11-28 :**
+- AMASK clears 0x1207 (EV68 minus MVI), IMPLVER = 2, ISS + RTL decode;
+  alpha_cosim_test checks both forms in lockstep.  MVI is NOT needed :
+  es40 with MVI removed ran SRM -> AlphaBIOS -> NT 4.0 SP6a desktop with
+  zero MVI traps (software honours AMASK); left unimplemented
+- ISS substrate (alpha_interp.{hh,cc}) : ipr[256] by EV6 index;
+  hw_mfpr/hw_mtpr index [15:8], **hw_mtpr source = Rb**; PCTX field
+  select (index [4:0]), IER_CM bit select (index [1:0]); EXC_ADDR
+  hardware-written only; PALshadow r4-r7/r20-r23 swapped in/out on
+  palmode && I_CTL[SDE1]; CALL_PAL per HRM 6.8.1 (OPCDEC for
+  0x40-0x7f, >0xbf, priv outside kernel; link -> shadow r23; no
+  EXC_ADDR); exceptions -> EXC_ADDR = pc|palmode at the EV6 offsets;
+  hw_ret (pc <- Rb&~3, palmode <- Rb[0]); hw_ld/hw_st EV6 type/len
+  (physical, phys lock / store-cond, virtual via xlate);
+  I_CTL[HWE] admits hw_* in kernel mode.  PAL_BASE must be 32 KB
+  aligned; the PAL loader sets I_CTL[SDE1] (stands in for reset PAL).
+  PAL-in-C (system_mode scoping) state moved to pic_ps / pic_vptptr /
+  pic_kgp
+- toy PAL + phase1_test rewritten for EV6 (objdump -m alpha:ev6
+  decodes every macro) and extended : PALshadow survival, PCTX field
+  select, illegal CALL_PAL 0x50 -> OPCDEC.  byte-identical vs the
+  native control; mutation-checked (SDE off, mtpr reading Ra, PCTX
+  without field select, 0x50 accepted, no shadow swap : all caught)
+- 8 KB pages : the user ABI already reports AT_PAGESZ 8192; the ISS
+  has no TB yet, so page size becomes real with the PAL TB fill in
+  phase 1 (ev6_tb.sv is the RTL side)
+
 ### phase 1 - Linux on SRM's OSF PAL, in the ISS
 - boot the ES40 SRM ROM (cl67srmrom) in the ISS board model, as
   ES40-Emu does; SRM swaps to its OSF PAL and boots Linux
@@ -196,9 +223,10 @@ against ES40-Emu running the same ROM/disk.
   the guest's .text via a mis-based store; the ISS modeled the clobber
   faithfully and the corruption pointed straight at the bug
 
-build the toy PAL + test:
+build the toy PAL + test (EV6 encodings since phase 0; the pal_native
+control is the same file with -DPAL_MODE=0 and must match byte for byte):
 ```
-alpha-linux-gnu-gcc-10 -c -x assembler-with-cpp pal/toy_pal.S -o pal/toy_pal.o
+alpha-linux-gnu-gcc-10 -c -x assembler-with-cpp -Ipal pal/toy_pal.S -o pal/toy_pal.o
 alpha-linux-gnu-ld -Ttext=0x10000 pal/toy_pal.o -o pal/toy_pal
 AF="-mcpu=ev4 -mbwx -O2 -nostdlib -nostartfiles -static -Wl,-Ttext-segment=0x20000000"
 alpha-linux-gnu-gcc-10 $AF -DPAL_MODE=1 alpha_start.S pal/phase1_test.c -o pal/phase1_pal

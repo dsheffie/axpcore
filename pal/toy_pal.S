@@ -1,45 +1,52 @@
-/* phase-1 toy PAL image : exercises the full CALL_PAL -> hw_* ->
- * hw_rei chain.  linked at PAL_BASE (0x10000) with handlers placed at
- * their architected EV4 offsets via .org.
+/* toy PAL image, 21264 substrate : exercises CALL_PAL -> hw_* ->
+ * hw_ret and OPCDEC vectoring.  linked at PAL_BASE (0x10000, 32 KB
+ * aligned : PAL_BASE holds [43:15]) with handlers at their 21264
+ * offsets via .org.
  *
- * implements one custom unprivileged call, func 0x91 (unpriv region,
- * slot 0x11) = pal_add : v0 <- a0 + a1, routed through a PAL_TEMP so
- * hw_mtpr/hw_mfpr are on the path.  reset and OPCDEC get minimal
- * handlers.
+ * PALshadow is on (the loader sets I_CTL[SDE1], as reset PAL would) :
+ * in PAL r4-r7 / r20-r23 are the shadow registers, free scratch, and
+ * CALL_PAL leaves the return pc (| old palmode in bit0) in shadow r23.
+ * guest registers outside that set must be preserved.
+ *
+ *   unpriv 0x91 pal_add     : v0 <- a0 + a1, a0 routed through shadow r4
+ *   unpriv 0x92 pal_memtest : phys[a0] <- a1 ; v0 <- phys[a0]
+ *   unpriv 0x93 pal_pctx    : PCTX field-select writes, v0 <- PCTX
+ *   OPCDEC                  : skip the faulting instruction
  */
 #include "pal_macros.h"
 
 	.text
 
-	.org	PAL_RESET
-reset:
-	br	$31, reset		/* not exercised in phase 1 */
-
 	.org	PAL_OPCDEC
 opcdec:
-	/* toy : skip the faulting instruction and return.  EXC_ADDR
-	 * holds (faulting_pc | old_mode); advance the pc field by 4,
-	 * preserving the mode bit, then rei.  r1 is a guest register -
-	 * save/restore it through a PAL_TEMP (PAL must not clobber
-	 * guest state). */
-	hw_mtpr	1, IPR_PAL_TEMP + 1	/* stash r1 */
-	hw_mfpr	1, IPR_EXC_ADDR		/* r1 <- EXC_ADDR */
-	lda	$1, 4($1)		/* pc field += 4 (mode bit safe: pc is 4-aligned) */
-	hw_mtpr	1, IPR_EXC_ADDR
-	hw_mfpr	1, IPR_PAL_TEMP + 1	/* restore r1 */
-	hw_rei
+	/* EXC_ADDR = faulting pc | old palmode.  step past it and return
+	 * through a shadow register, so no guest register is touched. */
+	hw_mfpr	4, EV6_EXC_ADDR
+	lda	$4, 4($4)
+	hw_ret	4
+
+	.org	PAL_RESET
+reset:
+	br	$31, reset		/* not exercised : the loader plays reset */
 
 	.org	PAL_CALLPAL_UNPRIV + (0x11 << 6)
 pal_add:
-	hw_mtpr	16, IPR_PAL_TEMP	/* PAL_TEMP0 <- a0 */
-	hw_mfpr	0,  IPR_PAL_TEMP	/* v0 <- PAL_TEMP0 */
-	addq	$0, $17, $0		/* v0 <- v0 + a1 */
-	hw_rei
+	bis	$16, $16, $4		/* shadow r4 <- a0 (guest r4 untouched) */
+	addq	$4, $17, $0		/* v0 <- a0 + a1 */
+	hw_ret	23
 
 	.org	PAL_CALLPAL_UNPRIV + (0x12 << 6)
 pal_memtest:
-	/* func 0x92 : store a1 to phys addr a0, load it back into v0.
-	 * exercises hw_stq + hw_ldq (physical, no translation). */
-	hw_stq	17, 0, 16		/* phys[a0] <- a1 */
-	hw_ldq	0, 0, 16		/* v0 <- phys[a0] */
-	hw_rei
+	hw_stq_p 17, 0, 16		/* phys[a0] <- a1 */
+	hw_ldq_p 0, 0, 16		/* v0 <- phys[a0] */
+	hw_ret	23
+
+	.org	PAL_CALLPAL_UNPRIV + (0x13 << 6)
+pal_pctx:
+	/* write ASN only from a0, then FPE only from all-ones : every
+	 * other PCTX field must keep its old value (0 after reset) */
+	hw_mtpr	16, EV6_PCTX | 0x01	/* ASN[46:39] <- a0[46:39] */
+	lda	$5, -1($31)
+	hw_mtpr	5, EV6_PCTX | 0x10	/* FPE[2] <- 1 */
+	hw_mfpr	0, EV6_PCTX
+	hw_ret	23

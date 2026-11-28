@@ -1,5 +1,6 @@
-/* phase-1 PAL test : proves the CALL_PAL -> hw_* -> hw_rei chain and
- * OPCDEC vectoring.  output goes through the htif transport (call_pal
+/* PAL substrate test (21264 encodings since phase 0) : proves the
+ * CALL_PAL -> hw_* -> hw_ret chain, PALshadow, PCTX field select and
+ * OPCDEC vectoring (illegal opcode and illegal CALL_PAL function).  output goes through the htif transport (call_pal
  * 0xb0), which stays inline even under PAL dispatch.
  *
  * run two ways, identical output expected:
@@ -92,14 +93,43 @@ int main(void) {
 #endif
   print_hex("memtest", mt);
 
+  /* PALshadow : guest r4 / r20 must survive a CALL_PAL whose handler
+   * scribbles on shadow r4 */
+#if PAL_MODE
+  {
+    register uint64_t r4 asm("$4") = 0x4444444444444444UL;
+    register uint64_t r20 asm("$20") = 0x2020202020202020UL;
+    register uint64_t v0 asm("$0");
+    register uint64_t a0 asm("$16") = 7;
+    register uint64_t a1 asm("$17") = 8;
+    asm volatile("call_pal 0x91" : "=r"(v0), "+r"(r4), "+r"(r20) : "r"(a0), "r"(a1));
+    print_hex("shadow", r4 ^ r20 ^ v0);
+  }
+#else
+  print_hex("shadow", 0x4444444444444444UL ^ 0x2020202020202020UL ^ 15);
+#endif
+
+  /* PCTX field select : ASN-only write of a0, then FPE-only write */
+  {
+    uint64_t a = 0x0000ab8000000000UL | 0x1ffeUL;  /* ASN = 0x57, junk in other fields */
+#if PAL_MODE
+    register uint64_t v0 asm("$0");
+    register uint64_t a0 asm("$16") = a;
+    asm volatile("call_pal 0x93" : "=r"(v0) : "r"(a0));
+    print_hex("pctx", v0);
+#else
+    print_hex("pctx", (a & (0xffUL << 39)) | (1UL << 2));
+#endif
+  }
+
 #if PAL_MODE
   /* trip an OPCDEC : opcode 0x03 is unallocated.  the toy PAL handler
    * skips it and returns, so execution continues. */
   asm volatile(".long 0x0c000000");
-  htif_write("survived opcdec\n", 16);
-#else
-  htif_write("survived opcdec\n", 16);
+  /* illegal CALL_PAL function (0x40-0x7f) also vectors to OPCDEC */
+  asm volatile("call_pal 0x50");
 #endif
+  htif_write("survived opcdec\n", 16);
 
   terminate(0);
   return 0;

@@ -132,7 +132,7 @@ static bool boot_kernel(alpha_state_t *s, const char *kfn, const char *ifn) {
 
   s->system_mode = true;
   s->palmode = false;
-  s->ipr[IPR_PS] = 0;   /* kernel mode, IPL 0 */
+  s->pic_ps = 0;   /* PAL-in-C : kernel mode, IPL 0 */
   return true;
 }
 
@@ -256,9 +256,19 @@ static bool load_pal_image(const char *fn, alpha_state_t *s) {
     }
     memcpy(s->mem + ph[i].p_vaddr, buf + ph[i].p_offset, ph[i].p_filesz);
   }
-  /* PAL_BASE is the reset vector = the PAL image entry point (the
-   * PT_LOAD vaddr can be 0 since it covers the ELF headers) */
-  s->ipr[IPR_PAL_BASE] = eh->e_entry;
+  /* PAL_BASE = the PAL image entry point (the PT_LOAD vaddr can be 0
+   * since it covers the ELF headers).  21264 PAL_BASE holds [43:15]
+   * only, so the image must be 32 KB aligned. */
+  if(eh->e_entry & ~EV6_PAL_BASE_MASK) {
+    fprintf(stderr, "alpha_iss: pal image entry %lx is not 32KB aligned (PAL_BASE[43:15])\n",
+	    static_cast<uint64_t>(eh->e_entry));
+    munmap(buf, st.st_size);
+    return false;
+  }
+  s->ipr[EV6_PAL_BASE] = eh->e_entry;
+  /* the loader stands in for the firmware's reset PAL, which runs
+   * with PALshadow on (HRM 6.6 : CALL_PAL needs it for the R23 link) */
+  s->ipr[EV6_I_CTL] = EV6_I_CTL_SDE1;
   munmap(buf, st.st_size);
   s->pal_loaded = true;
   return true;

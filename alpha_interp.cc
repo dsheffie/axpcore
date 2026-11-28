@@ -198,7 +198,7 @@ static void handle_pal_call(alpha_state_t *s, uint32_t func) {
     case 0x11: /* wrmces */
       break;
     case 0x2d: /* wrvptptr */
-      s->ipr[IPR_VPTPTR] = s->gpr[16];
+      s->pic_vptptr = s->gpr[16];
       break;
     case 0x34: /* wrent : a1 = which vector, a0 = address */
       if(s->gpr[17] < 8) {
@@ -206,14 +206,14 @@ static void handle_pal_call(alpha_state_t *s, uint32_t func) {
       }
       break;
     case 0x35: /* swpipl : a0 = new IPL, v0 = old */
-      s->gpr[0] = s->ipr[IPR_PS] & 7;
-      s->ipr[IPR_PS] = (s->ipr[IPR_PS] & ~7UL) | (s->gpr[16] & 7);
+      s->gpr[0] = s->pic_ps & 7;
+      s->pic_ps = (s->pic_ps & ~7UL) | (s->gpr[16] & 7);
       break;
     case 0x36: /* rdps */
-      s->gpr[0] = s->ipr[IPR_PS];
+      s->gpr[0] = s->pic_ps;
       break;
     case 0x37: /* wrkgp : kernel gp (a0) - stash in an IPR slot */
-      s->ipr[32] = s->gpr[16];
+      s->pic_kgp = s->gpr[16];
       break;
     case 0x38: /* wrusp */
       s->usp = s->gpr[16];
@@ -237,13 +237,88 @@ static void handle_pal_call(alpha_state_t *s, uint32_t func) {
     }
 }
 
-/* enter PALmode at PAL_BASE + off : save return PC (low bit carries
- * the mode being left, per the architected HW_REI convention), switch
- * to palmode, redirect fetch.  returns the new pc. */
+/* PALshadow (HRM 6.6) : R4-R7, R20-R23 are replaced by 8 shadow
+ * registers while palmode && I_CTL[SDE1].  keep gpr[] holding whatever
+ * is architecturally visible : swap the two sets whenever that
+ * condition changes (PAL entry, hw_ret, an I_CTL write). */
+static void sync_shadow(alpha_state_t *s) {
+  bool want = s->palmode && ((s->ipr[EV6_I_CTL] & EV6_I_CTL_SDE1) != 0);
+  if(want == s->shadow_active) {
+    return;
+  }
+  for(int i = 0; i < 8; i++) {
+    int r = k_ev6_shadow_gpr[i];
+    uint64_t t = s->gpr[r];
+    s->gpr[r] = s->shadow[i];
+    s->shadow[i] = t;
+  }
+  s->shadow_active = want;
+}
+
+/* current mode, IER_CM[4:3] : 0 = kernel */
+static uint64_t ev6_cm(const alpha_state_t *s) {
+  return (s->ipr[EV6_IER_CM] & EV6_CM_MASK) >> 3;
+}
+
+/* the PALRES opcodes (hw_*) : legal in palmode, or kernel mode when
+ * I_CTL[HWE] is set (HRM 6.4) */
+static bool hw_ok(const alpha_state_t *s) {
+  return s->palmode || (((s->ipr[EV6_I_CTL] & EV6_I_CTL_HWE) != 0) && (ev6_cm(s) == 0));
+}
+
+/* hw_mfpr (HRM Table 5-1) */
+static uint64_t ipr_read(const alpha_state_t *s, uint32_t idx) {
+  if((idx & 0xc0) == 0x40) {
+    return s->ipr[EV6_PCTX];
+  }
+  if((idx & 0xfc) == 0x08) {
+    return s->ipr[EV6_IER_CM];
+  }
+  return s->ipr[idx];
+}
+
+/* hw_mtpr.  field-select registers follow the HRM; everything else
+ * just latches for now (TB / interrupt / cache side effects arrive
+ * with the phases that need them). */
+static void ipr_write(alpha_state_t *s, uint32_t idx, uint64_t v) {
+  if((idx & 0xc0) == 0x40) {
+    /* PCTX (5.2.21) : index bits [4:0] select ASN, ASTER, ASTRR, PPCE, FPE */
+    uint64_t m = 0;
+    m |= (idx & 0x01) ? (0xffUL << 39) : 0;  /* ASN[46:39] */
+    m |= (idx & 0x02) ? (0xfUL << 5) : 0;    /* ASTER[8:5] */
+    m |= (idx & 0x04) ? (0xfUL << 9) : 0;    /* ASTRR[12:9] */
+    m |= (idx & 0x08) ? (1UL << 1) : 0;      /* PPCE */
+    m |= (idx & 0x10) ? (1UL << 2) : 0;      /* FPE */
+    s->ipr[EV6_PCTX] = (s->ipr[EV6_PCTX] & ~m) | (v & m);
+    return;
+  }
+  if((idx & 0xfc) == 0x08) {
+    /* IER_CM (5.2.7-5.2.9) : index bit0 writes CM[4:3], bit1 IER[38:13] */
+    uint64_t m = ((idx & 1) ? EV6_CM_MASK : 0) | ((idx & 2) ? EV6_IER_MASK : 0);
+    s->ipr[EV6_IER_CM] = (s->ipr[EV6_IER_CM] & ~m) | (v & m);
+    return;
+  }
+  switch(idx)
+    {
+    case EV6_EXC_ADDR: /* read-only : written by hardware on exceptions */
+      return;
+    case EV6_I_CTL:
+      s->ipr[idx] = v;
+      sync_shadow(s);
+      return;
+    default:
+      s->ipr[idx] = v;
+      return;
+    }
+}
+
+/* exception entry (HRM 6.8.2) : EXC_ADDR <- faulting pc | old palmode,
+ * enter palmode at PAL_BASE + off.  returns the new pc. */
 static uint64_t enter_pal(alpha_state_t *s, uint64_t pc, uint64_t off) {
-  s->ipr[IPR_EXC_ADDR] = (pc & ~3UL) | (s->palmode ? 1 : 0);
+  s->ipr[EV6_EXC_ADDR] = (pc & ~3UL) | (s->palmode ? 1 : 0);
   s->palmode = true;
-  return s->ipr[IPR_PAL_BASE] + off;
+  sync_shadow(s);
+  return (s->ipr[EV6_PAL_BASE] & EV6_PAL_BASE_MASK) + off;
 }
 
 void execAlpha(alpha_state_t *s) {
@@ -271,12 +346,28 @@ void execAlpha(alpha_state_t *s) {
        * manual's putc console-service role), not a guest-visible PAL
        * call - it stays inline even under real PAL dispatch. */
       if(s->pal_loaded && (m.p.func != 0xb0)) {
-	/* real dispatch : func<7> selects priv/unpriv region, func<5:0>
-	 * indexes 64-byte slots.  privileged call from non-pal user
-	 * mode would OPCDEC on hardware; PS mode checks land in phase 2. */
+	/* real dispatch (HRM 6.8.1).  OPCDEC for func 0x40-0x7f, > 0xbf,
+	 * or privileged (< 0x40) outside kernel mode.  otherwise the
+	 * linkage register - PALshadow R23 - gets the next pc with bit0
+	 * = old palmode, and fetch goes to PAL_BASE[43:15] | 0x2000 |
+	 * func<7> << 12 | func<5:0> << 6.  CALL_PAL does not touch
+	 * EXC_ADDR. */
 	uint32_t func = m.p.func;
-	uint64_t region = (func & 0x80) ? PAL_CALLPAL_UNPRIV : PAL_CALLPAL_PRIV;
-	npc = enter_pal(s, npc, region + ((func & 0x3f) << 6));
+	if(((func >= 0x40) && (func <= 0x7f)) || (func > 0xbf) || ((func < 0x40) && (ev6_cm(s) != 0))) {
+	  npc = enter_pal(s, pc, PAL_OPCDEC);
+	  break;
+	}
+	uint64_t link = npc | (s->palmode ? 1 : 0);
+	s->palmode = true;
+	sync_shadow(s);
+	if(s->shadow_active) {
+	  s->gpr[23] = link;
+	}
+	else {
+	  s->shadow[7] = link;
+	}
+	npc = (s->ipr[EV6_PAL_BASE] & EV6_PAL_BASE_MASK) | 0x2000 |
+	  ((func & 0x80) ? 0x1000 : 0) | ((func & 0x3f) << 6);
 	break;
       }
       switch(m.p.func)
@@ -305,52 +396,77 @@ void execAlpha(alpha_state_t *s) {
 	}
       break;
 
-    case 0x19: /* hw_mfpr (pal19) : Ra <- IPR[disp<7:0>] */
-      if(!s->palmode) {
+    case 0x19: /* hw_mfpr (HRM 6.4.4) : Ra <- IPR[index], index = [15:8] */
+      if(!hw_ok(s)) {
 	goto opcdec;
       }
-      s->gpr[m.m.ra] = s->ipr[m.m.disp & 0x3f];
+      s->gpr[m.m.ra] = ipr_read(s, (m.raw >> 8) & 0xff);
       break;
-    case 0x1d: /* hw_mtpr (pal1d) : IPR[disp<7:0>] <- Ra */
-      if(!s->palmode) {
+    case 0x1d: /* hw_mtpr (HRM 6.4.4) : IPR[index] <- Rb (NOT Ra on EV6) */
+      if(!hw_ok(s)) {
 	goto opcdec;
       }
-      s->ipr[m.m.disp & 0x3f] = s->gpr[m.m.ra];
+      ipr_write(s, (m.raw >> 8) & 0xff, s->gpr[m.m.rb]);
       break;
-    case 0x1b: { /* hw_ld (pal1b) : Ra <- phys[Rb + sext12(disp)]
-		  * 21064 format : Q bit [12] = quadword/longword, disp
-		  * [11:0], address naturally aligned (mask low 2/3 bits).
-		  * physical only in axpcore (no translation yet). */
-      if(!s->palmode) {
+    case 0x1b: { /* hw_ld (HRM 6.4.1) : type [15:13], len [12] (1 = quad),
+		  * 12-bit signed byte disp.  no alignment traps.  physical
+		  * types bypass translation; virtual types go through the
+		  * normal xlate (no TB yet - access checks arrive with the
+		  * TB in phase 1).  type 001 = physical load-locked. */
+      if(!hw_ok(s)) {
 	goto opcdec;
       }
+      uint32_t type = (m.raw >> 13) & 7;
       bool qw = (m.raw >> 12) & 1;
       int64_t disp = (static_cast<int64_t>(m.raw & 0xfff) << 52) >> 52;
       uint64_t ea = (s->gpr[m.m.rb] + disp) & ~(qw ? 7UL : 3UL);
-      s->gpr[m.m.ra] = qw ? s->phys_load64(ea) : sext32(s->phys_load32(ea));
+      uint64_t pa = (type <= 1) ? ea : s->xlate(ea);
+      if(type == 1) {
+	s->lock_valid = true;
+	s->lock_addr = pa;
+      }
+      s->gpr[m.m.ra] = qw ? s->phys_load64(pa) : sext32(s->phys_load32(pa));
       break;
     }
-    case 0x1f: { /* hw_st (pal1f) : phys[Rb + sext12(disp)] <- Ra */
-      if(!s->palmode) {
+    case 0x1f: { /* hw_st (HRM 6.4.2) : same layout; type 001 =
+		  * physical store-conditional, lock flag returned in Ra */
+      if(!hw_ok(s)) {
 	goto opcdec;
       }
+      uint32_t type = (m.raw >> 13) & 7;
       bool qw = (m.raw >> 12) & 1;
       int64_t disp = (static_cast<int64_t>(m.raw & 0xfff) << 52) >> 52;
       uint64_t ea = (s->gpr[m.m.rb] + disp) & ~(qw ? 7UL : 3UL);
-      if(qw) {
-	s->phys_store64(ea, s->gpr[m.m.ra]);
+      uint64_t pa = (type <= 1) ? ea : s->xlate(ea);
+      bool do_st = true;
+      if(type == 1) {
+	do_st = s->lock_valid && (s->lock_addr == pa);
+	s->lock_valid = false;
       }
-      else {
-	s->phys_store32(ea, s->gpr[m.m.ra]);
+      if(do_st) {
+	if(qw) {
+	  s->phys_store64(pa, s->gpr[m.m.ra]);
+	}
+	else {
+	  s->phys_store32(pa, s->gpr[m.m.ra]);
+	}
+      }
+      if(type == 1) {
+	s->gpr[m.m.ra] = do_st ? 1 : 0;
       }
       break;
     }
-    case 0x1e: /* hw_rei (pal1e) : return from PAL */
-      if(!s->palmode) {
+    case 0x1e: /* hw_ret (HRM 6.4.3) : pc <- Rb & ~3, palmode <- Rb[0].
+		* hint / stall bits are prediction hints only */
+      if(!hw_ok(s)) {
 	goto opcdec;
       }
-      npc = s->ipr[IPR_EXC_ADDR] & ~3UL;
-      s->palmode = (s->ipr[IPR_EXC_ADDR] & 1) != 0;
+      {
+	uint64_t t = s->gpr[m.m.rb];
+	npc = t & ~3UL;
+	s->palmode = (t & 1) != 0;
+	sync_shadow(s);
+      }
       break;
 
     case 0x08: /* lda */
@@ -538,8 +654,10 @@ void execAlpha(alpha_state_t *s) {
 	case 0x48: /* eqv */
 	  s->gpr[m.o.rc] = rav ^ ~rbv;
 	  break;
-	case 0x61: /* amask : bit0 (BWX) implemented */
-	  s->gpr[m.o.rc] = rbv & ~1L;
+	case 0x61: /* amask : EV68 set minus MVI (PALCODE.md) - BWX(0) FIX(1) CIX(2)
+		    * precise traps(9) prefetch-modify(12).  MVI(8) is reported
+		    * absent : SRM->AlphaBIOS->NT ran with zero MVI under es40 */
+	  s->gpr[m.o.rc] = rbv & ~0x1207L;
 	  break;
 	case 0x64: /* cmovle */
 	  if(rav <= 0) {
@@ -551,8 +669,8 @@ void execAlpha(alpha_state_t *s) {
 	    s->gpr[m.o.rc] = rbv;
 	  }
 	  break;
-	case 0x6c: /* implver : 1 = EV5 family (BWX-capable) */
-	  s->gpr[m.o.rc] = 1;
+	case 0x6c: /* implver : 2 = EV6 family (21264 substrate) */
+	  s->gpr[m.o.rc] = 2;
 	  break;
 	default:
 	  goto report_unimplemented;

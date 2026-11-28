@@ -425,19 +425,19 @@ module decode_alpha(
 		   begin
 		      uop.op = XNOR;
 		   end
-		 7'h61: /* amask : only BWX advertised */
+		 7'h61: /* amask : EV68 set minus MVI = BWX FIX CIX precise-trap prefetch-modify (0x1207) */
 		   begin
 		      if(w_is_lit)
 			begin
 			   uop.op = ADDI;
 			   uop.srcA = {{ZP{1'b0}}, 5'd31};
-			   uop.rvimm = w_lit64 & ~64'h1;
+			   uop.rvimm = w_lit64 & ~64'h1207;
 			end
 		      else
 			begin
 			   uop.op = ANDI;
 			   uop.srcA = rb;
-			   uop.rvimm = ~64'h1;
+			   uop.rvimm = ~64'h1207;
 			   uop.srcB_valid = 1'b0;
 			end
 		   end
@@ -451,12 +451,12 @@ module decode_alpha(
 		      uop.op = w_is_lit ? CMOV_LIT : CMOV_LO;
 		      uop.imm = 16'd5;
 		   end
-		 7'h6c: /* implver : 1 = EV5 family */
+		 7'h6c: /* implver : 2 = EV6 family */
 		   begin
 		      uop.op = ADDI;
 		      uop.srcA = {{ZP{1'b0}}, 5'd31};
 		      uop.srcA_valid = 1'b1;
-		      uop.rvimm = 'd1;
+		      uop.rvimm = 'd2;
 		   end
 		 default:
 		   begin

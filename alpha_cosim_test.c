@@ -125,6 +125,18 @@ int main(void) {
   }
   print_hex("umulh", acc);
 
+  /* feature id : amask (register + literal forms) and implver.
+   * EV68-minus-MVI : amask clears 0x1207, implver = 2 (EV6) */
+  {
+    uint64_t am_r, am_l, iv;
+    asm volatile("amask %1, %0" : "=r"(am_r) : "r"(~0UL));
+    asm volatile("amask 0xff, %0" : "=r"(am_l));
+    asm volatile("implver %0" : "=r"(iv));
+    print_hex("amask_r", am_r);
+    print_hex("amask_l", am_l);
+    print_hex("implver", iv);
+  }
+
   htif_write("alpha cosim done\n", 17);
   terminate(0);
   return 0;

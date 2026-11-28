@@ -4,38 +4,88 @@
 #include <cstdint>
 #include <cstring>
 
-/* implementation-private IPR numbers (substrate is chip-private by
- * design - see PALCODE.md decision 4).  reached only via hw_mfpr/
- * hw_mtpr in palmode.  PAL_TEMP scratch is a contiguous block. */
+/* 21264 (EV6/EV67/EV68) PAL substrate - PALCODE.md, 21264/EV67 HRM.
+ * IPR index = hw_mfpr/hw_mtpr bits [15:8] (HRM Table 5-1); the low
+ * byte is the scoreboard mask, ignored (we serialize IPR moves). */
 enum {
-  IPR_PS        = 0,  /* processor status : mode bit + IPL */
-  IPR_EXC_ADDR  = 1,  /* saved PC on PAL entry ; low bit = old palmode */
-  IPR_PAL_BASE  = 2,  /* base of the PAL entry-point table */
-  IPR_PTBR      = 3,  /* page table base (phase 4) */
-  IPR_VPTPTR    = 4,  /* virtual page table pointer (phase 4) */
-  IPR_WHAMI     = 6,  /* processor id */
-  IPR_SIRR      = 7,  /* software interrupt request (phase 5) */
-  IPR_EXC_SUM   = 8,  /* arithmetic/exception summary */
-  IPR_PAL_TEMP  = 16, /* IPR_PAL_TEMP .. IPR_PAL_TEMP+31 : scratch */
+  EV6_ITB_TAG     = 0x00,
+  EV6_ITB_PTE     = 0x01,
+  EV6_ITB_IAP     = 0x02,
+  EV6_ITB_IA      = 0x03,
+  EV6_ITB_IS      = 0x04,
+  EV6_PMPC        = 0x05,
+  EV6_EXC_ADDR    = 0x06,
+  EV6_IVA_FORM    = 0x07,
+  EV6_IER_CM_NONE = 0x08, /* 0000 10xx : bit0 selects CM, bit1 IER */
+  EV6_CM          = 0x09,
+  EV6_IER         = 0x0a,
+  EV6_IER_CM      = 0x0b,
+  EV6_SIRR        = 0x0c,
+  EV6_ISUM        = 0x0d,
+  EV6_HW_INT_CLR  = 0x0e,
+  EV6_EXC_SUM     = 0x0f,
+  EV6_PAL_BASE    = 0x10,
+  EV6_I_CTL       = 0x11,
+  EV6_IC_FLUSH_ASM= 0x12,
+  EV6_IC_FLUSH    = 0x13,
+  EV6_PCTR_CTL    = 0x14,
+  EV6_CLR_MAP     = 0x15,
+  EV6_I_STAT      = 0x16,
+  EV6_SLEEP       = 0x17,
+  EV6_DTB_TAG0    = 0x20,
+  EV6_DTB_PTE0    = 0x21,
+  EV6_DTB_IS0     = 0x24,
+  EV6_DTB_ASN0    = 0x25,
+  EV6_DTB_ALTMODE = 0x26,
+  EV6_MM_STAT     = 0x27,
+  EV6_M_CTL       = 0x28,
+  EV6_DC_CTL      = 0x29,
+  EV6_DC_STAT     = 0x2a,
+  EV6_C_DATA      = 0x2b,
+  EV6_C_SHFT      = 0x2c,
+  EV6_PCTX        = 0x40, /* 01xn nnnn : n = field select on write */
+  EV6_DTB_TAG1    = 0xa0,
+  EV6_DTB_PTE1    = 0xa1,
+  EV6_DTB_IAP     = 0xa2,
+  EV6_DTB_IA      = 0xa3,
+  EV6_DTB_IS1     = 0xa4,
+  EV6_DTB_ASN1    = 0xa5,
+  EV6_CC          = 0xc0,
+  EV6_CC_CTL      = 0xc1,
+  EV6_VA          = 0xc2,
+  EV6_VA_FORM     = 0xc3,
+  EV6_VA_CTL      = 0xc4,
 };
 
-/* EV4-family PAL entry offsets from PAL_BASE (manual figure 2-1) */
+/* IPR fields the substrate itself uses */
+#define EV6_I_CTL_SDE1     (1UL << 7)   /* PALshadow enable (SDE[1]) */
+#define EV6_I_CTL_HWE      (1UL << 12)  /* hw_* legal in kernel mode */
+#define EV6_CM_MASK        0x18UL       /* IER_CM[4:3] current mode */
+#define EV6_IER_MASK       0x7fffffe000UL /* IER_CM[38:13] enables */
+#define EV6_PAL_BASE_MASK  0x00000fffffff8000UL /* PAL_BASE[43:15] */
+
+/* 21264 PAL entry offsets from PAL_BASE (HRM Table 6-8, 6.8.1) */
 enum {
-  PAL_RESET        = 0x0000,
-  PAL_MCHK         = 0x0020,
-  PAL_ARITH        = 0x0060,
-  PAL_INTERRUPT    = 0x00E0,
-  PAL_DSTREAM_ERR  = 0x01E0,
-  PAL_ITB_MISS     = 0x03E0,
-  PAL_IACCVIO      = 0x07E0,
-  PAL_DTB_MISS_N   = 0x08E0,
-  PAL_DTB_MISS_P   = 0x09E0,
-  PAL_UNALIGN      = 0x11E0,
-  PAL_OPCDEC       = 0x13E0,
-  PAL_FEN          = 0x17E0,
-  PAL_CALLPAL_PRIV = 0x2000,
+  PAL_DTBM_DOUBLE_3  = 0x0100,
+  PAL_DTBM_DOUBLE_4  = 0x0180,
+  PAL_FEN            = 0x0200,
+  PAL_UNALIGN        = 0x0280,
+  PAL_DTBM_SINGLE    = 0x0300,
+  PAL_DFAULT         = 0x0380,
+  PAL_OPCDEC         = 0x0400,
+  PAL_IACV           = 0x0480,
+  PAL_MCHK           = 0x0500,
+  PAL_ITB_MISS       = 0x0580,
+  PAL_ARITH          = 0x0600,
+  PAL_INTERRUPT      = 0x0680,
+  PAL_MT_FPCR        = 0x0700,
+  PAL_RESET          = 0x0780,
+  PAL_CALLPAL_PRIV   = 0x2000,
   PAL_CALLPAL_UNPRIV = 0x3000,
 };
+
+/* the PALshadow registers overlay these GPRs (HRM 6.6) */
+static const int k_ev6_shadow_gpr[8] = {4, 5, 6, 7, 20, 21, 22, 23};
 
 /* user-mode alpha (EV4 integer subset + BWX) interpreter state.
  * mirrors the shape of the rv64 state_t so the co-sim harness port is
@@ -61,15 +111,26 @@ struct alpha_state_t {
   /* co-sim store log hook : null when standalone */
   void (*log_store)(uint64_t pc, uint64_t addr, uint64_t data);
 
-  /* PALmode (phase 1).  pal_loaded gates real PAL dispatch : when a
-   * PAL image has been loaded, CALL_PAL and fatal events vector to
-   * PAL_BASE + offset instead of the inline htif/host fast path, and
-   * the five reserved PAL opcodes (0x19/0x1b/0x1d/0x1e/0x1f) are
-   * legal in palmode.  when it is false the ISS behaves exactly as
+  /* PALmode on the 21264 substrate.  pal_loaded gates real PAL
+   * dispatch : when a PAL image has been loaded, CALL_PAL and fatal
+   * events vector to PAL_BASE + offset instead of the inline
+   * htif/host fast path, and the five reserved PAL opcodes
+   * (0x19/0x1b/0x1d/0x1e/0x1f) are legal in palmode (or kernel mode
+   * with I_CTL[HWE]).  when it is false the ISS behaves exactly as
    * the user-mode interpreter always has. */
   bool pal_loaded;
   bool palmode;
-  uint64_t ipr[64]; /* implementation-private IPR file (see IPR_* below) */
+  uint64_t ipr[256]; /* indexed by the EV6_* IPR index */
+  /* PALshadow : shadow_active = the 8 shadow values currently live in
+   * gpr[] (palmode && I_CTL[SDE1]); the off-duty set sits in shadow[] */
+  uint64_t shadow[8];
+  bool shadow_active;
+
+  /* PAL-in-C state (system_mode scoping path only, retired as the
+   * real OSF PAL takes over in phase 1) */
+  uint64_t pic_ps;
+  uint64_t pic_vptptr;
+  uint64_t pic_kgp;
 
   /* system mode : booting a real kernel.  CALL_PAL is serviced in C
    * (PAL-in-C, the scoping path), and load/store/fetch go through

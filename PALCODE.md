@@ -8,124 +8,112 @@ Run real Alpha system software, unmodified, on axpcore (ISS and RTL):
 3. **Windows NT 4.0 + FX!32**, using the NT PALcode the firmware supplies
 4. *bonus* : **OpenVMS**
 
-## the key decision : axpcore is a 21164A at the PAL boundary
+## the key decision : axpcore is a 21264 (EV68) at the PAL boundary
 
-Alpha PALcode is chip-specific : it is written against one chip's
-hw_mfpr/hw_mtpr/hw_ld/hw_st encodings, IPR map, PAL entry offsets and
-TB-fill interface.  NT on Alpha does not ship PALcode - the platform
-firmware (AlphaBIOS / ARC) supplies it, built for that board's CPU.
-So to run firmware-supplied PAL unmodified, axpcore must implement a
-real chip's PAL substrate exactly.  **Target : 21164A (EV56)** - the
-21164 substrate (EV5) with BWX, which the core and toolchain already
-assume (implver already reports the EV5 family).
+*(2026-11-28, reverses the earlier 21164A choice.)*  Alpha PALcode is
+chip-specific (hw_mfpr/hw_mtpr/hw_ld/hw_st encodings, IPR map, PAL
+entry offsets, TB-fill interface), so axpcore must implement one real
+chip's PAL substrate exactly and run real firmware/PAL unmodified.
+**Target : 21264 / EV68**, because the only working platform reference
+is **ES40-Emu** (`~/code/es40-ref`, ES40 = 21264 + 21272 Tsunami) and it
+already boots everything we want : SRM (with its OSF and VMS PALs),
+AlphaBIOS, Linux, and **NT 4.0 SP6a on NT's own `A221264.PAL`** (installed
+and running, ~/alpha-fw/es40/run).  No emulator models a 21164 board
+(AXPbox/es40 = ES40 only; SIMH alpha = CPU+TB+PAL, no board; qemu runs
+its own PAL), so a 21164 target would have had no golden reference.
 
-This **replaces** the phase-1 design decisions (EV4 entry map, EV4
-hw_* encodings, a chip-private flat IPR numbering).  One substrate
-serves every OS : Linux runs Digital's EB164 OSF PALcode, AlphaBIOS/NT
-run their own 21164 PAL, VMS runs the SRM console's PAL.  We do not
-write our own PAL.
+Copy exact (dsheffie) : where the Alpha ARM says hardware "may", do what
+the 21264 does - software was only ever tested on real chips.
 
-Source of truth : the **Alpha 21164 / 21164A Hardware Reference
-Manual** (acquire - not yet in repo) for the substrate; the Alpha ARM
-for PALcode-visible architecture; the in-repo PALcode System Design
-Guide (EV4-era, see appendix) for the general model.  Items below
-marked *(verify)* are from memory and must be checked against the
-21164 HRM before implementation.
+Sources : `~/code/es40-ref/HRM/21264ev67_hrm.pdf` and
+`21264ev68cb_ev68dc_hrm.pdf` (substrate), `alpha_arch_ref.pdf` (ARM),
+ES40-Emu source (both CPU and board behaviour, executable), and the
+static maps of NT's `A221264.PAL` (~/alpha-fw/nt4/pal/SUBSTRATE_21264.md).
 
-## what the 21164 substrate needs (both ISS and RTL)
+## ISA : what the EV68 adds and what axpcore has
 
-- PALmode : physical I-fetch, interrupts off, the five hw_* opcodes
-  enabled (OPCDEC outside PALmode).  EV5 encodings of hw_mfpr/hw_mtpr
-  (IPR number field) and hw_ld/hw_st (physical / alternate-mode /
-  virtual-PTE / lock / check variants) *(verify field layouts)*
-- EV5 PAL entry-offset map and CALL_PAL dispatch *(verify)*
-- the EV5 IPR set : ITB_TAG/ITB_PTE/ITB_ASN/ITB_IA/ITB_IS, DTB_TAG/
-  DTB_PTE/DTB_ASN/DTB_IA/DTB_IS, MM_STAT, VA, VA_FORM / IVA_FORM,
-  MVPTBR / IVPTBR, EXC_ADDR, EXC_SUM, EXC_MASK, PAL_BASE, ICM/DTB_CM
-  (current mode), ALT_MODE, ICSR, IPLR, INTID, ASTRR/ASTER, SIRR,
-  HWINT_CLR, ISR, PAL_TEMP[0..23], cycle counter, performance
-  counters, cache-control / machine-check IPRs *(verify list)*
-- **PAL shadow registers** : 8 GPRs swapped in while in PALmode when
-  ICSR enables them *(verify which)* - RTL : extra arch-register names
-  in the RAT, selected by PALmode
-- TBs filled by PAL software (48-entry ITB, 64-entry DTB on the real
-  chip; victim choice is hardware's, so smaller TBs are invisible to
-  PAL), granularity hints, ASNs.  **delete mmu.sv/mmu_cache.sv** (the
-  RISC-V sv39 hardware walker - also recovers area)
-- **8 KB pages** : mostly a TB / xlate change (tlb.sv page sizes, the
-  ISS xlate) *once the L2 tracks L1 colours* - with the inclusive L2
-  of r9999/henry a VA/PA colour mismatch is just a probe, so page
-  size stops mattering to the 64 KB VIPT L1s.  with today's nu_l1d a
-  mismatch takes the slow replay path, and a real OS (shared
-  mappings, kseg vs user VA) hits it.  see phase 2
-- **uncached accesses** for the board's devices : nu_l1d has no
-  uncached path; the redesigned L1D does them cleanly
-- interrupts : IPL model, hardware/software/AST interrupt requests,
-  the interrupt entry
-- traps the RTL does not take yet : unaligned access (Linux and NT
-  both fix up), integer /V overflow (decoded as plain add today),
-  arithmetic-trap summary.  FP needs no traps : the FPU is full IEEE
-  in hardware, so OS software completion never runs.
-- machine-check and cache-control IPRs : accepted, mostly stubbed
-- IPR moves serialize through the existing serialize machinery, so
-  the 21164's uninterlocked IPR hazard rules do not apply to us (PAL
-  written for them still runs - just slower).
+| extension | status |
+|---|---|
+| BWX (ldbu/ldwu/stb/stw/sextb/sextw) | done (RTL + ISS) |
+| CIX (ctpop/ctlz/cttz) | done |
+| FIX IEEE (sqrts/sqrtt, itofs/itoft, ftois/ftoit) | done |
+| MVI (min/max u/s b8/w4, perr, pklb/pkwb, unpkbl/unpkbw) | **todo** - 11 simple ALU ops |
+| AMASK | **fix** : report BWX/FIX/CIX/MVI/precise-trap (bits 0,1,2,8,9) |
+| IMPLVER | report 2 (EV6 family) |
+| VAX float (opcode 0x15, sqrtf/sqrtg, itoff) | VMS-only, phase 6 |
 
-## the platform : one real 21164 board, modelled faithfully
+## what the 21264 substrate needs (both ISS and RTL)
 
-**Decided : AlphaPC 164LX** (21164A + 21174 Pyxis) - not the 164SX, which
-carries a 21164PC (PCA56: no on-chip S-cache, different IPR details).
-The board lives in its own repo, **electric-vlasic** (henry-style: axpcore
-as a submodule, docs-first spec, ISS board model as the golden
-reference); this section is the CPU-side summary, the board spec and
-board-side phases are there.
+From the NT A221264 map + 21264 HRM (verify each against the HRM when
+implementing) :
+- PALmode : physical I-fetch, interrupts off, hw_mfpr / hw_mtpr (IPR
+  index = field <15:8>, low byte = scoreboard mask - we serialize IPR
+  moves, so the mask is ignored), hw_ld / hw_st (/p /a /v ... variants),
+  **hw_ret** (jump-format; /stall) instead of EV5 hw_rei
+- entry map : 0x000 (cold entry), DTBM_DOUBLE_3 0x100, DTBM_DOUBLE_4
+  0x180, FEN 0x200, UNALIGN 0x280, DTBM_SINGLE 0x300, DFAULT 0x380,
+  OPCDEC 0x400, IACV 0x480, MCHK 0x500, ITB_MISS 0x580, ARITH 0x600,
+  INTERRUPT 0x680, MT_FPCR 0x700, RESET 0x780; CALL_PAL priv
+  PAL_BASE+0x2000+fn*0x40, unpriv +0x3000+(fn-0x80)*0x40
+- IPRs NT's PAL touches : ITB_TAG/PTE/IA/IAP/IS, DTB_TAG0/1, DTB_PTE0/1,
+  DTB_ASN0/1, DTB_IA/IAP/IS0/IS1, DTB_ALTMODE, MM_STAT, VA, VA_FORM,
+  VA_CTL, IVA_FORM, EXC_ADDR, EXC_SUM, PAL_BASE, I_CTL, I_STAT, CM, IER,
+  IER_CM, SIRR, ISUM, HW_INT_CLR, PCTX (field-select writes), PCTR_CTL,
+  IC_FLUSH, M_CTL, DC_CTL, DC_STAT, C_DATA, SLEEP, CC/CC_CTL
+- **no PAL_TEMP IPRs** : PAL scratch is in memory (hw_ldq/stq/p) plus
+  **8 PALshadow registers** (r4-r7, r20-r23; enabled by I_CTL SDE) - RTL :
+  extra arch-register names in the RAT, selected by PALmode
+- TBs : 128-entry ITB and DTB on the chip, round-robin allocation, 8-bit
+  ASN, ASM, GH honoured; **ITB_PTE / DTB_PTE are write-only (no readback)**;
+  PAL writes ITB_TAG explicitly; the DTB is written as two copies
+  (TAG0/PTE0, TAG1/PTE1, one per load pipe) - one array is fine if the
+  commit rule matches (verify).  start from `ev5_tb.sv` (see the TLB
+  section below).  **delete mmu.sv/mmu_cache.sv**
+- **8 KB pages**, 43-bit VA (48-bit with VA_48), superpages via I_CTL /
+  M_CTL SPE; VA_CTL VPTB for VA_FORM
+- uncached I/O space (PA<43> on the 21264 *(verify)*); interrupts via
+  IER/ISUM; traps : unaligned, /V overflow, arithmetic summary
+- machine-check / cache-control IPRs : accepted, mostly stubbed
 
-AlphaBIOS and the NT HAL are board-specific, so pick **one** real board
-and model it in the ISS first, then in the RTL SoC (the henry/indysim
-approach).  Use the same board from phase 1, so Linux bring-up builds
-the platform NT needs.  qemu models only 21264 systems - no qemu
-cross-check; the ISS platform model is the reference.
+## the platform : ES40 (21264 + 21272 Tsunami), modelled from ES40-Emu
 
-Candidate : **AlphaPC 164LX / 164SX** (21174 "Pyxis" single-chip PCI
-controller; Linux `sys_sx164`/`sys_lx164` + `core_cia`, NT 4.0 HAL,
-AlphaBIOS) - likely the smallest chipset.  Alternatives : Digital PWS
-"Miata" (also Pyxis), EB164 (21171 CIA, the EB164 PAL's native board).
-*(decide; confirm AlphaBIOS + NT HAL availability for the board)*
-
-Devices, added only as each phase needs them : Pyxis CSRs + PCI config
-space, ISA bridge, 8259 PIC, 8254 timer, MC146818 RTC/NVRAM, 16550
-UART, flash ROM, disk controller, keyboard controller, VGA.
+ES40-Emu is the golden reference : same firmware ROMs, same disk images,
+same OS installs.  The board model (ISS first, then the RTL SoC as in
+henry) is ported from its C++ - Tsunami Cchip/Dchip/Pchip CSRs and PCI,
+the ALi M1543C southbridge (ISA, 8259, 8254, IDE, USB), DS1287 RTC,
+flash, serial, keyboard, VGA - added only as each phase needs them.
+qemu's clipper (Typhoon) is a second, PAL-less cross-check for Linux.
+The electric-vlasic docs (written for the 164LX) must follow.
 
 ## the phases
 
 Every phase keeps both `syscall_emu` modes and all existing user-mode
 regressions + csmith green, and every RTL phase runs in lockstep
 against the ISS (the ISS executes the same PAL and firmware, so the
-checker covers PAL flows with no changes).
+checker covers PAL flows with no changes).  The ISS is in turn checked
+against ES40-Emu running the same ROM/disk.
 
 ### phase 0 - groundwork
-- acquire : 21164A HRM; EB164 OSF PALcode source (EBSDK / MILO tree -
-  confirm license); a Linux 5.x Alpha kernel config for the board
-- ISS : convert phase-1 PALmode from EV4 to the 21164 substrate
-  (encodings, entry map, IPRs, shadow registers); 8 KB pages
-- exit : toy PAL rewritten for EV5 runs; phase1_test byte-identical
+- ISA : MVI, AMASK, IMPLVER=2
+- ISS : convert phase-1 PALmode from EV4 to the 21264 substrate
+  (encodings, entry map, IPRs, PALshadow registers, hw_ret); 8 KB pages
+- exit : toy PAL rewritten for EV6 runs; phase1_test byte-identical
   with and without PAL; user-mode regressions unchanged
 
-### phase 1 - Linux on the OSF PAL, in the ISS (MILO-style boot)
-- the ISS loader plays MILO : places the EB164 OSF PAL + kernel, builds
-  the HWRPB (non-SRM console path), releases the cpu at PAL reset.
-  retire PAL-in-C (handle_pal_call) as each PALcall goes real
-- board model grows with the kernel : Pyxis CSRs, PCI config, ISA
-  bridge, 8259, 8254, RTC, 16550
-- milestones (OSBOOT.md ladder) : M2 live console on ttyS0 -> M3 MM
-  init with PAL TB fill -> M4 timer interrupts -> M5 initramfs
-  userspace shell -> M6 user tests + csmith under the real kernel
-- exit : Linux boots to a shell in the ISS on real PAL
+### phase 1 - Linux on SRM's OSF PAL, in the ISS
+- boot the ES40 SRM ROM (cl67srmrom) in the ISS board model, as
+  ES40-Emu does; SRM swaps to its OSF PAL and boots Linux
+- board model grows with the firmware + kernel (Tsunami, M1543C, ...)
+- milestones (OSBOOT.md ladder) : M2 console -> M3 MM init with PAL TB
+  fill -> M4 timer interrupts -> M5 initramfs shell -> M6 user tests +
+  csmith under the real kernel
+- exit : Linux boots to a shell in the ISS on real PAL, matching
+  ES40-Emu
 
 ### phase 2 - the RTL substrate
 - decode/exec/core : PALmode, hw_* opcodes, IPR file (the old
-  serializing CSR path), shadow registers, PAL entry from the existing
-  arch-fault drain-and-redirect, hw_rei (the old MRET restart)
+  serializing CSR path), PALshadow registers, PAL entry from the
+  existing arch-fault drain-and-redirect, hw_ret (the old MRET restart)
 - memory system : back-port r9999's (MIPS / henry, silicon-proven
   under IRIX) redesigned l1d.sv + inclusive colour-tracking L2 (v2:
   per-line L1 presence + colour, back-invalidate probes, VA-indexed
@@ -134,45 +122,40 @@ checker covers PAL flows with no changes).
   back-invalidate deadlocks).  this brings L2 alias tracking (page
   size no longer constrains the L1s), uncached accesses, and the LSU
   store queue with forwarding (supersedes the nu_l1d forwarding).
-  strip the MIPS-only parts (CACHE ops, kseg1/CCA uncached selection,
-  coherent-DMA/XFLUSH hooks) or map them to Alpha equivalents
-  (uncached = PA<39> set, the 21164's I/O-space bit *(verify)* - one
-  fixed high PA bit, never a range compare)
-- TBs filled by PAL; 8 KB pages through tlb.sv; delete mmu.sv
-- traps : unaligned, /V overflow, interrupts and IPL
+  strip the MIPS-only parts or map them to Alpha equivalents (uncached
+  = one fixed high PA bit, never a range compare)
+- TBs filled by PAL (ev6_tb); delete mmu.sv
+- traps : unaligned, /V overflow, interrupts
 - exit : directed PAL tests then the phase-1 Linux boot in lockstep
   RTL vs ISS; area re-measured (target : fits the ZU3EG at 100 MHz)
 
 ### phase 3 - FPGA platform + Linux on silicon
-- SoC shell for the board's devices (as henry : PL device models
-  where timing needs them, ARM-side otherwise), console over the
-  ARM, disk image for the root filesystem
+- SoC shell for the ES40 devices (as henry : PL device models where
+  timing needs them, ARM-side otherwise), console over the ARM, disk
+  image for the root filesystem
 - exit : Linux boots to a shell on the Ultra96
 
 ### phase 4 - AlphaBIOS, then Linux under AlphaBIOS
-- the board model grows what AlphaBIOS probes : flash, NVRAM,
-  keyboard controller, VGA (AlphaBIOS setup is graphical), the PCI
-  devices it scans.  booting AlphaBIOS at all exercises the firmware's
-  own 21164 PAL - the first non-OSF PAL on the substrate
-- then Linux launched from AlphaBIOS (the period path : AlphaBIOS ->
-  ARC loader -> MILO/linload -> kernel *(verify)*)
+- SRM `arc` -> AlphaBIOS (the path ES40-Emu already takes); booting it
+  exercises the firmware's own NT-style PAL; the board model grows what
+  AlphaBIOS probes (flash, NVRAM, keyboard, VGA, PCI scan)
 - exit : AlphaBIOS setup screen, then Linux booted from it, ISS then RTL
 
 ### phase 5 - Windows NT 4.0, then FX!32
-- disk controller and display NT 4.0 has drivers for on that board
-  *(decide : which SCSI/IDE + video)*; NT 4.0 Alpha (SP6) install ->
-  desktop; then FX!32 running x86 Win32 binaries (exercises IMB +
-  self-modifying code through the translator)
+- the ES40-Emu NT 4.0 SP6a install (~/alpha-fw/es40/run/img/nt4.img) is
+  the test image; OSLOADER loads A221264.PAL and swppal's to it
+- then FX!32 running x86 Win32 binaries (exercises IMB + self-modifying
+  code through the translator)
 - exit : FX!32 runs an x86 app, ISS then silicon
 
 ### phase 6 (bonus) - OpenVMS
-- needs the board's **SRM** console (its PAL is the VMS personality :
-  4 modes, CHMx, the VMS IPL model, queue-op PALcalls) and VAX FP
-  (opcode 0x15 F/G/D - the FPU is IEEE-only today)
+- SRM's VMS PAL (4 modes, CHMx, VMS IPL model, queue-op PALcalls) and
+  VAX FP (opcode 0x15 F/G/D - the FPU is IEEE-only today)
 - exit : VMS boots to a login
 
 ## validation strategy throughout
-- ISS-first for every phase; RTL in lockstep against it
+- ISS-first for every phase; RTL in lockstep against it; the ISS
+  against ES40-Emu on the same ROM / disk
 - the ISS's printk-buffer dump (OSBOOT.md) stays the earliest signal
 - formal : extend the decode proof - hw_* opcodes decode to OPCDEC
   when PALmode=0, as the zero-register invariant was proved
@@ -356,6 +339,10 @@ stqp / putc / rd_impure / wr_int.  our htif monitor path substitutes
 for the serial port initially.
 
 ## TLB substrate: 21164 ITB/DTB, starting from r9999 `tlb.sv` (2026-11-28)
+
+*Written for the 21164 target (superseded the same day by the 21264 decision above). The design and `ev5_tb.sv` carry
+over; 21264 deltas : 128 entries, round-robin, 8-bit ASN, EV6 PTE formats, write-only PTEs (no readback), explicit
+ITB_TAG write, dual DTB copies.*
 
 Sources: Alpha 21164 HRM EC-QAEQD-TE (Jul 1996; local ~/alpha-fw/docs/21164_hrm.pdf) section 2.1.1.4, 2.1.4.1, 5.1.1-5.1.7,
 5.2.1-5.2.13; Alpha Architecture Ref Manual section 11 (PTE GH); PAL maps of NT A221164/A221264 and 164LX SRM OSF+VMS

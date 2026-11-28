@@ -55,8 +55,8 @@ $(EXE) : $(OBJ) obj_dir/Vcore_l1d_l1i__ALL.a $(SF_LIB)
 	$(CXX) $(CXXFLAGS) $(OBJ) obj_dir/*.o $(SF_LIB) $(LIBS) -o $(EXE)
 
 # standalone alpha ISS engine (no RTL) - the OS-boot scoping vehicle
-alpha_iss : alpha_iss.cc alpha_interp.cc alpha_interp.hh alpha_fpu.hh $(SF_LIB)
-	$(CXX) -O2 -std=c++17 -I$(SF_DIR) -Isoftfloat/source/include -o alpha_iss alpha_iss.cc alpha_interp.cc $(SF_LIB) -lboost_program_options
+alpha_iss : alpha_iss.cc alpha_interp.cc es40_board.cc es40_board.hh alpha_interp.hh ev6_tb.hh ev6_icache.hh alpha_fpu.hh $(SF_LIB)
+	$(CXX) -O2 -std=c++17 -I$(SF_DIR) -Isoftfloat/source/include -o alpha_iss alpha_iss.cc alpha_interp.cc es40_board.cc $(SF_LIB) -lboost_program_options
 
 top.o: top.cc obj_dir/Vcore_l1d_l1i__ALL.a
 	$(CXX) -MMD $(CXXFLAGS) -Iobj_dir -c $< 

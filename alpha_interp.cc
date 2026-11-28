@@ -266,6 +266,37 @@ static bool hw_ok(const alpha_state_t *s) {
   return s->palmode || (((s->ipr[EV6_I_CTL] & EV6_I_CTL_HWE) != 0) && (ev6_cm(s) == 0));
 }
 
+static uint64_t ev6_va_form(uint64_t vptb, bool va48, bool form32, uint64_t va);
+static const uint32_t EV6_CHIP_ID = 0x21;   /* I_CTL[29:24] : EV68CB, as ES40-Emu reports */
+
+/* cycle counter (HRM 5.2.x CC / CC_CTL) : CC[31:0] counts while
+ * CC_CTL[32] is set, CC[63:32] is the offset PAL writes.  standalone
+ * the count is retired instructions (deterministic); lockstep takes the
+ * golden trace's value. */
+static uint64_t ev6_cc(const alpha_state_t *s) {
+  if(s->cc_from_trace) {
+    return s->cc_trace_value;
+  }
+  uint64_t cnt = s->cc_ena ? (s->cc_base + (s->icnt - s->cc_icnt0)) : s->cc_base;
+  return (s->ipr[EV6_CC] & 0xffffffff00000000UL) | (cnt & 0xffffffffUL);
+}
+
+/* ISUM (HRM 5.2.11) : requests AND enables.  EI[38:33] from the irq_h
+ * lines, SI[28:14] from SIRR, AST[10:9],[4:3] from PCTX ASTRR & ASTER
+ * for modes at or below CM when IER[ASTE] (bit 13) is set.  the serial
+ * line, corrected-read and perf-counter sources are not modelled. */
+static uint64_t ev6_isum(const alpha_state_t *s) {
+  uint64_t ier = s->ipr[EV6_IER_CM];
+  uint64_t v = ((s->eir & 0x3f) << 33) & ier & (0x3fUL << 33);
+  v |= s->ipr[EV6_SIRR] & ier & 0x1fffc000UL;
+  if(ier & (1UL << 13)) {
+    uint64_t pctx = s->ipr[EV6_PCTX];
+    uint64_t ast = ((1UL << (ev6_cm(s) + 1)) - 1) & ((pctx >> 5) & 0xf) & ((pctx >> 9) & 0xf);
+    v |= ((ast & 3) << 3) | ((ast & 0xc) << 7);
+  }
+  return v;
+}
+
 /* hw_mfpr (HRM Table 5-1) */
 static uint64_t ipr_read(const alpha_state_t *s, uint32_t idx) {
   if((idx & 0xc0) == 0x40) {
@@ -274,12 +305,38 @@ static uint64_t ipr_read(const alpha_state_t *s, uint32_t idx) {
   if((idx & 0xfc) == 0x08) {
     return s->ipr[EV6_IER_CM];
   }
-  return s->ipr[idx];
+  switch(idx)
+    {
+    case EV6_IVA_FORM: { /* from EXC_ADDR and I_CTL VPTB / VA_48 / VA_FORM_32 */
+      uint64_t ic = s->ipr[EV6_I_CTL];
+      return ev6_va_form(ic & 0xffffffffc0000000UL, (ic >> 15) & 1, (ic >> 16) & 1,
+			 s->ipr[EV6_EXC_ADDR]);
+    }
+    case EV6_VA_FORM: { /* from VA and VA_CTL VPTB / VA_48 / VA_FORM_32 */
+      uint64_t vc = s->ipr[EV6_VA_CTL];
+      return ev6_va_form(vc & 0xffffffffc0000000UL, (vc >> 1) & 1, (vc >> 2) & 1, s->va_form_va);
+    }
+    case EV6_ISUM:
+      return ev6_isum(s);
+    case EV6_I_CTL: { /* CHIP_ID [29:24] RO; BIST_FAIL, SL_RCV RO 0; VPTB sign-extended.
+		       * SL_XMIT [13] is WO : the readback is undefined, ES40-Emu
+		       * returns the written value, so we do too */
+      uint64_t v = s->ipr[EV6_I_CTL] & 0x0000ffffc07fbfffUL;
+      v |= static_cast<uint64_t>(EV6_CHIP_ID) << 24;
+      if(v & (1UL << 47)) {
+	v |= 0xffff000000000000UL;
+      }
+      return v;
+    }
+    case EV6_CC:
+      return ev6_cc(s);
+    default:
+      return s->ipr[idx];
+    }
 }
 
-/* hw_mtpr.  field-select registers follow the HRM; everything else
- * just latches for now (TB / interrupt / cache side effects arrive
- * with the phases that need them). */
+/* hw_mtpr.  TB, interrupt, counter side effects per HRM ch5; cache
+ * control IPRs latch (no cache model). */
 static void ipr_write(alpha_state_t *s, uint32_t idx, uint64_t v) {
   if((idx & 0xc0) == 0x40) {
     /* PCTX (5.2.21) : index bits [4:0] select ASN, ASTER, ASTRR, PPCE, FPE */
@@ -298,13 +355,81 @@ static void ipr_write(alpha_state_t *s, uint32_t idx, uint64_t v) {
     s->ipr[EV6_IER_CM] = (s->ipr[EV6_IER_CM] & ~m) | (v & m);
     return;
   }
+  uint32_t asn_i = (s->ipr[EV6_PCTX] >> 39) & 0xff;
   switch(idx)
     {
     case EV6_EXC_ADDR: /* read-only : written by hardware on exceptions */
+    case EV6_EXC_SUM:
+    case EV6_MM_STAT:
       return;
     case EV6_I_CTL:
       s->ipr[idx] = v;
       sync_shadow(s);
+      return;
+    case EV6_ITB_TAG:
+      s->itb_tag = v;
+      return;
+    case EV6_ITB_PTE:
+      s->itb.fill(s->itb_tag, v, asn_i, true);
+      return;
+    case EV6_ITB_IAP:
+      s->itb.iap();
+      return;
+    case EV6_ITB_IA:
+      s->itb.ia(false);
+      return;
+    case EV6_ITB_IS:
+      s->itb.is(v, asn_i);
+      return;
+    case EV6_DTB_TAG0:
+      s->dtb_tag[0] = v;
+      return;
+    case EV6_DTB_TAG1:
+      s->dtb_tag[1] = v;
+      return;
+    case EV6_DTB_PTE0:
+      s->dtb[0].fill(s->dtb_tag[0], v, (s->ipr[EV6_DTB_ASN0] >> 56) & 0xff, false);
+      return;
+    case EV6_DTB_PTE1:
+      s->dtb[1].fill(s->dtb_tag[1], v, (s->ipr[EV6_DTB_ASN1] >> 56) & 0xff, false);
+      return;
+    case EV6_DTB_IS0:
+      s->dtb[0].is(v, (s->ipr[EV6_DTB_ASN0] >> 56) & 0xff);
+      return;
+    case EV6_DTB_IS1:
+      s->dtb[1].is(v, (s->ipr[EV6_DTB_ASN1] >> 56) & 0xff);
+      return;
+    case EV6_DTB_IAP:
+      s->dtb[0].iap();
+      s->dtb[1].iap();
+      return;
+    case EV6_DTB_IA:
+      s->dtb[0].ia(true);
+      s->dtb[1].ia(true);
+      return;
+    case EV6_HW_INT_CLR: /* W1C : PC[30:29], CR[31], SL[32] - those sources are not modelled */
+      return;
+    case EV6_SIRR:     /* SIR[28:14] */
+      s->ipr[idx] = v & 0x1fffc000UL;
+      return;
+    case EV6_IC_FLUSH:
+      s->icache.flush();
+      return;
+    case EV6_IC_FLUSH_ASM:
+      s->icache.flush_asm0();
+      return;
+    case EV6_I_STAT:   /* W1C */
+    case EV6_DC_STAT:
+      s->ipr[idx] &= ~v;
+      return;
+    case EV6_CC:       /* writes the offset half only */
+      s->ipr[EV6_CC] = v & 0xffffffff00000000UL;
+      return;
+    case EV6_CC_CTL:   /* CC[31:4] <- value, [32] enable */
+      s->cc_base = v & 0xfffffff0UL;
+      s->cc_icnt0 = s->icnt;
+      s->cc_ena = (v >> 32) & 1;
+      s->ipr[idx] = v;
       return;
     default:
       s->ipr[idx] = v;
@@ -321,19 +446,345 @@ static uint64_t enter_pal(alpha_state_t *s, uint64_t pc, uint64_t off) {
   return (s->ipr[EV6_PAL_BASE] & EV6_PAL_BASE_MASK) + off;
 }
 
+/* ---------------------------------------------------------------
+ * board mode : the 21264 memory system (21264/EV67 HRM ch5).
+ * ------------------------------------------------------------- */
+
+static const uint64_t EV6_PA_MASK = (1UL << 44) - 1;
+
+/* hw_ld / data-stream access flavours */
+enum {
+  DX_WRITE = 1,
+  DX_ALT   = 2,   /* hw_ld/st /a : DTB_ALTMODE supplies the mode */
+  DX_VPTE  = 4,   /* hw_ld type 010 : kernel mode, double-miss on a miss */
+  DX_WRCHK = 8,   /* hw_ld /w : also check write permission */
+  DX_PREFETCH = 16, /* load to R31/F31 : translate (may fault), no access */
+};
+
+/* VA_FORM / IVA_FORM (HRM 5.1.5) from a VPTB and the VA_48 / VA_FORM_32
+ * mode bits */
+static uint64_t ev6_va_form(uint64_t vptb, bool va48, bool form32, uint64_t va) {
+  if(form32) {
+    return (vptb & 0xffffffffc0000000UL) | ((va >> 10) & 0x00000000003ffff8UL);
+  }
+  if(va48) {
+    return (vptb & 0xfffff80000000000UL) | ((va >> 10) & 0x0000003ffffffff8UL) |
+      (((va >> 10) & 0x0000002000000000UL) * 0x3eUL);
+  }
+  return (vptb & 0xfffffffe00000000UL) | ((va >> 10) & 0x00000001fffffff8UL);
+}
+
+static bool ev6_canonical(uint64_t va, bool va48) {
+  int b = va48 ? 47 : 42;
+  int64_t x = static_cast<int64_t>(va << (63 - b)) >> (63 - b);
+  return static_cast<uint64_t>(x) == va;
+}
+
+/* superpage match (HRM 5.3.9), shared by I_CTL[SPE] and M_CTL[SPE] */
+static bool ev6_superpage(uint32_t spe, uint64_t va, uint64_t *pa) {
+  if((spe & 4) && ((va & 0x0000c00000000000UL) == 0x0000800000000000UL)) {
+    *pa = va & 0x00000fffffffffffUL;          /* VA[43:0] */
+    return true;
+  }
+  if((spe & 2) && ((va & 0x0000fe0000000000UL) == 0x0000fc0000000000UL)) {
+    *pa = (va & 0x000001ffffffffffUL) |        /* VA[40:0], bit 40 sign-extended */
+      ((va & 0x0000010000000000UL) ? 0x00000e0000000000UL : 0);
+    return true;
+  }
+  if((spe & 1) && ((va & 0x0000ffffc0000000UL) == 0x0000ffff80000000UL)) {
+    *pa = va & 0x000000003fffffffUL;          /* VA[29:0] */
+    return true;
+  }
+  return false;
+}
+
+/* D-stream fault : latch VA / MM_STAT / EXC_SUM and throw to PAL */
+[[noreturn]] static void ev6_dfault(alpha_state_t *s, uint64_t va, int flags,
+				    uint64_t mm_bits, uint64_t off) {
+  uint32_t op = s->cur_ins >> 26;
+  if((op == 0x1b) || (op == 0x1f)) {
+    op -= 0x18;   /* MM_STAT shows hw_ld as 3, hw_st as 7 */
+  }
+  s->ipr[EV6_VA] = va;
+  s->va_form_va = va;
+  s->ipr[EV6_MM_STAT] = (static_cast<uint64_t>(op & 0x3f) << 4) | mm_bits |
+    ((flags & DX_WRITE) ? 1 : 0);
+  s->ipr[EV6_EXC_SUM] = static_cast<uint64_t>((s->cur_ins >> 21) & 31) << 8;
+  throw ev6_trap_t{off};
+}
+
+/* D-stream virtual -> physical (HRM 5.3) */
+static uint64_t ev6_dxlate(alpha_state_t *s, uint64_t va, int flags) {
+  uint32_t mode = (flags & DX_VPTE) ? 0 :
+    (flags & DX_ALT) ? (s->ipr[EV6_DTB_ALTMODE] & 3) : ev6_cm(s);
+  bool va48 = (s->ipr[EV6_VA_CTL] >> 1) & 1;
+  if(!ev6_canonical(va, va48)) {
+    ev6_dfault(s, va, flags, 2, PAL_DFAULT);   /* sign-extension check : ACV */
+  }
+  uint64_t pa;
+  if(ev6_superpage((s->ipr[EV6_M_CTL] >> 1) & 7, va, &pa)) {
+    if(mode != 0) {
+      ev6_dfault(s, va, flags, 2, PAL_DFAULT);  /* superpages are kernel-only */
+    }
+    return pa;
+  }
+  uint32_t asn = (s->ipr[EV6_DTB_ASN0] >> 56) & 0xff;
+  int i = s->dtb[0].lookup(va, asn);
+  if(i < 0) {
+    if(flags & DX_VPTE) {
+      /* LD_VPTE miss : VA and MM_STAT are not updated (HRM 5.3.8),
+       * I_CTL[VA_48] picks the double-miss entry */
+      s->va_form_va = va;
+      s->ipr[EV6_EXC_SUM] = static_cast<uint64_t>((s->cur_ins >> 21) & 31) << 8;
+      throw ev6_trap_t{((s->ipr[EV6_I_CTL] >> 15) & 1) ? static_cast<uint64_t>(PAL_DTBM_DOUBLE_4)
+		       : static_cast<uint64_t>(PAL_DTBM_DOUBLE_3)};
+    }
+    ev6_dfault(s, va, flags, 0, PAL_DTBM_SINGLE);
+  }
+  const ev6_tbe_t &x = s->dtb[0].e[i];
+  bool rd_ok = (x.re >> mode) & 1;
+  bool wr_ok = (x.we >> mode) & 1;
+  bool wr = (flags & (DX_WRITE | DX_WRCHK)) != 0;
+  if(((flags & DX_WRITE) == 0) && !rd_ok) {
+    ev6_dfault(s, va, flags, 2, PAL_DFAULT);
+  }
+  if(wr && !wr_ok) {
+    ev6_dfault(s, va, flags, 2, PAL_DFAULT);
+  }
+  uint64_t fo_bits = 0;
+  if(((flags & DX_WRITE) == 0) && (x.fo & 1)) {
+    fo_bits |= 4;   /* FOR */
+  }
+  if(wr && (x.fo & 2)) {
+    fo_bits |= 8;   /* FOW */
+  }
+  if(fo_bits) {
+    ev6_dfault(s, va, flags, fo_bits, PAL_DFAULT);
+  }
+  return s->dtb[0].pa(i, va);
+}
+
+/* I-stream virtual -> physical, outside palmode (HRM 5.2).  *kesu and
+ * *asm_ get the access-check bits and ASM the Icache keeps for the block */
+static uint64_t ev6_ixlate(alpha_state_t *s, uint64_t pc, uint8_t *kesu, bool *asm_) {
+  bool va48 = (s->ipr[EV6_I_CTL] >> 15) & 1;
+  uint32_t mode = ev6_cm(s);
+  if(!ev6_canonical(pc, va48)) {
+    s->ipr[EV6_EXC_SUM] = 0;
+    throw ev6_trap_t{PAL_IACV};
+  }
+  uint64_t pa;
+  if(ev6_superpage((s->ipr[EV6_I_CTL] >> 3) & 7, pc, &pa)) {
+    if(mode != 0) {
+      s->ipr[EV6_EXC_SUM] = 0;
+      throw ev6_trap_t{PAL_IACV};
+    }
+    *kesu = 1;     /* superpages are kernel-only ... */
+    *asm_ = true;  /* ... and not per-address-space */
+    return pa;
+  }
+  uint32_t asn = (s->ipr[EV6_PCTX] >> 39) & 0xff;
+  int i = s->itb.lookup(pc, asn);
+  if(i < 0) {
+    throw ev6_trap_t{PAL_ITB_MISS};
+  }
+  if(((s->itb.e[i].re >> mode) & 1) == 0) {
+    s->ipr[EV6_EXC_SUM] = 0;
+    throw ev6_trap_t{PAL_IACV};
+  }
+  *kesu = s->itb.e[i].re;
+  *asm_ = s->itb.e[i].asm_;
+  return s->itb.pa(i, pc);
+}
+
+static uint64_t ev6_phys_read(alpha_state_t *s, uint64_t pa, int bytes);
+
+/* instruction fetch through the Icache (ev6_icache.hh).  a hit needs no
+ * translation; a miss translates (palmode : physical) and fills the
+ * 64-byte block from RAM.  Istream from I/O space is UNDEFINED (HRM
+ * 2.1.x) - read it uncached, as ES40-Emu does. */
+static uint32_t ev6_fetch(alpha_state_t *s, uint64_t pc) {
+  bool pal = s->palmode;
+  uint32_t asn = (s->ipr[EV6_PCTX] >> 39) & 0xff;
+  ev6_icache_t &ic = s->icache;
+  int st = ev6_icache_t::set_of(pc);
+  int w = ic.probe(pc, pal, asn);
+  if(w >= 0) {
+    const ev6_icache_t::line_t &x = ic.l[st][w];
+    if(!pal && (((x.kesu >> ev6_cm(s)) & 1) == 0)) {
+      s->ipr[EV6_EXC_SUM] = 0;
+      throw ev6_trap_t{PAL_IACV};
+    }
+    ic.touch(st, w);
+    return x.data[(pc >> 2) & 15];
+  }
+  uint8_t kesu = 0xf;
+  bool asm_ = true;   /* PAL blocks : physical, global */
+  uint64_t pa = pal ? pc : ev6_ixlate(s, pc, &kesu, &asm_);
+  uint64_t line_pa = (pa & EV6_PA_MASK) & ~63UL;
+  if(line_pa + 64 > s->ram_size) {
+    return ev6_phys_read(s, pa, 4);
+  }
+  ev6_icache_t::line_t &x = ic.victim(pc);
+  x.valid = true;
+  x.pal = pal;
+  x.asm_ = asm_;
+  x.asn = asn;
+  x.kesu = kesu;
+  x.tag = ev6_icache_t::tag_of(pc);
+  memcpy(x.data, s->mem + line_pa, 64);
+  return x.data[(pc >> 2) & 15];
+}
+
+/* physical access : RAM below ram_size, everything else is the board */
+static uint64_t ev6_phys_read(alpha_state_t *s, uint64_t pa, int bytes) {
+  pa &= EV6_PA_MASK;
+  if(pa + bytes <= s->ram_size) {
+    switch(bytes)
+      {
+      case 1: return s->mem[pa];
+      case 2: return *reinterpret_cast<uint16_t*>(s->mem + pa);
+      case 4: return *reinterpret_cast<uint32_t*>(s->mem + pa);
+      default: return *reinterpret_cast<uint64_t*>(s->mem + pa);
+      }
+  }
+  return s->board->io_read(pa, bytes);
+}
+
+static void ev6_phys_write(alpha_state_t *s, uint64_t pa, uint64_t v, int bytes) {
+  pa &= EV6_PA_MASK;
+  if(pa + bytes <= s->ram_size) {
+    switch(bytes)
+      {
+      case 1: s->mem[pa] = v; break;
+      case 2: *reinterpret_cast<uint16_t*>(s->mem + pa) = v; break;
+      case 4: *reinterpret_cast<uint32_t*>(s->mem + pa) = v; break;
+      default: *reinterpret_cast<uint64_t*>(s->mem + pa) = v; break;
+      }
+    return;
+  }
+  s->board->io_write(pa, v, bytes);
+}
+
+/* normal loads / stores in board mode : alignment (HRM 4.x : UNALIGN
+ * entry, VA / MM_STAT / EXC_SUM like a DTB miss), translation, access */
+uint64_t ev6_load(alpha_state_t *s, uint64_t va, int bytes) {
+  if(va & (bytes - 1)) {
+    ev6_dfault(s, va, 0, 0, PAL_UNALIGN);
+  }
+  return ev6_phys_read(s, ev6_dxlate(s, va, 0), bytes);
+}
+
+void ev6_store(alpha_state_t *s, uint64_t va, uint64_t v, int bytes) {
+  if(va & (bytes - 1)) {
+    ev6_dfault(s, va, DX_WRITE, 0, PAL_UNALIGN);
+  }
+  ev6_phys_write(s, ev6_dxlate(s, va, DX_WRITE), v, bytes);
+}
+
+/* load to R31 / F31 : a prefetch.  translates and may fault (HRM 2.6 :
+ * PAL dismisses those), never touches I/O (the prefetch is converted to
+ * memory space) and has no result */
+static void ev6_prefetch(alpha_state_t *s, uint64_t va, int bytes) {
+  if(va & (bytes - 1)) {
+    ev6_dfault(s, va, 0, 0, PAL_UNALIGN);
+  }
+  (void)ev6_dxlate(s, va, DX_PREFETCH);
+}
+
+/* board mode : an opcode the ISS does not implement is fatal (an ISS
+ * gap must not masquerade as a guest OPCDEC); only the architecturally
+ * reserved opcodes vector to OPCDEC.  MVI is deliberately absent
+ * (AMASK bit 8 clear) so its functions OPCDEC too. */
+static bool is_reserved_opcode(uint32_t raw, bool hw_legal) {
+  uint32_t op = raw >> 26;
+  if((op >= 0x01) && (op <= 0x07)) {
+    return true;
+  }
+  if(((op == 0x19) || (op == 0x1b) || (op == 0x1d) || (op == 0x1e) || (op == 0x1f)) && !hw_legal) {
+    return true;
+  }
+  if(op == 0x1c) {
+    uint32_t f = (raw >> 5) & 0x7f;
+    return (f >= 0x31) && (f <= 0x3f) && (f != 0x32) && (f != 0x33);  /* MVI */
+  }
+  return false;
+}
+
+/* FP-register instructions : FEN-trapped when PCTX[FPE] is clear */
+static bool ev6_is_fp(uint32_t raw) {
+  uint32_t op = raw >> 26;
+  if(((op >= 0x14) && (op <= 0x17)) || ((op >= 0x20) && (op <= 0x27))) {
+    return true;
+  }
+  if((op >= 0x31) && (op <= 0x37) && (op != 0x34)) {
+    return true;
+  }
+  return (op == 0x1c) && ((((raw >> 5) & 0x7f) == 0x70) || (((raw >> 5) & 0x7f) == 0x78));
+}
+
+static void exec_body(alpha_state_t *s, alpha_t m, uint64_t pc, uint64_t &npc);
+
 void execAlpha(alpha_state_t *s) {
   alpha_t m;
   uint64_t pc = s->pc;
   uint64_t npc = pc + 4;
-  m.raw = s->load32(pc);
   s->last_pc = pc;
   s->did_rpcc = false;
-  uint32_t opcode = m.raw >> 26;
+  if(s->board_mode) {
+    if(s->pre_hook) {
+      s->pre_hook(s);
+    }
+    /* interrupts are taken between instructions outside palmode
+     * (ES40-Emu Ev68Interrupt::service) : EXC_ADDR = this pc, which
+     * then executes after the handler's hw_ret */
+    if(!s->palmode && (ev6_isum(s) != 0)) {
+      s->pc = enter_pal(s, pc, PAL_INTERRUPT);
+      return;
+    }
+    /* palmode fetch is physical; otherwise ITB / superpage, and a
+     * fetch fault enters PAL with EXC_ADDR = this pc */
+    try {
+      m.raw = ev6_fetch(s, pc);
+    }
+    catch(ev6_trap_t &t) {
+      s->pc = enter_pal(s, pc, t.off);
+      return;
+    }
+    if(s->fetch_hook) {
+      s->fetch_hook(s, m.raw);
+    }
+  }
+  else {
+    m.raw = s->load32(pc);
+  }
+  s->cur_ins = m.raw;
 
   if(g_trace) {
     fprintf(stderr, "%lx : %08x\n", pc, m.raw);
   }
 
+  if(s->board_mode) {
+    try {
+      if(((s->ipr[EV6_PCTX] & 4) == 0) && ev6_is_fp(m.raw)) {
+	throw ev6_trap_t{PAL_FEN};
+      }
+      exec_body(s, m, pc, npc);
+    }
+    catch(ev6_trap_t &t) {
+      npc = enter_pal(s, pc, t.off);
+    }
+  }
+  else {
+    exec_body(s, m, pc, npc);
+  }
+  s->gpr[31] = 0;
+  s->icnt++;
+  s->pc = npc;
+}
+
+static void exec_body(alpha_state_t *s, alpha_t m, uint64_t pc, uint64_t &npc) {
+  uint32_t opcode = m.raw >> 26;
   switch(opcode)
     {
     case 0x00: /* CALL_PAL */
@@ -420,6 +871,22 @@ void execAlpha(alpha_state_t *s) {
       bool qw = (m.raw >> 12) & 1;
       int64_t disp = (static_cast<int64_t>(m.raw & 0xfff) << 52) >> 52;
       uint64_t ea = (s->gpr[m.m.rb] + disp) & ~(qw ? 7UL : 3UL);
+      if(s->board_mode) {
+	/* 000 phys, 001 phys/lock, 010 vpte, 100 virt, 101 virt/wrchk,
+	 * 110 virt/alt, 111 virt/wrchk/alt; 011 is reserved */
+	static const int k_ld_flags[8] = {0, 0, DX_VPTE, -1, 0, DX_WRCHK, DX_ALT, DX_WRCHK | DX_ALT};
+	if(k_ld_flags[type] < 0) {
+	  goto report_unimplemented;
+	}
+	uint64_t pa = (type <= 1) ? ea : ev6_dxlate(s, ea, k_ld_flags[type]);
+	if(type == 1) {
+	  s->lock_valid = true;
+	  s->lock_addr = pa & ~63UL;
+	}
+	uint64_t v = ev6_phys_read(s, pa, qw ? 8 : 4);
+	s->gpr[m.m.ra] = qw ? v : sext32(v);
+	break;
+      }
       uint64_t pa = (type <= 1) ? ea : s->xlate(ea);
       if(type == 1) {
 	s->lock_valid = true;
@@ -437,6 +904,25 @@ void execAlpha(alpha_state_t *s) {
       bool qw = (m.raw >> 12) & 1;
       int64_t disp = (static_cast<int64_t>(m.raw & 0xfff) << 52) >> 52;
       uint64_t ea = (s->gpr[m.m.rb] + disp) & ~(qw ? 7UL : 3UL);
+      if(s->board_mode) {
+	/* 000 phys, 001 phys/cond, 010 virt, 110 virt/alt; others reserved */
+	if((type != 0) && (type != 1) && (type != 2) && (type != 6)) {
+	  goto report_unimplemented;
+	}
+	uint64_t pa = (type <= 1) ? ea : ev6_dxlate(s, ea, DX_WRITE | ((type == 6) ? DX_ALT : 0));
+	bool st_ok = true;
+	if(type == 1) {
+	  st_ok = s->lock_valid && (s->lock_addr == (pa & ~63UL));
+	  s->lock_valid = false;
+	}
+	if(st_ok) {
+	  ev6_phys_write(s, pa, s->gpr[m.m.ra], qw ? 8 : 4);
+	}
+	if(type == 1) {
+	  s->gpr[m.m.ra] = st_ok ? 1 : 0;
+	}
+	break;
+      }
       uint64_t pa = (type <= 1) ? ea : s->xlate(ea);
       bool do_st = true;
       if(type == 1) {
@@ -476,12 +962,20 @@ void execAlpha(alpha_state_t *s) {
       s->gpr[m.m.ra] = s->gpr[m.m.rb] + (sext16(m.m.disp) << 16);
       break;
     case 0x0a: /* ldbu (BWX) */
+      if(s->board_mode && (m.m.ra == 31)) {
+	ev6_prefetch(s, s->gpr[m.m.rb] + sext16(m.m.disp), 1);
+	break;
+      }
       s->gpr[m.m.ra] = s->load8(s->gpr[m.m.rb] + sext16(m.m.disp));
       break;
     case 0x0b: /* ldq_u */
       s->gpr[m.m.ra] = s->load64((s->gpr[m.m.rb] + sext16(m.m.disp)) & ~7UL);
       break;
     case 0x0c: /* ldwu (BWX) */
+      if(s->board_mode && (m.m.ra == 31)) {
+	ev6_prefetch(s, s->gpr[m.m.rb] + sext16(m.m.disp), 2);
+	break;
+      }
       s->gpr[m.m.ra] = s->load16(s->gpr[m.m.rb] + sext16(m.m.disp));
       break;
     case 0x0d: /* stw (BWX) */
@@ -504,10 +998,18 @@ void execAlpha(alpha_state_t *s) {
       break;
 
     case 0x22: /* lds : S memory single -> register format (expand) */
+      if(s->board_mode && (m.m.ra == 31)) {
+	ev6_prefetch(s, s->gpr[m.m.rb] + sext16(m.m.disp), 4);
+	break;
+      }
       s->fpr[m.m.ra] = sf_s_to_reg(sf_f32(s->load32(s->gpr[m.m.rb] + sext16(m.m.disp))));
       s->fpr[31] = 0;
       break;
     case 0x23: /* ldt */
+      if(s->board_mode && (m.m.ra == 31)) {
+	ev6_prefetch(s, s->gpr[m.m.rb] + sext16(m.m.disp), 8);
+	break;
+      }
       s->fpr[m.m.ra] = s->load64(s->gpr[m.m.rb] + sext16(m.m.disp));
       s->fpr[31] = 0;
       break;
@@ -987,7 +1489,7 @@ void execAlpha(alpha_state_t *s) {
 	case 0xa000: /* fetch_m */
 	  break;
 	case 0xc000: /* rpcc */
-	  s->gpr[m.m.ra] = s->icnt;
+	  s->gpr[m.m.ra] = s->board_mode ? ev6_cc(s) : s->icnt;
 	  s->did_rpcc = true;
 	  break;
 	case 0xe000: /* rc */
@@ -1038,9 +1540,17 @@ void execAlpha(alpha_state_t *s) {
     }
 
     case 0x28: /* ldl */
+      if(s->board_mode && (m.m.ra == 31)) {
+	ev6_prefetch(s, s->gpr[m.m.rb] + sext16(m.m.disp), 4);
+	break;
+      }
       s->gpr[m.m.ra] = sext32(s->load32(s->gpr[m.m.rb] + sext16(m.m.disp)));
       break;
     case 0x29: /* ldq */
+      if(s->board_mode && (m.m.ra == 31)) {
+	ev6_prefetch(s, s->gpr[m.m.rb] + sext16(m.m.disp), 8);
+	break;
+      }
       s->gpr[m.m.ra] = s->load64(s->gpr[m.m.rb] + sext16(m.m.disp));
       break;
     case 0x2a: { /* ldl_l */
@@ -1175,7 +1685,11 @@ void execAlpha(alpha_state_t *s) {
       /* reserved/illegal opcode.  with a PAL image loaded this is the
        * architected OPCDEC fault - vector to PAL; otherwise it is the
        * old fatal path. */
-      if(s->pal_loaded) {
+      if(s->pal_loaded && !s->board_mode) {
+	npc = enter_pal(s, pc, PAL_OPCDEC);
+	break;
+      }
+      if(s->board_mode && is_reserved_opcode(m.raw, hw_ok(s))) {
 	npc = enter_pal(s, pc, PAL_OPCDEC);
 	break;
       }
@@ -1183,10 +1697,6 @@ void execAlpha(alpha_state_t *s) {
 	      m.raw, opcode, m.o.func, pc, s->icnt);
       exit(-1);
     }
-
-  s->gpr[31] = 0;
-  s->icnt++;
-  s->pc = npc;
 }
 
 void runAlpha(alpha_state_t *s) {

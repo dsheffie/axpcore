@@ -2,6 +2,7 @@
  * runs it to completion.  diff-test against qemu-alpha with the same
  * binary. */
 #include "alpha_interp.hh"
+#include "es40_board.hh"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -274,9 +275,200 @@ static bool load_pal_image(const char *fn, alpha_state_t *s) {
   return true;
 }
 
+/* ---------------------------------------------------------------
+ * ES40 SRM boot (PALCODE.md phase 1).  ES40-Emu is the golden
+ * reference : the reset state below is the one its LoadROM leaves
+ * (Ev68Reset.cpp + System_es40.cpp), standing in for the SROM.
+ * ------------------------------------------------------------- */
+
+static const uint64_t SRM_LOAD_PA = 0x900000;   /* ES40-Emu : payload, PC, PAL_BASE */
+static const uint64_t SRM_HDR_LEN = 0x240;      /* cl67srmrom.exe header */
+
+static bool boot_srm(alpha_state_t *s, const char *fn, uint32_t mem_bits) {
+  int fd = open(fn, O_RDONLY);
+  if(fd < 0) {
+    fprintf(stderr, "alpha_iss: cannot open srm rom %s\n", fn);
+    return false;
+  }
+  struct stat st;
+  fstat(fd, &st);
+  if(st.st_size <= static_cast<off_t>(SRM_HDR_LEN)) {
+    fprintf(stderr, "alpha_iss: %s is too short to be an SRM ROM image\n", fn);
+    close(fd);
+    return false;
+  }
+  ssize_t n = pread(fd, s->mem + SRM_LOAD_PA, st.st_size - SRM_HDR_LEN, SRM_HDR_LEN);
+  close(fd);
+  if(n != st.st_size - static_cast<off_t>(SRM_HDR_LEN)) {
+    fprintf(stderr, "alpha_iss: short read on %s\n", fn);
+    return false;
+  }
+  s->board_mode = true;
+  s->pal_loaded = true;
+  s->ram_size = 1UL << mem_bits;
+  /* reset state (ES40-Emu Ev68Reset::initialize) */
+  s->palmode = true;
+  s->pc = SRM_LOAD_PA;
+  s->ipr[EV6_PAL_BASE] = SRM_LOAD_PA;
+  s->ipr[EV6_I_CTL] = 0x502086;    /* IC_EN, SDE1, SL_XMIT, ST_WAIT_64K, TB_MB_EN */
+  s->ipr[EV6_M_CTL] = 1UL << 4;    /* SMC = 1 */
+  s->ipr[EV6_PCTX] = 1UL << 2;     /* FPE */
+  s->shadow_active = true;         /* palmode && SDE1; both r22s = cpu 0 */
+  /* the SROM's data mapping : VA 0 -> PA 0, GH 3 (4 MB), all modes RW */
+  s->dtb[0].fill(0, 0xff61, 0, false);
+  s->dtb[1].fill(0, 0xff61, 0, false);
+  return true;
+}
+
+/* lockstep against ES40-Emu (es40-trace) : one record per fetched
+ * instruction, pc | palmode, the instruction, and a hash of the 31
+ * visible integer registers before it executes.  aux = the previous
+ * instruction's Ra as left by it (the rpcc value, since ES40-Emu's
+ * cycle counter is wall-clock). */
+struct golden_rec_t {
+  uint64_t pc;
+  uint32_t ins;
+  uint32_t pad;
+  uint64_t hash;
+  uint64_t aux;
+};
+static_assert(sizeof(golden_rec_t) == 32, "golden_rec_t is the es40-trace record");
+
+static FILE *g_golden = nullptr;
+static es40_board_t *g_board = nullptr;
+static golden_rec_t g_cur;
+static golden_rec_t g_q[64];   /* look-ahead : events + the next instruction record */
+static int g_qn = 0;
+static bool g_eof = false;
+static uint64_t g_matched = 0;
+static uint64_t g_events = 0;
+static uint64_t g_hist[16];
+static uint32_t g_hist_ins[16];
+
+static const uint64_t GOLDEN_EVENT = ~0UL;
+enum { GOLDEN_EV_TICK = 1, GOLDEN_EV_EIR = 2 };
+
+static uint64_t gpr_hash(const alpha_state_t *s) {
+  uint64_t h = 0;
+  for(int i = 0; i < 31; i++) {
+    h = h * 0x100000001b3UL + static_cast<uint64_t>(s->gpr[i]);
+  }
+  return h;
+}
+
+/* make sure g_q holds at least n records (fewer at end of trace) */
+static void golden_fill(int n) {
+  while((g_qn < n) && !g_eof) {
+    if(fread(&g_q[g_qn], sizeof(golden_rec_t), 1, g_golden) == 1) {
+      g_qn++;
+    }
+    else {
+      g_eof = true;
+    }
+  }
+}
+
+static golden_rec_t golden_pop() {
+  golden_rec_t r = g_q[0];
+  for(int i = 1; i < g_qn; i++) {
+    g_q[i - 1] = g_q[i];
+  }
+  g_qn--;
+  return r;
+}
+
+[[noreturn]] static void golden_fail(alpha_state_t *s, uint32_t ins, const char *why) {
+  fprintf(stderr, "\nalpha_iss[golden]: MISMATCH (%s) after %lu matched records (%lu events), icnt %lu\n",
+	  why, g_matched, g_events, s->icnt);
+  fprintf(stderr, "  iss    pc %lx ins %08x hash %016lx\n",
+	  s->pc | (s->palmode ? 1 : 0), ins, gpr_hash(s));
+  fprintf(stderr, "  golden pc %lx ins %08x hash %016lx aux %lx\n",
+	  g_cur.pc, g_cur.ins, g_cur.hash, g_cur.aux);
+  {
+    /* the same hash with the other bank (shadow <-> normal) visible */
+    alpha_state_t *t = new alpha_state_t(*s);
+    for(int i = 0; i < 8; i++) {
+      t->gpr[k_ev6_shadow_gpr[i]] = s->shadow[i];
+    }
+    fprintf(stderr, "  iss hash with the other r4-7/r20-23 bank : %016lx\n", gpr_hash(t));
+    delete t;
+  }
+  fprintf(stderr, "  recent (pc ins) :");
+  for(int i = 15; i >= 0; i--) {
+    fprintf(stderr, "%s%lx %08x", ((i & 3) == 3) ? "\n   " : "  ",
+	    g_hist[(g_matched - 1 - i) & 15], g_hist_ins[(g_matched - 1 - i) & 15]);
+  }
+  fprintf(stderr, "\n  iss gprs :\n");
+  for(int i = 0; i < 32; i++) {
+    fprintf(stderr, "   r%-2d %016lx%s", i, s->gpr[i], ((i & 3) == 3) ? "\n" : "");
+  }
+  exit(4);
+}
+
+/* boundary : apply the events ES40-Emu saw before this instruction
+ * (they precede its record), so the interrupt check agrees */
+static void golden_pre_hook(alpha_state_t *s) {
+  for(;;) {
+    golden_fill(1);
+    if((g_qn == 0) || (g_q[0].pc != GOLDEN_EVENT)) {
+      return;
+    }
+    golden_rec_t e = golden_pop();
+    g_events++;
+    switch(e.ins)
+      {
+      case GOLDEN_EV_TICK:
+	g_board->interval_timer_tick();
+	break;
+      case GOLDEN_EV_EIR:
+	s->eir = e.aux & 0x3f;
+	break;
+      default:
+	fprintf(stderr, "alpha_iss[golden]: unknown event %u\n", e.ins);
+	exit(4);
+      }
+  }
+}
+
+static void golden_fetch_hook(alpha_state_t *s, uint32_t ins) {
+  golden_fill(1);
+  if(g_qn == 0) {
+    fprintf(stderr, "alpha_iss[golden]: trace ended after %lu matched records\n", g_matched);
+    exit(5);
+  }
+  if(g_q[0].pc == GOLDEN_EVENT) {
+    golden_fail(s, ins, "golden event inside an instruction");
+  }
+  g_cur = golden_pop();
+  /* rpcc gets the golden value : the next instruction record's aux is
+   * this instruction's Ra as it left it */
+  s->cc_trace_value = 0;
+  golden_fill(64);
+  for(int i = 0; i < g_qn; i++) {
+    if(g_q[i].pc != GOLDEN_EVENT) {
+      s->cc_trace_value = g_q[i].aux;
+      break;
+    }
+  }
+  uint64_t pc = s->pc | (s->palmode ? 1 : 0);
+  if(g_cur.pc != pc) {
+    golden_fail(s, ins, "pc");
+  }
+  if(g_cur.ins != ins) {
+    golden_fail(s, ins, "instruction");
+  }
+  if(g_cur.hash != gpr_hash(s)) {
+    golden_fail(s, ins, "registers");
+  }
+  g_hist[g_matched & 15] = pc;
+  g_hist_ins[g_matched & 15] = ins;
+  g_matched++;
+}
+
 int main(int argc, char *argv[]) {
   namespace po = boost::program_options;
-  std::string binary, palimage, kernel, initrd;
+  std::string binary, palimage, kernel, initrd, srm, golden;
+  uint32_t mem_bits = 28;
   uint64_t maxicnt = ~0UL;
   bool dump_icnt = false;
   try {
@@ -287,12 +479,15 @@ int main(int argc, char *argv[]) {
       ("kernel,k", po::value<std::string>(&kernel), "kernel vmlinux (ELF) : system-mode boot")
       ("initrd,r", po::value<std::string>(&initrd), "initramfs image for system-mode boot")
       ("palcode,p", po::value<std::string>(&palimage), "PAL image (ELF) : enables real PAL dispatch")
+      ("srm", po::value<std::string>(&srm), "ES40 SRM ROM (cl67srmrom.exe) : board-mode boot")
+      ("membits", po::value<uint32_t>(&mem_bits)->default_value(28), "board RAM = 2^membits bytes")
+      ("golden", po::value<std::string>(&golden), "ES40-Emu golden trace (file or fifo) to lockstep against")
       ("maxicnt,m", po::value<uint64_t>(&maxicnt)->default_value(~0UL), "maximum icnt")
       ("icnt,i", po::value<bool>(&dump_icnt)->default_value(false), "report icnt at exit");
     po::variables_map vm;
     po::store(po::parse_command_line(argc, argv, desc), vm);
     po::notify(vm);
-    if(vm.count("help") || (binary.empty() && kernel.empty())) {
+    if(vm.count("help") || (binary.empty() && kernel.empty() && srm.empty())) {
       std::cout << desc << "\n";
       return 1;
     }
@@ -312,7 +507,25 @@ int main(int argc, char *argv[]) {
   }
   s->maxicnt = maxicnt;
 
-  if(!kernel.empty()) {
+  if(!srm.empty()) {
+    g_board = new es40_board_t(s, mem_bits);
+    s->board = g_board;
+    if(!boot_srm(s, srm.c_str(), mem_bits)) {
+      return -1;
+    }
+    if(!golden.empty()) {
+      g_golden = fopen(golden.c_str(), "rb");
+      if(g_golden == nullptr) {
+	fprintf(stderr, "alpha_iss: cannot open golden trace %s\n", golden.c_str());
+	return -1;
+      }
+      g_board->irq_slaved = true;
+      s->pre_hook = golden_pre_hook;
+      s->fetch_hook = golden_fetch_hook;
+      s->cc_from_trace = true;
+    }
+  }
+  else if(!kernel.empty()) {
     /* system-mode kernel boot */
     if(!boot_kernel(s, kernel.c_str(), initrd.empty() ? nullptr : initrd.c_str())) {
       return -1;

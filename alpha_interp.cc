@@ -515,6 +515,14 @@ static uint64_t enter_pal(alpha_state_t *s, uint64_t pc, uint64_t off) {
   return (s->ipr[EV6_PAL_BASE] & EV6_PAL_BASE_MASK) + off;
 }
 
+/* RTL co-sim : the RTL took a trap the ISS would not have (an ITB miss
+ * after a speculative fetch evicted the line the ISS's Icache still
+ * holds - TB misses are implementation dependent).  enter PAL at the
+ * same vector so both run the same handler and fill the same entries */
+void alpha_force_trap(alpha_state_t *s, uint64_t off) {
+  s->pc = enter_pal(s, s->pc, off);
+}
+
 /* ---------------------------------------------------------------
  * board mode : the 21264 memory system (21264/EV67 HRM ch5).
  * ------------------------------------------------------------- */
@@ -584,6 +592,9 @@ static bool ev6_superpage(uint32_t spe, uint64_t va, uint64_t *pa) {
 
 /* D-stream virtual -> physical (HRM 5.3) */
 static uint64_t ev6_dxlate(alpha_state_t *s, uint64_t va, int flags) {
+  if(s->dtb_identity) {
+    return va;
+  }
   uint32_t mode = (flags & DX_VPTE) ? 0 :
     (flags & DX_ALT) ? (s->ipr[EV6_DTB_ALTMODE] & 3) : ev6_cm(s);
   bool va48 = (s->ipr[EV6_VA_CTL] >> 1) & 1;
@@ -1125,6 +1136,9 @@ static void exec_body(alpha_state_t *s, alpha_t m, uint64_t pc, uint64_t &npc) {
 	  s->lock_valid = false;
 	}
 	if(st_ok) {
+	  if(s->log_store) {
+	    s->log_store(pc, pa, s->gpr[m.m.ra]);   /* as stl / stq log it */
+	  }
 	  ev6_phys_write(s, pa, s->gpr[m.m.ra], qw ? 8 : 4);
 	}
 	if(type == 1) {

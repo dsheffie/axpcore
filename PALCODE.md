@@ -183,6 +183,32 @@ against ES40-Emu running the same ROM/disk.
   trap delivery (HRM D.23), CALL_PAL is serializing here (the 21264
   is not - performance only), the remaining traps and interrupts (2d).
 
+**status 2026-11-29 : step 2c, I-side (ITB) done.**  order (dsheffie
+11-29) : ITB now, then 2e (r9999 l1d / L2 / store queue), then the DTB
+on r9999's software-refilled TLB path, so the D side is built once.
+- ev6_ixlate.sv (new) replaces l1i_2way's tlb.sv instance : palmode (or
+  no PAL image) is physical, non-canonical pc = IACV, I_CTL[SPE]
+  superpages (kernel only), else ev6_tb (ISIDE=1).  an ITB miss is no
+  page walk : the fetch is flagged page_fault (-> FETCH_PF -> ITB_MISS
+  0x580); a hit without read enable for IER_CM is IACV (0x480, EXC_SUM
+  cleared).  same registered timing as tlb.sv.
+- exec drives ev6_itb_ctl_t (ev6.vh) : mode bits + the ITB_TAG / PTE /
+  IAP / IA / IS writes as ev6_tb ops, registered.
+- checker (--palcode) now runs alpha_interp in board_mode (the real
+  21264 path) over the 4 GB image with a stub board; dtb_identity keeps
+  data untranslated until the RTL has a DTB.  the RTL looks the ITB up
+  on every fetch (physically tagged L1I, speculative fetch) where the
+  21264 / ISS Icache is VIVT and skips it on a hit, so the RTL can take
+  extra ITB misses - TB misses are implementation dependent : on an RTL
+  ITB_MISS entry (took_exc_cause) the checker takes the same trap
+  (alpha_force_trap), so both run the same refill and the ITBs stay equal.
+- gate : pal/itb_test (ITB fills from the first fetch, a call through a
+  translated alias, ITB_IA refetch, IACV) and pal/phase1_pal pass on the
+  RTL with the checker; mutation-checked (pa = va, no IACV : both caught).
+- open : mmu.sv / tlb.sv remain for nu_l1d until the D side; IC_FLUSH and
+  the Icache's non-coherence (the SRM decompressor relies on it) are
+  still to do.
+
 ### phase 3 - FPGA platform + Linux on silicon
 - SoC shell for the ES40 devices (as henry : PL device models where
   timing needs them, ARM-side otherwise), console over the ARM, disk
@@ -258,6 +284,10 @@ alpha-linux-gnu-ld -Ttext=0x10000 pal/toy_pal.o -o pal/toy_pal
 AF="-mcpu=ev4 -mbwx -O2 -nostdlib -nostartfiles -static -Wl,-Ttext-segment=0x20000000"
 alpha-linux-gnu-gcc-10 $AF -DPAL_MODE=1 alpha_start.S pal/phase1_test.c -o pal/phase1_pal
 ./alpha_iss -f pal/phase1_pal -p pal/toy_pal
+# RTL with the checker (phase 2) :
+alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/itb_test.c -o pal/itb_test
+./rv64_core -f pal/phase1_pal --palcode pal/toy_pal
+./rv64_core -f pal/itb_test --palcode pal/toy_pal
 ```
 
 

@@ -51,6 +51,11 @@
 .endm
 
 /* IPR indices (HRM Table 5-1) - must match the EV6_* enum in alpha_interp.hh */
+.equ	EV6_ITB_TAG,   0x00
+.equ	EV6_ITB_PTE,   0x01
+.equ	EV6_ITB_IAP,   0x02
+.equ	EV6_ITB_IA,    0x03
+.equ	EV6_ITB_IS,    0x04
 .equ	EV6_EXC_ADDR,  0x06
 .equ	EV6_CM,        0x09
 .equ	EV6_IER,       0x0a

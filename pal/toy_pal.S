@@ -25,6 +25,51 @@ opcdec:
 	lda	$4, 4($4)
 	hw_ret	4
 
+	.org	PAL_IACV
+iacv:
+	/* instruction access violation (itb_test reaches the no-read alias
+	 * with a jsr) : count it at phys 0x17f08 and return to the guest's
+	 * ra - r26 is not a PALshadow register */
+	ldah	$5, 1($31)
+	lda	$5, 0x7f00($5)		/* 0x17f00 : the counters */
+	hw_ldq_p 6, 8, 5
+	addq	$6, 1, $6
+	hw_stq_p 6, 8, 5
+	hw_ret	26
+
+	.org	PAL_ITB_MISS
+itb_miss:
+	/* ITB miss (HRM 5.2.1) : EXC_ADDR is the missing pc.  identity map
+	 * 8 KB pages, except two aliases for itb_test :
+	 *   0x3xxxxxxx -> pa - 0x10000000, read-enabled in every mode
+	 *   0x4xxxxxxx -> pa - 0x20000000, no read enables (IACV)
+	 * count the miss at phys 0x17f00 */
+	hw_mfpr	4, EV6_EXC_ADDR
+	srl	$4, 13, $5
+	sll	$5, 13, $5		/* page va */
+	srl	$5, 28, $6		/* region */
+	lda	$7, 0xf00($31)		/* KRE | ERE | SRE | URE */
+	cmpeq	$6, 3, $6
+	beq	$6, 1f
+	ldah	$6, 0x1000($31)
+	subq	$5, $6, $5
+	br	$31, 2f
+1:	srl	$5, 28, $6
+	cmpeq	$6, 4, $6
+	beq	$6, 2f
+	ldah	$6, 0x2000($31)
+	subq	$5, $6, $5
+	bis	$31, $31, $7
+2:	bis	$5, $7, $5		/* PTE : PFN in [43:13] | read enables */
+	hw_mtpr	4, EV6_ITB_TAG
+	hw_mtpr	5, EV6_ITB_PTE
+	ldah	$6, 1($31)
+	lda	$6, 0x7f00($6)
+	hw_ldq_p 7, 0, 6
+	addq	$7, 1, $7
+	hw_stq_p 7, 0, 6
+	hw_ret	4
+
 	.org	PAL_RESET
 reset:
 	br	$31, reset		/* not exercised : the loader plays reset */
@@ -49,4 +94,26 @@ pal_pctx:
 	lda	$5, -1($31)
 	hw_mtpr	5, EV6_PCTX | 0x10	/* FPE[2] <- 1 */
 	hw_mfpr	0, EV6_PCTX
+	hw_ret	23
+
+	.org	PAL_CALLPAL_UNPRIV + (0x14 << 6)
+pal_itbcnt:
+	/* v0 <- ITB misses taken so far */
+	ldah	$5, 1($31)
+	lda	$5, 0x7f00($5)
+	hw_ldq_p 0, 0, 5
+	hw_ret	23
+
+	.org	PAL_CALLPAL_UNPRIV + (0x15 << 6)
+pal_itbia:
+	/* invalidate the whole ITB */
+	hw_mtpr	31, EV6_ITB_IA
+	hw_ret	23
+
+	.org	PAL_CALLPAL_UNPRIV + (0x16 << 6)
+pal_iacvcnt:
+	/* v0 <- IACV faults taken so far */
+	ldah	$5, 1($31)
+	lda	$5, 0x7f00($5)
+	hw_ldq_p 0, 8, 5
 	hw_ret	23

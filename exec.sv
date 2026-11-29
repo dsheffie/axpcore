@@ -1,6 +1,7 @@
 `include "uop.vh"
 `include "rob.vh"
 `include "alpha_fp.vh"
+`include "ev6.vh"
 
 `ifdef VERILATOR
 import "DPI-C" function void pt_sched(input longint cycle,
@@ -88,6 +89,7 @@ module exec(clk,
 	    shadow_en,
 	    hw_ok,
 	    cm_kernel,
+	    itb_ctl,
 	    clear_tlb,
 	    mode64,
 	    retire,
@@ -160,6 +162,7 @@ module exec(clk,
    output logic	       shadow_en;
    output logic	       hw_ok;
    output logic	       cm_kernel;
+   output ev6_itb_ctl_t itb_ctl;
    
    output logic	      clear_tlb;
    input logic	      mode64;
@@ -2993,7 +2996,10 @@ module exec(clk,
 	     /* 21264 PAL entry (HRM Table 6-8) : PAL_BASE[43:15] + the
 	      * vector for the cause.  phase 2a routes OPCDEC only */
 	     exc_pc = (r_ipr[IPR_PAL_BASE] & PAL_BASE_MASK) |
-		      ((cause == ILLEGAL_INSTRUCTION) ? 64'h400 : 64'h780);
+		      ((cause == ILLEGAL_INSTRUCTION) ? 64'h400 :   /* OPCDEC */
+		       (cause == FETCH_PAGE_FAULT) ? 64'h580 :      /* ITB_MISS */
+		       (cause == FAULT_FETCH) ? 64'h480 :           /* IACV */
+		       64'h780);
 	  end
      end
    
@@ -3084,9 +3090,9 @@ module exec(clk,
 	if(t_wr_ipr)
 	  begin
 	     case(int_uop.imm[7:0])
-	       /* TB fills / invalidates, Icache flushes, cycle counter :
+	       /* DTB fills / invalidates, Icache flushes, cycle counter :
 		* later phase 2 steps (alpha_interp.cc ipr_write) */
-	       8'h00, 8'h01, 8'h02, 8'h03, 8'h04, 8'h12, 8'h13,
+	       8'h12, 8'h13,
 	       8'h20, 8'h21, 8'h24, 8'ha0, 8'ha1, 8'ha2, 8'ha3, 8'ha4,
 	       8'hc0, 8'hc1:
 		 begin
@@ -3118,14 +3124,46 @@ module exec(clk,
 	  end
 	else if(update_csr_exc & r_pal_en)
 	  begin
-	     /* exception entry (HRM 6.8.2) : EXC_ADDR <- pc | old palmode */
+	     /* exception entry (HRM 6.8.2) : EXC_ADDR <- pc | old palmode;
+	      * IACV clears EXC_SUM (alpha_interp.cc ev6_ixlate) */
 	     r_ipr[IPR_EXC_ADDR] <= {epc[63:2], 1'b0, r_palmode};
+	     if(cause == FAULT_FETCH)
+	       begin
+		  r_ipr[IPR_EXC_SUM] <= 64'd0;
+	       end
 	  end
 	else if(t_wr_ipr)
 	  begin
 	     r_ipr[t_ipr_widx] <= (r_ipr[t_ipr_widx] & ~t_ipr_wmask) | (t_ipr_wval & t_ipr_wmask);
 	  end
      end // always_ff@ (posedge clk)
+
+   /* I-stream controls for l1i_2way (ev6_ixlate) : the ITB IPR writes
+    * (HRM 5.2.1-5.2.5) as ev6_tb ops, registered.  ITB_IAP (idx 2) is
+    * OP_IAP (3), ITB_IA (idx 3) is OP_IA (2) */
+   logic r_itb_op_valid;
+   logic [2:0] r_itb_op;
+   logic [63:0] r_itb_op_data;
+   always_ff@(posedge clk)
+     begin
+	r_itb_op_valid <= reset ? 1'b0 : (t_wr_ipr && (int_uop.imm[7:0] <= 8'h04));
+	r_itb_op <= (int_uop.imm[2:0] == 3'd2) ? 3'd3 :
+		    (int_uop.imm[2:0] == 3'd3) ? 3'd2 :
+		    int_uop.imm[2:0];
+	r_itb_op_data <= t_srcA;
+     end
+   always_comb
+     begin
+	/* no PAL image (the syscall-emulated co-sim) : fetch stays physical */
+	itb_ctl.palmode = r_palmode | !r_pal_en;
+	itb_ctl.cm = r_ipr[IPR_IER_CM][4:3];
+	itb_ctl.spe = r_ipr[IPR_I_CTL][5:3];
+	itb_ctl.va48 = r_ipr[IPR_I_CTL][15];
+	itb_ctl.asn = r_ipr[IPR_PCTX][46:39];
+	itb_ctl.op_valid = r_itb_op_valid;
+	itb_ctl.op = r_itb_op;
+	itb_ctl.op_data = r_itb_op_data;
+     end
 
    always_comb
      begin

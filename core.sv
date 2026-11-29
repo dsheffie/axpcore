@@ -1,4 +1,5 @@
 `include "machine.vh"
+`include "ev6.vh"
 `include "rob.vh"
 `include "uop.vh"
 
@@ -65,8 +66,10 @@ module core(clk,
 	    restart_complete,
 	    syscall_emu,
 	    took_exc,
+	    took_exc_cause,
 	    priv,
 	    clear_tlb,
+	    itb_ctl,
 	    paging_active,
 	    page_table_root,
 	    pmu_sel,
@@ -170,8 +173,10 @@ module core(clk,
    output logic	restart_complete;
    input logic syscall_emu;
    output logic	took_exc;
+   output logic [4:0] took_exc_cause;   /* cause_t of the took_exc entry (co-sim checker) */
    output logic [1:0] priv;
    output	      clear_tlb;
+   output ev6_itb_ctl_t itb_ctl;   /* exec -> l1i_2way ev6_ixlate */
    output logic	      paging_active;
    output logic [63:0] page_table_root;
    /* HW_TOPDOWN counter select / value (registered; see the counter bank) */
@@ -630,6 +635,7 @@ module core(clk,
    logic r_mode64, n_mode64;
    assign mode64 = r_mode64;
    assign took_exc = r_update_csr_exc;
+   assign took_exc_cause = r_cause;
    
    logic [63:0] r_cycle;
    always_ff@(posedge clk)
@@ -1405,10 +1411,13 @@ module core(clk,
 
 	       
 	       t_bump_rob_head = 1'b1;
-	       if(w_pal_en && (t_rob_head.cause == ILLEGAL_INSTRUCTION))
+	       if(w_pal_en && ((t_rob_head.cause == ILLEGAL_INSTRUCTION) ||
+			       (t_rob_head.cause == FETCH_PAGE_FAULT) ||
+			       (t_rob_head.cause == FAULT_FETCH)))
 		 begin
-		    /* a PAL image is loaded : the architected OPCDEC fault
-		     * (exec forms PAL_BASE + 0x400 and writes EXC_ADDR) */
+		    /* a PAL image is loaded : the architected OPCDEC /
+		     * ITB_MISS / IACV faults (exec forms PAL_BASE + vector
+		     * and writes EXC_ADDR) */
 		    n_state = WRITE_CSRS;
 		 end
 	       else if(syscall_emu)
@@ -2452,6 +2461,7 @@ module core(clk,
 	   .shadow_en(w_shadow_en),
 	   .hw_ok(w_hw_ok),
 	   .cm_kernel(w_cm_kernel),
+	   .itb_ctl(itb_ctl),
 	   .page_table_root(page_table_root),
 	   .update_csr_exc(r_update_csr_exc),
 	   .cause(r_cause),

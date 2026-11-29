@@ -1,4 +1,5 @@
 `include "machine.vh"
+`include "ev6.vh"
 `include "rob.vh"
 `include "uop.vh"
 
@@ -32,6 +33,7 @@ module
 		   putchar_fifo_wptr,
 		   putchar_fifo_rptr,
 		   took_exc,
+		   took_exc_cause,
 		   paging_active,
 		   page_table_root,
 		   extern_irq,
@@ -112,6 +114,7 @@ module
    output logic [3:0] putchar_fifo_rptr;
       
    output logic	took_exc;
+   output logic [4:0] took_exc_cause;
    output logic	paging_active;
    output logic	[63:0] page_table_root;
    
@@ -416,6 +419,7 @@ module
    assign paging_active = w_paging_active;
    
    wire		w_clear_tlb;
+   ev6_itb_ctl_t w_itb_ctl;   /* core (exec) -> l1i ev6_ixlate */
 
    wire 	w_l2_probe_val, w_l2_probe_ack;
    wire [(`PA_WIDTH-1):0] w_l2_probe_addr;
@@ -761,6 +765,7 @@ module
 	      .page_table_root(w_page_table_root),
 	      .paging_active(w_paging_active),
 	      .clear_tlb(w_clear_tlb),
+	      .itb_ctl(w_itb_ctl),
 
 	      .page_walk_req_va(w_l1i_page_walk_req_va),
 	      .page_walk_req_valid(w_l1i_page_walk_req_valid),
@@ -834,8 +839,10 @@ module
 	     .syscall_emu(syscall_emu),
 	     .core_state(core_state),
 	     .took_exc(took_exc),
+	     .took_exc_cause(took_exc_cause),
 	     .priv(w_priv),
 	     .clear_tlb(w_clear_tlb),
+	     .itb_ctl(w_itb_ctl),
 	     .paging_active(w_paging_active),
 	     .page_table_root(w_page_table_root),
 	     .pmu_sel(pmu_sel[3:0]),

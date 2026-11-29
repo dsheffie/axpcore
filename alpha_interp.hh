@@ -154,6 +154,9 @@ struct alpha_state_t {
    * istream / dstream go through the ITB / DTB (or a superpage)
    * outside palmode; palmode fetch is physical. */
   bool board_mode;
+  /* RTL co-sim interim (PALCODE.md 2c) : the RTL has an ITB but no DTB
+   * yet, so data addresses stay untranslated (VA = PA) */
+  bool dtb_identity;
   uint64_t ram_size;
   board_t *board;
   ev6_tb_t itb;
@@ -346,6 +349,7 @@ static inline uint64_t byte_mask(uint32_t m) {
 }
 
 void execAlpha(alpha_state_t *s);
+void alpha_force_trap(alpha_state_t *s, uint64_t off);
 void runAlpha(alpha_state_t *s);
 
 #endif

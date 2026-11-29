@@ -1,4 +1,5 @@
 `include "machine.vh"
+`include "ev6.vh"
 `include "rob.vh"
 `include "uop.vh"
 
@@ -16,6 +17,7 @@ module l1i_2way(clk,
 	   page_table_root,	   	   
 	   paging_active,
 	   clear_tlb,
+	   itb_ctl,
 	   mode64,
 	   page_walk_req_va,
 	   page_walk_req_valid,
@@ -69,6 +71,7 @@ module l1i_2way(clk,
    output logic [3:0] l1i_state;
    input logic paging_active;
    input logic	       clear_tlb;
+   input ev6_itb_ctl_t itb_ctl;   /* 21264 I-stream translation (ev6_ixlate) */
    input logic [1:0]   priv;
    input logic [63:0]  page_table_root;      
    input logic mode64;
@@ -424,7 +427,7 @@ endfunction
    logic		  n_tlb_miss, r_tlb_miss;
    
    wire [`PA_WIDTH-1:0]	  w_tlb_pc;
-   wire			  w_tlb_hit, w_tlb_exec, w_tlb_user, w_tlb_zero_page;  
+   wire			  w_tlb_hit;
    logic		  t_reload_tlb;
    
    logic 		  t_clear_fq;
@@ -867,34 +870,21 @@ endfunction
 			 n_cache_pc = r_cache_pc;
 		      end
 		 end
-	       else if(!w_tlb_hit & r_req && paging_active)
+	       else if(!w_tlb_hit & r_req)
 		 begin
+		    /* ITB miss : no page walk on the 21264.  re-present the pc
+		     * through the turnaround with the fault flag set; the
+		     * r_page_fault branch then pushes the FETCH_PF uop */
 		    n_pc = r_pc;
 		    n_miss_pc = r_cache_pc;
-		    n_tlb_zero_cycles = 'd0;
-
-		    // if((|r_pf_score) && (r_pf_hit == 1'b0))
-		    //   begin
-		    // 	 $display("tlb miss for %x, score = %b, r_pf_hit %b", 
-		    // 		  r_cache_pc, r_pf_score, r_pf_hit);
-		    //   end
-		    
-		    if(/*r_pf_hit && (&r_pf_score) && 1'b0*/w_tlb_zero_page)
-		      begin
-			 n_state = ZERO_PAGE_TLB_MISS;
-		      end
-		    else
-		      begin
-			 n_state = TLB_MISS;
-			 n_tlb_miss = 1'b1;
-		      end
+		    n_page_fault = 1'b1;
+		    n_state = TLB_MISS_TURNAROUND;
 		 end
 	       else if(t_miss)
 		 begin
 		    t_qual_miss = 1'b1;
 		    n_state = INJECT_RELOAD;
-		    n_mem_req_addr = paging_active ? {32'd0, w_tlb_pc[`PA_WIDTH-1:`LG_L1D_CL_LEN], {`LG_L1D_CL_LEN{1'b0}}} : 
-				     {r_cache_pc[`M_WIDTH-1:`LG_L1D_CL_LEN], {`LG_L1D_CL_LEN{1'b0}}};
+		    n_mem_req_addr = {32'd0, w_tlb_pc[`PA_WIDTH-1:`LG_L1D_CL_LEN], {`LG_L1D_CL_LEN{1'b0}}};
 		    n_mem_req_valid = 1'b1;
 		    n_miss_pc = r_cache_pc;
 		    n_pc = r_pc;
@@ -1206,9 +1196,7 @@ endfunction
      end // always_comb
 
 
-   wire		w_priv_user = (priv == 2'd0);
-   wire		w_bad_user_page = w_priv_user != w_tlb_user;
-   wire		w_bad_page_permissions = ((w_tlb_exec==1'b0) | w_bad_user_page) & paging_active;
+   wire		w_bad_page_permissions = w_itb_iacv;   /* IACV (ev6_ixlate) */
    
    // always_ff@(negedge clk)
    //   begin
@@ -1649,29 +1637,23 @@ endfunction
 
 
    
-   tlb #(.N(`NUM_ITLB_ENTRIES), .ISIDE(1)) 
-   itlb(
-	.clk(clk), 
-	.reset(reset),
-	.priv(priv),
-	.clear(clear_tlb),
-	.active(paging_active),
-	.req(n_req),
-	.va(n_cache_pc),
-	.pa(w_tlb_pc),
-	.hit(w_tlb_hit),
-	.dirty(),
-	.readable(),
-	.writable(),
-	.executable(w_tlb_exec),	
-	.user(w_tlb_user),
-	.zero_page(w_tlb_zero_page),
-	.tlb_hits(tlb_hits),
-	.tlb_accesses(tlb_accesses),	
-	.replace_va(r_miss_pc),			
-	.replace(t_reload_tlb),			
-	.page_walk_rsp(page_walk_rsp)
-	);
+   /* 21264 : no page walk.  palmode is physical, superpages map
+    * directly, otherwise the ITB; a miss is an ITB_MISS fault on the
+    * instruction (r_page_fault -> FETCH_PF), an access violation is
+    * IACV (bad_page_permissions -> FETCH_NOT_EXEC).  PAL refills the
+    * ITB through hw_mtpr (itb_ctl.op) */
+   wire w_itb_iacv;
+   ev6_ixlate ixlate(
+		     .clk(clk),
+		     .reset(reset),
+		     .va(n_cache_pc),
+		     .itb_ctl(itb_ctl),
+		     .hit(w_tlb_hit),
+		     .pa(w_tlb_pc),
+		     .iacv(w_itb_iacv)
+		     );
+   assign tlb_hits = 64'd0;
+   assign tlb_accesses = 64'd0;
    
    
 `ifdef VERILATOR

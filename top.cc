@@ -195,6 +195,18 @@ LOAD(icnt);
 
 /* 21264 PAL substrate reset state for exec (--palcode) : the harness
  * plays the reset PAL, as alpha_iss's loader does */
+/* --palcode co-sim : nothing but RAM behind the checker */
+struct no_board_t : public board_t {
+  uint64_t io_read(uint64_t pa, int bytes) override {
+    std::cerr << "checker : I/O read pa " << std::hex << pa << std::dec << " (" << bytes << " bytes) - no board\n";
+    abort();
+  }
+  void io_write(uint64_t pa, uint64_t v, int bytes) override {
+    std::cerr << "checker : I/O write pa " << std::hex << pa << " <- " << v << std::dec << " - no board\n";
+    abort();
+  }
+};
+static no_board_t g_no_board;
 static bool g_pal_en = false;
 static uint64_t g_pal_base = 0;
 static uint64_t g_i_ctl = 0;
@@ -1167,6 +1179,16 @@ int main(int argc, char **argv) {
       ssa->ipr[EV6_PAL_BASE] = pal_entry;
       ssa->ipr[EV6_I_CTL] = EV6_I_CTL_SDE1;
       ssa->pal_loaded = true;
+      /* the checker runs the real 21264 path (TBs, superpages, traps)
+       * over the 4 GB image; no devices behind it.  the RTL has no DTB
+       * yet (PALCODE.md 2c), so neither does the checker */
+      ssa->board_mode = true;
+      ssa->ram_size = 1UL << 32;
+      ssa->board = &g_no_board;
+      ssa->dtb_identity = true;
+      for(ev6_tb_t *tb : {&ssa->itb, &ssa->dtb[0], &ssa->dtb[1]}) {
+	tb->N = ev6_tb_t::N_HW;
+      }
     }
     if(not(load_alpha_elf(rv32_binary.c_str(), s->mem, entry) and
 	   load_alpha_elf(rv32_binary.c_str(), ssa->mem, entry))) {
@@ -1300,7 +1322,15 @@ int main(int argc, char **argv) {
      * effect is entering PAL.  step the checker over it; the next
      * retired pc (the PAL vector) is compared as usual */
     if(enable_checker and globals::is_alpha and g_pal_en and tb->took_exc) {
-      execAlpha(ssa);
+      if(tb->took_exc_cause == 12) {
+	/* FETCH_PAGE_FAULT = ITB miss : the RTL fetches speculatively and
+	 * looks the ITB up on every fetch, so it can miss where the ISS
+	 * hits in its Icache.  take the same trap in the checker */
+	alpha_force_trap(ssa, PAL_ITB_MISS);
+      }
+      else {
+	execAlpha(ssa);
+      }
     }
     
     if(tb->retire_valid and retiretrace) {

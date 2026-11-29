@@ -12,7 +12,7 @@
  * core_l1d_l1i's pmu_sel / pmu_value.  Comment out to remove them. */
 `define HW_TOPDOWN 1
 
-`define SECOND_EXEC_PORT 1
+//`define SECOND_EXEC_PORT 1
 `define TWO_SRC_CHEAP 1
 
 //`define FOUR_CYCLE_L1D 1

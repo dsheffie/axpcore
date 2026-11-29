@@ -1214,7 +1214,7 @@ static void exec_body(alpha_state_t *s, alpha_t m, uint64_t pc, uint64_t &npc) {
 	ev6_prefetch(s, s->gpr[m.m.rb] + sext16(m.m.disp), 4);
 	break;
       }
-      s->fpr[m.m.ra] = sf_s_to_reg(sf_f32(s->load32(s->gpr[m.m.rb] + sext16(m.m.disp))));
+      s->fpr[m.m.ra] = lds_map(s->load32(s->gpr[m.m.rb] + sext16(m.m.disp)));
       s->fpr[31] = 0;
       break;
     case 0x23: /* ldt */
@@ -1227,9 +1227,9 @@ static void exec_body(alpha_state_t *s, alpha_t m, uint64_t pc, uint64_t &npc) {
       break;
     case 0x26: /* sts : register format -> S memory single (narrow) */
       if(s->log_store) {
-	s->log_store(pc, s->gpr[m.m.rb] + sext16(m.m.disp), sf_reg_to_s(s->fpr[m.m.ra]).v);
+	s->log_store(pc, s->gpr[m.m.rb] + sext16(m.m.disp), sts_map(s->fpr[m.m.ra]));
       }
-      s->store32(s->gpr[m.m.rb] + sext16(m.m.disp), sf_reg_to_s(s->fpr[m.m.ra]).v);
+      s->store32(s->gpr[m.m.rb] + sext16(m.m.disp), sts_map(s->fpr[m.m.ra]));
       break;
     case 0x27: /* stt */
       if(s->log_store) {
@@ -1518,7 +1518,7 @@ static void exec_body(alpha_state_t *s, alpha_t m, uint64_t pc, uint64_t &npc) {
       switch(fn)
 	{
 	case 0x04: /* itofs : int reg<31:0> as S memory single -> fp reg */
-	  rc = sf_s_to_reg(sf_f32(static_cast<uint32_t>(s->gpr[m.f.ra])));
+	  rc = lds_map(static_cast<uint32_t>(s->gpr[m.f.ra]));  /* the LDS map */
 	  break;
 	case 0x24: /* itoft : int reg -> fp reg (raw copy) */
 	  rc = s->gpr[m.f.ra];
@@ -1812,7 +1812,7 @@ static void exec_body(alpha_state_t *s, alpha_t m, uint64_t pc, uint64_t &npc) {
 	  s->gpr[m.o.rc] = s->fpr[m.o.ra];
 	  break;
 	case 0x78: /* ftois (FIX) : fp reg Fa -> int reg in S memory format */
-	  s->gpr[m.o.rc] = sext32(sf_reg_to_s(s->fpr[m.o.ra]).v);
+	  s->gpr[m.o.rc] = sext32(sts_map(s->fpr[m.o.ra]));  /* the STS map */
 	  break;
 	default:
 	  goto report_unimplemented;

@@ -138,7 +138,7 @@ function automatic logic fp_cmp_un(input logic [63:0] a, input logic [63:0] b);
 	fp_cmp_un = fp_is_nan(a) || fp_is_nan(b);
 endfunction // fp_cmp_un
 
-/* f32_to_f64 (LDS / ITOFS / S results) : exact.  single denormals
+/* f32_to_f64 (S arithmetic results) : exact.  single denormals
  * normalize into double normals ; a NaN keeps sign + payload and is
  * quieted (an sNaN comes back as a qNaN, exactly like softfloat). */
 function automatic logic [63:0] fp_lds_expand(input logic [31:0] m);
@@ -172,43 +172,25 @@ function automatic logic [63:0] fp_lds_expand(input logic [31:0] m);
 	end
 endfunction // fp_lds_expand
 
-/* f64_to_f32 (STS / FTOIS) for VALID-S register values : exact, incl.
- * producing single denormals ; NaN keeps sign + frac<51:29>, quieted.
- * non-S inputs (not exactly representable) are TRUNCATED : low frac
- * bits dropped, |x| >= 2^128 -> +-inf, |x| < 2^-149 -> +-0.  (the ISS
- * would round those with whatever softfloat_roundingMode was last.) */
-function automatic logic [31:0] fp_sts_narrow(input logic [63:0] r);
-	logic [10:0] t_e;
-	logic [10:0] t_dsh;
-	logic [23:0] t_dn;
-	t_e = r[62:52];
-	t_dsh = 11'd897 - t_e;
-	t_dn = {1'b1, r[51:29]} >> t_dsh[4:0];
-	fp_sts_narrow = {r[63], 31'd0};
-	if(t_e == 11'h7ff)
-	begin
-		if(r[51:0] == 52'd0)
-		begin
-			fp_sts_narrow = {r[63], 8'hff, 23'd0};
-		end
-		else
-		begin
-			fp_sts_narrow = {r[63], 8'hff, 1'b1, r[50:29]};
-		end
-	end
-	else if(t_e > 11'd1150)
-	begin
-		fp_sts_narrow = {r[63], 8'hff, 23'd0};
-	end
-	else if(t_e >= 11'd897)
-	begin
-		fp_sts_narrow = {r[63], 8'(t_e - 11'd896), r[51:29]};
-	end
-	else if(t_e >= 11'd874)
-	begin
-		fp_sts_narrow = {r[63], 8'd0, t_dn[22:0]};
-	end
-endfunction // fp_sts_narrow
+/* LDS / ITOFS and STS / FTOIS move bits, they never convert (Alpha ARM
+ * 4.8.4 / 4.8.6, mirrors lds_map / sts_map in alpha_fpu.hh) :
+ *   LDS  Fa <- m<31> || MAP_S(m<30:23>) || m<22:0> || 0<28:0>, MAP_S widens
+ *        the exponent : 8'hff -> 11'h7ff, 0 -> 0, else m<30> then three
+ *        copies of ~m<30> then m<29:23>
+ *   STS  m<31:30> <- Fa<63:62>, m<29:0> <- Fa<58:29>
+ * so cvtql + sts stores the longword, and NaN payloads / S denormals pass
+ * through untouched. */
+function automatic logic [63:0] fp_lds_map(input logic [31:0] m);
+	logic [10:0] t_x;
+	t_x = (m[30:23] == 8'hff) ? 11'h7ff :
+	      (m[30:23] == 8'd0) ? 11'd0 :
+	      {m[30], {3{~m[30]}}, m[29:23]};
+	fp_lds_map = {m[31], t_x, m[22:0], 29'd0};
+endfunction // fp_lds_map
+
+function automatic logic [31:0] fp_sts_map(input logic [63:0] r);
+	fp_sts_map = {r[63:62], r[58:29]};
+endfunction // fp_sts_map
 
 /* FP branches (ISS opcodes 0x31..0x37) : pure sign / zero bit tests,
  * a NaN is just its sign bit here. */

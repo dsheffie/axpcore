@@ -61,14 +61,42 @@ static inline uint_fast8_t alpha_sf_round(uint32_t func, uint64_t fpcr) {
     }
 }
 
-/* read an S operand out of a register (register holds the value as a
- * double; narrow to the single it represents) */
-static inline float32_t sf_reg_to_s(uint64_t regbits) {
-  return f64_to_f32(sf_f64(regbits));
-}
 /* write an S result back to register format (expand single->double) */
 static inline uint64_t sf_s_to_reg(float32_t x) {
   return sf_bits64(f32_to_f64(x));
+}
+
+/* LDS / STS move bits, they never convert (Alpha ARM 4.8.4 / 4.8.6) :
+ * LDS  Fa <- m<31> || MAP_S(m<30:23>) || m<22:0> || 0<28:0>, where MAP_S
+ *      widens the exponent (11111111 -> 111 1111 1111, 0 -> 0, else m<30>
+ *      then three copies of NOT m<30>, then m<29:23>)
+ * STS  m<31:30> <- Fa<63:62>, m<29:0> <- Fa<58:29>
+ * so cvtql + sts stores the longword, and NaN payloads / S denormals
+ * survive the round trip untouched */
+static inline uint64_t lds_map(uint32_t m) {
+  uint64_t e = (m >> 23) & 0xff;
+  uint64_t x;
+  if(e == 0xff) {
+    x = 0x7ff;
+  }
+  else if(e == 0) {
+    x = 0;
+  }
+  else {
+    x = ((e >> 7) << 10) | (((e >> 7) ? 0UL : 7UL) << 7) | (e & 0x7f);
+  }
+  return (static_cast<uint64_t>(m >> 31) << 63) | (x << 52) | (static_cast<uint64_t>(m & 0x7fffff) << 29);
+}
+static inline uint32_t sts_map(uint64_t r) {
+  return static_cast<uint32_t>(((r >> 62) << 30) | ((r >> 29) & 0x3fffffff));
+}
+/* an S operand is the single its register bits STS-map to : what the
+ * OS completion code (STS, then unpack the longword) works on.  the same
+ * as narrowing the double for every normal S value; a register with
+ * exponent 0 is the S denormal, not a T denormal (alpha_fp.sv mirrors
+ * this with the S emin, 897, for exponent-0 S operands) */
+static inline float32_t sf_reg_to_s(uint64_t regbits) {
+  return sf_f32(sts_map(regbits));
 }
 
 #endif

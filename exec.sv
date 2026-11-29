@@ -415,7 +415,7 @@ module exec(clk,
     * 3 dynamic); dynamic takes FPCR<59:58> (0 chopped 1 minus 2 normal
     * 3 plus), so both use the alpha_fpu rm encoding */
    wire [1:0]	       w_fp_rm = (int_uop.imm[5:4] == 2'd3) ? r_fpcr[59:58] : int_uop.imm[5:4];
-   wire [31:0]	       w_ftois = fp_sts_narrow(t_srcA);
+   wire [31:0]	       w_ftois = fp_sts_map(t_srcA);
    /* wide fields of int_uop/int_uop2, read from the ROB-indexed table (below) */
    logic [`M_WIDTH-1:0]  r_int_pc, r_int_rvimm, r_int2_pc, r_int2_rvimm;
    logic [`M_WIDTH-17:0] r_int_jmp_imm, r_int2_jmp_imm;
@@ -2524,7 +2524,7 @@ module exec(clk,
 	    end
 	  ITOFS:
 	    begin
-	       t_result = fp_lds_expand(t_srcA[31:0]);
+	       t_result = fp_lds_map(t_srcA[31:0]);
 	       t_wr_int_prf = 1'b1;
 	       t_alu_valid = 1'b1;
 	    end
@@ -3451,7 +3451,7 @@ module exec(clk,
    always_comb
      begin
 	t_core_store_data.rob_ptr = mem_dq.rob_ptr;
-	t_core_store_data.data = mem_dq.is_sts ? {32'd0, fp_sts_narrow(t_mem_srcB)} : t_mem_srcB;
+	t_core_store_data.data = mem_dq.is_sts ? {32'd0, fp_sts_map(t_mem_srcB)} : t_mem_srcB;
 `ifdef ENABLE_CYCLE_ACCOUNTING
 	t_core_store_data.fetch_cycle = mem_dq.fetch_cycle;
 `endif

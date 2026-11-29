@@ -165,6 +165,7 @@ module alpha_fpu(clk, reset, go, op, rm, a, b, y);
 
 	/* ---- S0 ---- */
 	logic t_is_s;
+	logic t_s_opnd;
 	logic t_is_add;
 	logic t_is_sub;
 	logic t_is_mul;
@@ -225,8 +226,13 @@ module alpha_fpu(clk, reset, go, op, rm, a, b, y);
 		t_sb_eff = t_sb ^ t_is_sub;
 		t_ea = a[62:52];
 		t_eb = b[62:52];
-		t_ea_eff = (t_ea == 11'd0) ? 11'd1 : t_ea;
-		t_eb_eff = (t_eb == 11'd0) ? 11'd1 : t_eb;
+		/* an exponent-0 operand is a denormal on the operand format's
+		 * emin grid : S operands (adds/subs/muls) sit at the single emin,
+		 * 897, as the STS map of the register defines them (alpha_fpu.hh
+		 * sf_reg_to_s); cvtts reads a T operand */
+		t_s_opnd = (op == FOP_ADDS) | (op == FOP_SUBS) | (op == FOP_MULS);
+		t_ea_eff = (t_ea == 11'd0) ? (t_s_opnd ? 11'd897 : 11'd1) : t_ea;
+		t_eb_eff = (t_eb == 11'd0) ? (t_s_opnd ? 11'd897 : 11'd1) : t_eb;
 		t_siga = {t_ea != 11'd0, a[51:0]};
 		t_sigb = {t_eb != 11'd0, b[51:0]};
 		t_a_nan = (t_ea == 11'h7ff) & (a[51:0] != 52'd0);
@@ -698,8 +704,9 @@ module alpha_fdiv(clk, reset, start, op, rm, a, b, y, busy, done);
 		t_ma = t_siga << t_lza;
 		t_mb = t_sigb << t_lzb;
 		/* normalized biased exponents (<= 0 for denormals) */
-		t_ea_n = ((t_ea == 11'd0) ? 14'd1 : {3'd0, t_ea}) - {7'd0, t_lza};
-		t_eb_n = ((t_eb == 11'd0) ? 14'd1 : {3'd0, t_eb}) - {7'd0, t_lzb};
+		/* exponent-0 S operands (divs/sqrts) sit at the single emin, 897 */
+		t_ea_n = ((t_ea == 11'd0) ? (t_is_s ? 14'd897 : 14'd1) : {3'd0, t_ea}) - {7'd0, t_lza};
+		t_eb_n = ((t_eb == 11'd0) ? (t_is_s ? 14'd897 : 14'd1) : {3'd0, t_eb}) - {7'd0, t_lzb};
 		t_u = t_eb_n - 14'd1023;
 		t_uh = t_u - {13'd0, t_u[0]};
 		t_a_nan = (t_ea == 11'h7ff) & (r_a[51:0] != 52'd0);

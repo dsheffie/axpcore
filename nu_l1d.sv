@@ -1087,7 +1087,7 @@ module nu_l1d(clk,
 	t_fwd_rsp_data = (r_req2.op == MEM_LBU) ? {56'd0, t_fwd_shift[7:0]} :
 			 (r_req2.op == MEM_LHU) ? {48'd0, t_fwd_shift[15:0]} :
 			 (r_req2.op == MEM_LW) ? {{32{t_fwd_shift[31]}}, t_fwd_shift[31:0]} :
-			 (r_req2.op == MEM_LDS) ? fp_lds_expand(t_fwd_shift[31:0]) :
+			 (r_req2.op == MEM_LDS) ? fp_lds_map(t_fwd_shift[31:0]) :
 			 t_fwd_shift;
 	t_fwd_wait = r_got_req2 & t_fwd_any & !t_fwd_bad &
 		     !r_req2.is_store & !r_req2.is_atomic & !r_req2.is_ll &
@@ -1667,7 +1667,7 @@ module nu_l1d(clk,
 	    end
 	  MEM_LDS:
 	    begin
-	       t_rsp_data2 = fp_lds_expand(t_shift_2[31:0]);
+	       t_rsp_data2 = fp_lds_map(t_shift_2[31:0]);
 	       t_rsp_dst_valid2 = r_req2.dst_valid & t_hit_cache2;
 	    end
 	  MEM_LD:
@@ -1821,7 +1821,7 @@ module nu_l1d(clk,
 	    end
 	  MEM_LDS:
 	    begin
-	       t_rsp_data = fp_lds_expand(t_shift[31:0]);
+	       t_rsp_data = fp_lds_map(t_shift[31:0]);
 	       t_rsp_dst_valid = r_req.dst_valid & t_hit_cache;
 	    end
 	  MEM_LW:

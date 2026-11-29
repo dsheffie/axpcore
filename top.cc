@@ -1019,6 +1019,7 @@ struct mem_req_t {
   uint32_t tag;
   uint64_t reply_cycle;
   uint32_t data[4] = {0};
+  uint16_t mask = 0xffff;   /* store byte enables (16 bytes) */
   mem_req_t(bool is_store, uint32_t addr,
 	    uint32_t tag, uint64_t reply_cycle) :
     is_store(is_store), addr(addr), tag(tag),
@@ -1822,6 +1823,7 @@ int main(int argc, char **argv) {
 		    tb->mem_req_tag,
 		    (uint64_t)rc);
       memcpy(req.data, tb->mem_req_store_data, sizeof(int)*4);
+      req.mask = tb->mem_req_mask;
 
       //printf("got memory request for address %x of type %d, tag %d, will reply at cycle %lu, now %lu\n",
       //tb->mem_req_addr, tb->mem_req_opcode, tb->mem_req_tag,
@@ -1849,8 +1851,22 @@ int main(int argc, char **argv) {
       }
       else { /* store word */
 	for(int i = 0; i < 4; i++) {
-	  uint64_t ea = (req.addr + 4*i) & ((1UL<<32)-1);	  
-	  mem_w32(s, ea, req.data[i]);
+	  uint64_t ea = (req.addr + 4*i) & ((1UL<<32)-1);
+	  uint32_t m = (req.mask >> (4*i)) & 15;
+	  if(m == 15) {
+	    mem_w32(s, ea, req.data[i]);
+	  }
+	  else if(m != 0) {
+	    /* partial beat (an uncached store) : only the enabled bytes */
+	    uint32_t old = mem_r32(s, ea);
+	    uint32_t bm = 0;
+	    for(int b = 0; b < 4; b++) {
+	      if((m >> b) & 1) {
+		bm |= 0xffU << (8*b);
+	      }
+	    }
+	    mem_w32(s, ea, (old & ~bm) | (req.data[i] & bm));
+	  }
 	}
 	last_store_addr = req.addr;
 	++n_stores;

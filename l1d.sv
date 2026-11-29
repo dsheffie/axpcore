@@ -2835,18 +2835,18 @@ endfunction
     
 `ifdef VERILATOR
    /* co-sim store check: report each store written into the array -- its PA (a
-    * commit's r_req.addr is the store buffer's translated PA) and its data masked to
-    * the access size -- so the harness can diff it against the golden ISS stream */
+    * commit's r_req.addr is the store buffer's translated PA) and its data -- so the
+    * harness can diff it against the golden ISS stream */
    always_ff @(negedge clk)
      begin
 	if(t_wr_array & ((r_req.op == MEM_SB) | (r_req.op == MEM_SH) |
 			 (r_req.op == MEM_SW) | (r_req.op == MEM_SD) |
 			 (r_req.op == MEM_SC) | (r_req.op == MEM_SCD)))
 	  begin
+	     /* the data as the store's source register held it (sts : already
+	      * narrowed by exec) - the convention alpha_interp's log_store and
+	      * the old nu_l1d use, which the harness compares against */
 	     wr_log(r_req.pc, 32'(r_req.rob_ptr), r_req.addr,
-		    (r_req.op == MEM_SB) ? {56'd0, r_req.data[7:0]}  :
-		    (r_req.op == MEM_SH) ? {48'd0, r_req.data[15:0]} :
-		    ((r_req.op == MEM_SW) | (r_req.op == MEM_SC)) ? {32'd0, r_req.data[31:0]} :
 		    r_req.data,
 		    ((r_req.op == MEM_SC) | (r_req.op == MEM_SCD)) ? 32'd1 : 32'd0);
 	  end

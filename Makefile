@@ -43,6 +43,9 @@ LIBS =  $(EXTRA_LD) -lpthread
 DEP = $(OBJ:.o=.d)
 
 EXE = rv64_core
+# extra Verilator flags, e.g. the r9999 memory system (PALCODE.md 2e) :
+#   rm -rf obj_dir && make VFLAGS=+define+R9999_MEM rv64_core
+VFLAGS ?=
 
 .PHONY : all clean
 
@@ -71,7 +74,7 @@ verilated_fst_c.o: $(VERILATOR_FST)
 	$(CXX) -MMD $(CXXFLAGS) -c $< 
 
 obj_dir/Vcore_l1d_l1i__ALL.a : $(SV_SRC)
-	$(VERILATOR) --x-assign unique --unroll-count 512 -cc core_l1d_l1i.sv alpha_fp.sv --top-module core_l1d_l1i
+	$(VERILATOR) --x-assign unique --unroll-count 512 $(VFLAGS) -cc core_l1d_l1i.sv alpha_fp.sv --top-module core_l1d_l1i
 	$(MAKE) OPT_FAST="-O3 -flto" -C obj_dir -f Vcore_l1d_l1i.mk
 
 gen_html : gen_html.cc pipeline_record.hh

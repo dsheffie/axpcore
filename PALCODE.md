@@ -239,6 +239,59 @@ cleared on trap delivery except DTBM / ITB_MISS); the L2's I-fill probe
 of dirty L1D lines (w_ifill_pd) is OFF behind a knob - the 21264 Icache
 is not coherent with stores and the SRM decompressor relies on it.
 
+**status 2026-11-29 : step 2e S2 (integration behind R9999_MEM) done.**
+build the knob-on variant with `rm -rf obj_dir && make VFLAGS=+define+R9999_MEM rv64_core`
+(machine.vh keeps it off; delete obj_dir whenever the knob changes).
+- core_l1d_l1i : r9999's sticky flush sequencer, L1D/L1I -> L2 round-robin
+  arbiter (L1D pass-through in the grant cycle), r9999 l2 + l1d instances,
+  l1i_2way unchanged.  the L2's single held memory request is pushed once into
+  the existing tagged harness FIFO (with a one-cycle cool-down after the
+  answer); new top-level mem_req_mask (16 byte enables, all ones knob-off),
+  honoured by top.cc.  one change from r9999's sequencer : a combined L1I+L1D
+  flush whose L1D finishes first still chains the L2 flush (the core waits for
+  l2_flush_complete; the end-of-run memory compare needs dirty L2 lines out).
+- exec : r9999's age-matrix LSU replaces the mem scheduler, the data queue and
+  the mdq.  classes : simple loads (LW/LD/LDS/LBU/LHU/LDQU/PREFETCH), plain
+  stores (SB/SH/SW/SD/STS/STQU and stx_c, which also issues only when oldest),
+  strict (ldx_l).  store data is read on PRF port 3 when its source is not
+  inflight, narrowed to S format for STS, written into the l1d store buffer via
+  lsu_sb, and is the ROB's store-data-complete.  a request FIFO (LG_MQ_ENTRIES)
+  feeds the l1d; the LSU issues only while it has room for two.  source-A
+  readiness keeps axpcore's per-entry ready bit and AGU forwarding.  misaligned
+  accesses set bad_addr (the l1d answers them as faults); hw_ld / hw_st arrive
+  aligned.  restart color flips at restart_complete.  LSU_TRACE prints
+  issue / blk / wake / commit / st_done / AGU.
+- core : new ports to the l1d and exec; ROB fault = bad_addr ->
+  MISALIGNED_LOAD (dtb_miss / acv / fo_* / mchk hooks constant 0 until the
+  DTB); fault VA from the response data; clr_link_reg on exception entry
+  except an ITB miss; drain = r9999 RESTART_MEM_QUIET (non-memory ROB entries
+  done, l1d mem_quiet, no request of either color still in exec);
+  ALLOC_FOR_SERIALIZE no longer waits on memq_empty (the r9999 l1d's
+  memq_empty is a drain signal); a stale-color answer never writes the PRF.
+- bring-up bugs, all found by the co-sim checker : (1) a retired store's
+  commit issued in the first flush cycle was dropped by the old
+  `r_mem_ready <= t_mem_issue & !ds_done` (r9999 does not gate it); (2)
+  memq_empty in ALLOC_FOR_SERIALIZE deadlocked every serializing op; (3) the
+  ported l1d logged size-masked store data where the checker (alpha_interp
+  log_store, old nu_l1d) logs the source register.
+- PRESCHK (r9999's inclusion / pd-pidx tracking / duplicate shadow check,
+  trimmed of its history dumps) runs every 16K cycles under VERILATOR.
+- results knob-on : the six alpha_*_test directed tests, pal/phase1_pal and
+  pal/itb_test pass with the checker; PRESCHK 0 / 0 / 0 everywhere; the
+  directed tests also pass under random memory latency (MEM_SEED 1-3,
+  1-40 cycles); csmith_rtl seeds 1-100 give pass 90 / fail 1 / iss_fail 2 /
+  skip 7, identical to knob-off (seed 49 is a misaligned pointer that both
+  paths halt on; 56 / 67 are ISS-vs-host); seeds 101-300 knob-on : pass 171 /
+  fail 1 / iss_fail 1 / skip 27, the fail (245) a `#pragma pack(1)` stl to a
+  misaligned address that knob-off performs.  behaviour change : a misaligned
+  access is now a fault (21264 UNALIGN, 2d) instead of nu_l1d's hardware
+  unaligned access within 16 bytes, so packed-struct csmith seeds need the
+  UNALIGN path (2d) before they pass again.
+- performance (information only, knob-on vs off) : alpha_cosim_test IPC 0.106
+  vs 0.108, alpha_fp_test 0.504 vs 0.513, alpha_stfwd_test 0.115 vs 0.118,
+  alpha_ret_test 0.697 vs 0.873 - the mispredict-heavy test pays for the
+  conservative mem-quiet restart (S4's color restart is the fix).
+
 ### phase 3 - FPGA platform + Linux on silicon
 - SoC shell for the ES40 devices (as henry : PL device models where
   timing needs them, ARM-side otherwise), console over the ARM, disk

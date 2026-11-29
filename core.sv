@@ -121,6 +121,17 @@ module core(clk,
 	    
 	    core_mem_rsp,
 	    core_mem_rsp_valid,
+`ifdef R9999_MEM
+	    core_mem_blk_valid,
+	    core_mem_wake_valid,
+	    core_mem_st_done_valid,
+	    core_mem_st_done_idx,
+	    lsu_sb,
+	    restart_color,
+	    mem_color_busy,
+	    mem_quiet,
+	    clr_link_reg,
+`endif
 	    alloc_valid,
 	    alloc_two_valid,
 	    iq_none_valid,
@@ -240,6 +251,21 @@ module core(clk,
   
    input 	 mem_rsp_t core_mem_rsp;
    input logic 	 core_mem_rsp_valid;
+`ifdef R9999_MEM
+   /* r9999 l1d (PALCODE.md 2e) : block / wake / store-drained strobes for the
+    * exec LSU (lsu_idx, rob_ptr, blk code ride in core_mem_rsp) */
+   input logic 	 core_mem_blk_valid;
+   input logic 	 core_mem_wake_valid;
+   input logic 	 core_mem_st_done_valid;
+   input logic [`LG_MEM_SCHED_ENTRIES-1:0] core_mem_st_done_idx;
+   output 	 lsu_sb_t lsu_sb;
+   output logic  restart_color;
+   input logic [1:0] mem_color_busy;   /* l1d : a memory op of color c is in flight */
+   input logic 	 mem_quiet;          /* l1d : nothing accepted is still in flight */
+   /* clear the LDx_L lock : trap delivery, except the transparent TB-miss
+    * flows (alpha_interp.cc enter_pal, HRM D.23) */
+   output logic  clr_link_reg;
+`endif
 
    		
    output logic [6:0] 			  retire_reg_ptr;
@@ -351,6 +377,15 @@ module core(clk,
    
    
    logic [N_ROB_ENTRIES-1:0] 		  r_rob_inflight, r_rob_dead_insns;
+`ifdef R9999_MEM
+   /* memory ops in the ROB : a restart does not wait for them (r9999) */
+   logic [N_ROB_ENTRIES-1:0] 		  r_rob_is_mem;
+   wire [1:0] 				  w_exec_color_pending;
+   /* the color the next restart flips TO must have nothing left in flight */
+   wire 				  w_next_color_busy = !mem_quiet | (w_exec_color_pending != 2'd0);
+   /* trap delivery (exception entry), except an ITB miss (HRM D.23) */
+   assign clr_link_reg = r_update_csr_exc & (r_cause != FETCH_PAGE_FAULT);
+`endif
    logic [N_ROB_ENTRIES-1:0] 		  t_clr_mask;
    
    rob_entry_t t_rob_head, t_rob_next_head, t_rob_tail, t_rob_next_tail;
@@ -1223,7 +1258,15 @@ module core(clk,
 	    end // case: ACTIVE
 	  DRAIN:	    
 	    begin
+`ifdef R9999_MEM
+	       /* r9999 : restart once the non-memory ops have drained and the
+		* memory system is quiet (RESTART_MEM_QUIET - the color-based
+		* restart that leaves dead memory ops in flight is a later step);
+		* dead memory ops are answered and dropped by color */
+	       if(((r_rob_inflight & ~r_rob_is_mem) == 'd0) & !w_next_color_busy & t_divide_ready)
+`else
 	       if((r_rob_inflight == 'd0) & memq_empty & t_divide_ready /*& (r_arch_fault ? l2_empty : 1'b1)*/ )
+`endif
 		 begin
 		    n_state = RAT;
 		 end 
@@ -1246,11 +1289,22 @@ module core(clk,
 	    end
 	  ALLOC_FOR_SERIALIZE:
 	    begin
+`ifdef R9999_MEM
+	       /* r9999 : no memq_empty wait - the r9999 l1d's memq_empty is a drain
+		* signal (it includes drain_ds_complete) and would never assert here.
+		* the ROB is already empty; atomics are admitted only with the l1d MQ
+		* empty, and a flush waits for the l1d to drain in its own sequence */
+	       t_alloc = !t_rob_full 
+			 & !t_uq_full 
+			 & (r_prf_free != 'd0)
+			 & !t_dq_empty;
+`else
 	       t_alloc = !t_rob_full 
 			 & !t_uq_full 
 			 & (r_prf_free != 'd0)
 			   & memq_empty
 			 & !t_dq_empty;
+`endif
 	       
 	       if(t_alloc)
 		 begin
@@ -1825,6 +1879,27 @@ module core(clk,
    
 
 
+`ifdef R9999_MEM
+   always_ff@(posedge clk)
+     begin
+	if(reset || t_clr_rob)
+	  begin
+	     r_rob_is_mem <= 'd0;
+	  end
+	else
+	  begin
+	     if(t_alloc)
+	       begin
+		  r_rob_is_mem[r_rob_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= t_uop.is_mem;
+	       end
+	     if(t_alloc_two)
+	       begin
+		  r_rob_is_mem[r_rob_next_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= t_uop2.is_mem;
+	       end
+	  end
+     end // always_ff@ (posedge clk)
+`endif
+
    always_ff@(posedge clk)
      begin
 	if(reset || t_clr_rob)
@@ -1899,7 +1974,11 @@ module core(clk,
      begin
 	if(core_mem_rsp_valid)
 	  begin
+`ifdef R9999_MEM
+	     r_rob_addr[core_mem_rsp.rob_ptr] <= core_mem_rsp.data;   /* the faulting VA */
+`else
 	     r_rob_addr[core_mem_rsp.rob_ptr] <= core_mem_rsp.addr;
+`endif
 	  end
      end
 
@@ -2036,10 +2115,21 @@ module core(clk,
 	     //$display("mem write %x to rob ptr %d", core_mem_rsp.data, core_mem_rsp.rob_ptr);
 
 	     r_rob[core_mem_rsp.rob_ptr].data <= core_mem_rsp.data;
+`ifdef R9999_MEM
+	     /* misaligned -> MISALIGNED_LOAD (the ROB has no store bit; the
+	      * co-sim halts either way until UNALIGN).  dtb_miss / acv / fo_r /
+	      * fo_w / mchk are constant 0 until the DTB stage : they will map to
+	      * DTBM_SINGLE / DFAULT / MCHK here */
+	     r_rob[core_mem_rsp.rob_ptr].faulted <= core_mem_rsp.bad_addr;
+	     r_rob[core_mem_rsp.rob_ptr].cause <= MISALIGNED_LOAD;
+	     r_rob[core_mem_rsp.rob_ptr].has_cause <= core_mem_rsp.bad_addr;
+	     r_rob[core_mem_rsp.rob_ptr].mark_page_dirty <= 1'b0;
+`else
 	     r_rob[core_mem_rsp.rob_ptr].faulted <= core_mem_rsp.has_cause;
 	     r_rob[core_mem_rsp.rob_ptr].cause <= core_mem_rsp.cause;
 	     r_rob[core_mem_rsp.rob_ptr].has_cause <= core_mem_rsp.has_cause;
 	     r_rob[core_mem_rsp.rob_ptr].mark_page_dirty <= core_mem_rsp.mark_page_dirty;
+`endif
 `ifdef ENABLE_CYCLE_ACCOUNTING
 	     r_rob[core_mem_rsp.rob_ptr].complete_cycle <= r_cycle;
 `endif	    	     	     
@@ -2511,8 +2601,34 @@ module core(clk,
 	   .core_store_data_ptr_valid(t_core_store_data_ptr_valid),
 	   .core_store_data_ptr(t_core_store_data_ptr),
 	   .mem_rsp_dst_ptr(core_mem_rsp.dst_ptr),
+`ifdef R9999_MEM
+	   /* a stale-color answer is not core_mem_rsp_valid : never let it write */
+	   .mem_rsp_dst_valid(core_mem_rsp_valid & core_mem_rsp.dst_valid),
+`else
 	   .mem_rsp_dst_valid(core_mem_rsp.dst_valid),
+`endif
 	   .mem_rsp_load_data(core_mem_rsp.data),
+`ifdef R9999_MEM
+	   .mem_rsp_valid(core_mem_rsp_valid),
+	   .mem_rsp_rob_ptr(core_mem_rsp.rob_ptr),
+	   .mem_rsp_lsu_hold(core_mem_rsp.lsu_hold),
+	   .mem_rsp_lsu_idx(core_mem_rsp.lsu_idx),
+	   .mem_blk_valid(core_mem_blk_valid),
+	   .mem_blk_code(core_mem_rsp.blk),
+	   .mem_blk_st(core_mem_rsp.blk_st),
+	   .mem_wake_valid(core_mem_wake_valid),
+	   .mem_st_done_valid(core_mem_st_done_valid),
+	   .mem_st_done_idx(core_mem_st_done_idx),
+	   .lsu_sb(lsu_sb),
+	   .restart_color(restart_color),
+	   .mem_color_pending(w_exec_color_pending),
+	   .retired_rob_ptr_valid(retired_rob_ptr_valid),
+	   .retired_rob_ptr_two_valid(retired_rob_ptr_two_valid),
+	   .retired_rob_ptr(retired_rob_ptr),
+	   .retired_rob_ptr_two(retired_rob_ptr_two),
+	   .head_of_rob_ptr_valid(head_of_rob_ptr_valid),
+	   .head_of_rob_ptr(head_of_rob_ptr),
+`endif
 	   .mtimecmp(mtimecmp),
 	   .mtimecmp_val(mtimecmp_val),	     	   
 	   .branch_valid(r_branch_valid),

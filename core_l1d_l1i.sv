@@ -46,6 +46,7 @@ module
 		   mem_req_tag,
 		   mem_req_store_data,
 		   mem_req_opcode,
+		   mem_req_mask,
 		   mem_rsp_valid,
 		   mem_req_gnt,
 		   mem_rsp_tag,
@@ -152,6 +153,8 @@ module
    output logic [`LG_L2_REQ_TAGS-1:0]	mem_req_tag;
    output logic [(1 << (`LG_L2_CL_LEN+3)) - 1:0] mem_req_store_data;
    output logic [4:0] 				 mem_req_opcode;
+   /* byte enables of a store beat (16 bytes); all ones for line traffic */
+   output logic [15:0] 				 mem_req_mask;
    
    input logic 					 mem_rsp_valid;
    input logic					 mem_req_gnt;
@@ -241,12 +244,164 @@ module
    logic 				  core_mem_rsp_valid;
    logic 				  core_store_data_valid;
    logic 				  core_store_data_ack;
+`ifdef R9999_MEM
+   /* r9999 l1d <-> core (exec LSU) */
+   wire 				  w_core_mem_blk_valid, w_core_mem_wake_valid;
+   wire 				  w_core_mem_st_done_valid;
+   wire [`LG_MEM_SCHED_ENTRIES-1:0] 	  w_core_mem_st_done_idx;
+   lsu_sb_t w_lsu_sb;
+   wire 				  w_restart_color;
+   wire [1:0] 				  w_mem_color_busy;
+   wire 				  w_mem_quiet;
+   wire 				  w_clr_link_reg;
+`endif
    
 
    wire [63:0]				  w_mtimecmp;
    wire					  w_mtimecmp_val;
    
    
+`ifdef R9999_MEM
+   /* r9999's flush sequencer : flush_req_l1i/l1d and l1i/l1d_flush_complete
+    * are SINGLE-CYCLE pulses, latched here so none is lost whatever state the
+    * sequencer is in.  an L1I-only flush (GOT_L1D) is done once the L1I is
+    * invalidated - the L1I is read-only and the L2 is its refill source, so no
+    * L2 flush is chained (r9999 core_l1d_l1i.sv) */
+   typedef enum logic [2:0] {
+			     FLUSH_IDLE = 'd0,
+			     WAIT_FOR_L1D_L1I = 'd1,
+			     GOT_L1D = 'd2,
+			     GOT_L1I = 'd3,
+			     FLUSH_L2 = 'd4
+   } flush_state_t;
+   flush_state_t n_flush_state, r_flush_state;
+   logic 	r_flush, n_flush;
+   logic 	r_flush_l2, n_flush_l2;
+   logic 	r_req_l1i_l, n_req_l1i_l;
+   logic 	r_req_l1d_l, n_req_l1d_l;
+   logic 	r_dn_l1i, n_dn_l1i;
+   logic 	r_dn_l1d, n_dn_l1d;
+   wire 	w_l2_flush_complete;
+   assign in_flush_mode = r_flush;
+
+   always_ff@(posedge clk)
+     begin
+	if(reset)
+	  begin
+	     r_flush_state <= FLUSH_IDLE;
+	     r_flush <= 1'b0;
+	     r_flush_l2 <= 1'b0;
+	     r_req_l1i_l <= 1'b0;
+	     r_req_l1d_l <= 1'b0;
+	     r_dn_l1i <= 1'b0;
+	     r_dn_l1d <= 1'b0;
+	  end
+	else
+	  begin
+	     r_flush_state <= n_flush_state;
+	     r_flush <= n_flush;
+	     r_flush_l2 <= n_flush_l2;
+	     r_req_l1i_l <= n_req_l1i_l;
+	     r_req_l1d_l <= n_req_l1d_l;
+	     r_dn_l1i <= n_dn_l1i;
+	     r_dn_l1d <= n_dn_l1d;
+	  end
+     end // always_ff@ (posedge clk)
+
+   always_comb
+     begin
+	n_flush_state = r_flush_state;
+	n_flush = r_flush;
+	n_flush_l2 = 1'b0;
+	n_req_l1i_l = r_req_l1i_l | flush_req_l1i;
+	n_req_l1d_l = r_req_l1d_l | flush_req_l1d;
+	n_dn_l1i = r_dn_l1i | l1i_flush_complete;
+	n_dn_l1d = r_dn_l1d | l1d_flush_complete;
+	case(r_flush_state)
+	  FLUSH_IDLE:
+	    begin
+	       /* stale completes from a prior sequence must not pre-satisfy this one */
+	       n_dn_l1i = 1'b0;
+	       n_dn_l1d = 1'b0;
+	       if(n_req_l1i_l && n_req_l1d_l)
+		 begin
+		    n_flush_state = WAIT_FOR_L1D_L1I;
+		    n_flush = 1'b1;
+		 end
+	       else if(n_req_l1i_l && !n_req_l1d_l)
+		 begin
+		    n_flush_state = GOT_L1D;
+		    n_flush = 1'b1;
+		 end
+	       else if(!n_req_l1i_l && n_req_l1d_l)
+		 begin
+		    n_flush_state = GOT_L1I;
+		    n_flush = 1'b1;
+		 end
+	    end
+	  WAIT_FOR_L1D_L1I:
+	    begin
+	       if(n_dn_l1d && !n_dn_l1i)
+		 begin
+		    n_flush_state = GOT_L1D;
+		 end
+	       else if(!n_dn_l1d && n_dn_l1i)
+		 begin
+		    n_flush_state = GOT_L1I;
+		 end
+	       else if(n_dn_l1d && n_dn_l1i)
+		 begin
+		    n_flush_state = FLUSH_L2;
+		    n_flush_l2 = 1'b1;
+		 end
+	    end
+	  GOT_L1D:
+	    begin
+	       if(n_dn_l1i)
+		 begin
+		    if(r_req_l1d_l)
+		      begin
+			 /* both were requested : the L1D finished first */
+			 n_flush_state = FLUSH_L2;
+			 n_flush_l2 = 1'b1;
+		      end
+		    else
+		      begin
+			 n_flush = 1'b0;
+			 n_flush_state = FLUSH_IDLE;
+			 n_req_l1i_l = 1'b0;
+			 n_req_l1d_l = 1'b0;
+			 n_dn_l1i = 1'b0;
+			 n_dn_l1d = 1'b0;
+		      end
+		 end
+	    end
+	  GOT_L1I:
+	    begin
+	       if(n_dn_l1d)
+		 begin
+		    n_flush_state = FLUSH_L2;
+		    n_flush_l2 = 1'b1;
+		 end
+	    end
+	  FLUSH_L2:
+	    begin
+	       if(w_l2_flush_complete)
+		 begin
+		    n_flush = 1'b0;
+		    n_flush_state = FLUSH_IDLE;
+		    n_req_l1i_l = 1'b0;
+		    n_req_l1d_l = 1'b0;
+		    n_dn_l1i = 1'b0;
+		    n_dn_l1d = 1'b0;
+		 end
+	    end
+	  default:
+	    begin
+	    end
+	endcase // case (r_flush_state)
+     end // always_comb
+`else
    typedef enum logic [2:0] {
 			     FLUSH_IDLE = 'd0,
 			     WAIT_FOR_L1D_L1I = 'd1,
@@ -352,6 +507,7 @@ module
 	    end
 	endcase // case (r_flush_state)
      end // always_comb
+`endif // R9999_MEM
    
 
    wire 	l1d_mem_rsp_valid, l1i_mem_rsp_valid;
@@ -456,6 +612,7 @@ module
       logic [`LG_L2_REQ_TAGS-1:0] tag;
       logic [(1 << (`LG_L2_CL_LEN+3)) - 1:0] data;
       logic [4:0]			     opcode;
+      logic [15:0]			     mask;
    } mem_fifo_t;
    
    
@@ -465,6 +622,7 @@ module
    wire [`LG_L2_REQ_TAGS-1:0]	w_mem_req_tag;
    wire [(1 << (`LG_L2_CL_LEN+3)) - 1:0] w_mem_req_store_data;
    wire [4:0]				  w_mem_req_opcode;
+   wire [15:0]				  w_mem_req_mask;
 
 
 
@@ -508,6 +666,7 @@ module
 	t_mem_fifo.tag = w_mem_req_tag;
 	t_mem_fifo.data = w_mem_req_store_data;
 	t_mem_fifo.opcode = w_mem_req_opcode;
+	t_mem_fifo.mask = w_mem_req_mask;
 	
 	n_mem_tail_ptr = r_mem_tail_ptr;
 	n_mem_head_ptr = r_mem_head_ptr;
@@ -543,10 +702,217 @@ module
    assign mem_req_tag = mem_fifo[w_mem_head_ptr].tag;
    assign mem_req_store_data = mem_fifo[w_mem_head_ptr].data;
    assign mem_req_opcode = mem_fifo[w_mem_head_ptr].opcode;
+   assign mem_req_mask = mem_fifo[w_mem_head_ptr].mask;
    
    wire w_l2_empty;
    
       
+`ifdef R9999_MEM
+   /* ---- r9999 memory system (PALCODE.md 2e) : L1D / L1I -> L2 arbiter ----
+    * IDLE / GNT_L1D / GNT_L1I round robin; requests latched sticky; the L1D
+    * passes straight through in the grant cycle (r9999 core_l1d_l1i.sv) */
+   typedef enum logic [1:0] {
+      ARB_IDLE = 'd0,
+      GNT_L1D = 'd1,
+      GNT_L1I = 'd2
+   } arb_state_t;
+   arb_state_t r_arb_state, n_arb_state;
+   logic r_l1d_req, n_l1d_req;
+   logic r_l1i_req, n_l1i_req;
+   logic r_last_gnt, n_last_gnt;
+   logic r_req, n_req;
+   logic [`PA_WIDTH-1:0] t_l2_req_addr;
+   logic [5:0] t_l2_req_opcode;
+   logic t_l2_req_cacheable;
+   logic [15:0] t_l2_req_mask;
+   logic t_l2_passthru;
+   logic l1d_mem_rsp_valid_t, l1i_mem_rsp_valid_t;
+   assign l1d_mem_rsp_valid = l1d_mem_rsp_valid_t;
+   assign l1i_mem_rsp_valid = l1i_mem_rsp_valid_t;
+   wire w_l1_mem_rsp_valid, w_l1_mem_rsp_bad;
+   wire [`L1D_N_COLOUR-1:0] w_l1d_mem_req_colour;
+   wire [127:0] w_l1d_mem_req_store_data;
+   wire [5:0] w_l1d_mem_req_opcode;
+   wire w_l1d_mem_req_cacheable;
+   wire [15:0] w_l1d_mem_req_mask;
+   wire [`PA_WIDTH-1:0] w_l1d_mem_req_addr;
+   wire w_probe_req, w_probe_ack, w_probe_dirty;
+   wire [`PA_WIDTH-1:0] w_probe_addr;
+   wire [`L1D_N_COLOUR-1:0] w_probe_colour;
+   wire [127:0] w_probe_data;
+   wire [3:0] w_l2_state, w_l2_rsp_state;
+   assign l2_state = {1'b0, w_l2_state};
+
+   always_comb
+     begin
+	n_arb_state = r_arb_state;
+	n_last_gnt = r_last_gnt;
+	n_l1i_req = r_l1i_req || l1i_mem_req_valid;
+	n_l1d_req = r_l1d_req || l1d_mem_req_valid;
+	n_req = r_req;
+	t_l2_req_addr = (r_arb_state == GNT_L1I) ? l1i_mem_req_addr : w_l1d_mem_req_addr;
+	t_l2_req_opcode = (r_arb_state == GNT_L1I) ? {1'b0, l1i_mem_req_opcode} : w_l1d_mem_req_opcode;
+	t_l2_req_cacheable = (r_arb_state == GNT_L1I) ? 1'b1 : w_l1d_mem_req_cacheable;
+	t_l2_req_mask = (r_arb_state == GNT_L1I) ? 16'hffff : w_l1d_mem_req_mask;
+	l1d_mem_rsp_valid_t = 1'b0;
+	l1i_mem_rsp_valid_t = 1'b0;
+	case(r_arb_state)
+	  ARB_IDLE:
+	    begin
+	       if(n_l1d_req && !n_l1i_req)
+		 begin
+		    n_arb_state = GNT_L1D;
+		    n_req = 1'b1;
+		 end
+	       else if(!n_l1d_req && n_l1i_req)
+		 begin
+		    n_arb_state = GNT_L1I;
+		    n_req = 1'b1;
+		 end
+	       else if(n_l1d_req && n_l1i_req)
+		 begin
+		    n_arb_state = r_last_gnt ? GNT_L1D : GNT_L1I;
+		    n_req = 1'b1;
+		 end
+	    end
+	  GNT_L1D:
+	    begin
+	       n_last_gnt = 1'b0;
+	       n_l1d_req = 1'b0;
+	       if(w_l1_mem_req_ack)
+		 begin
+		    n_req = 1'b0;
+		 end
+	       if(w_l1_mem_rsp_valid)
+		 begin
+		    n_req = 1'b0;
+		    n_arb_state = ARB_IDLE;
+		    l1d_mem_rsp_valid_t = 1'b1;
+		 end
+	    end
+	  GNT_L1I:
+	    begin
+	       n_last_gnt = 1'b1;
+	       n_l1i_req = 1'b0;
+	       if(w_l1_mem_req_ack)
+		 begin
+		    n_req = 1'b0;
+		 end
+	       if(w_l1_mem_rsp_valid)
+		 begin
+		    n_req = 1'b0;
+		    n_arb_state = ARB_IDLE;
+		    l1i_mem_rsp_valid_t = 1'b1;
+		 end
+	    end
+	  default:
+	    begin
+	    end
+	endcase // case (r_arb_state)
+	t_l2_passthru = (r_arb_state == ARB_IDLE) && (n_arb_state == GNT_L1D);
+     end // always_comb
+
+   always_ff@(posedge clk)
+     begin
+	if(reset)
+	  begin
+	     r_arb_state <= ARB_IDLE;
+	     r_last_gnt <= 1'b0;
+	     r_l1d_req <= 1'b0;
+	     r_l1i_req <= 1'b0;
+	     r_req <= 1'b0;
+	  end
+	else
+	  begin
+	     r_arb_state <= n_arb_state;
+	     r_last_gnt <= n_last_gnt;
+	     r_l1d_req <= n_l1d_req;
+	     r_l1i_req <= n_l1i_req;
+	     r_req <= n_req;
+	  end
+     end // always_ff@ (posedge clk)
+
+   /* L2 memory side : r9999's L2 holds ONE request (valid until its answer);
+    * the harness port below is a tagged FIFO.  push each held request once,
+    * hand the answer back, and ignore the valid for a cycle after the answer
+    * while the L2 drops it */
+   wire w_l2_mem_req_valid;
+   wire [`PA_WIDTH-1:0] w_l2_mem_req_addr;
+   wire [127:0] w_l2_mem_req_store_data;
+   wire [4:0] w_l2_mem_req_opcode;
+   wire [15:0] w_l2_mem_req_mask;
+   wire w_l2_mem_req_uncached;
+   logic r_l2_mem_pend, r_l2_mem_cool;
+   always_ff@(posedge clk)
+     begin
+	if(reset)
+	  begin
+	     r_l2_mem_pend <= 1'b0;
+	     r_l2_mem_cool <= 1'b0;
+	  end
+	else
+	  begin
+	     r_l2_mem_pend <= (r_l2_mem_pend & !mem_rsp_valid) | w_mem_req_valid;
+	     r_l2_mem_cool <= mem_rsp_valid;
+	  end
+     end // always_ff@ (posedge clk)
+   assign w_mem_req_valid = w_l2_mem_req_valid & !r_l2_mem_pend & !r_l2_mem_cool;
+   assign w_mem_req_addr = w_l2_mem_req_addr;
+   assign w_mem_req_tag = 'd0;
+   assign w_mem_req_store_data = w_l2_mem_req_store_data;
+   assign w_mem_req_opcode = w_l2_mem_req_opcode;
+   assign w_mem_req_mask = w_l2_mem_req_mask;
+   assign w_l2_empty = 1'b1;
+
+   l2 l2cache (
+	       .clk(clk),
+	       .reset(reset),
+	       .state(w_l2_state),
+	       .rsp_state(w_l2_rsp_state),
+	       /* the L2 starts its own flush walk off these pulses too */
+	       .l1i_flush_req(flush_req_l1i),
+	       .l1d_flush_req(flush_req_l1d),
+	       .l1i_flush_complete(l1i_flush_complete),
+	       .l1d_flush_complete(l1d_flush_complete),
+	       .flush_complete(w_l2_flush_complete),
+	       .l1_mem_req_valid(r_req | t_l2_passthru),
+	       .l1_mem_req_ack(w_l1_mem_req_ack),
+	       .l1_mem_req_addr(t_l2_req_addr),
+	       .l1_mem_req_cacheable(t_l2_req_cacheable),
+	       .l1_mem_req_mask(t_l2_req_mask),
+	       .l1_mem_req_store_data(w_l1d_mem_req_store_data),
+	       .l1_mem_req_opcode(t_l2_req_opcode),
+	       .l1_mem_req_from_d(r_arb_state != GNT_L1I),
+	       .l1_mem_req_colour((r_arb_state != GNT_L1I) ? w_l1d_mem_req_colour : '0),
+	       .l1_mem_rsp_valid(w_l1_mem_rsp_valid),
+	       .l1_mem_rsp_bad(w_l1_mem_rsp_bad),
+	       .l1_mem_load_data(w_l1_mem_load_data),
+	       .mem_req_ack(1'b0),
+	       .mem_req_valid(w_l2_mem_req_valid),
+	       .mem_req_addr(w_l2_mem_req_addr),
+	       .mem_req_store_data(w_l2_mem_req_store_data),
+	       .mem_req_opcode(w_l2_mem_req_opcode),
+	       .mem_req_mask(w_l2_mem_req_mask),
+	       .mem_req_uncached(w_l2_mem_req_uncached),
+	       .mem_rsp_valid(mem_rsp_valid),
+	       .mem_rsp_bad(1'b0),
+	       .mem_rsp_load_data(mem_rsp_load_data),
+	       .cache_hits(l2_cache_hits),
+	       .cache_accesses(l2_cache_accesses),
+	       .snoop_req_valid(1'b0),
+	       .snoop_req_addr('d0),
+	       .snoop_req_ack(),
+	       .snoop_req_wbinv(1'b0),
+	       .snoop_done(),
+	       .probe_req(w_probe_req),
+	       .probe_addr(w_probe_addr),
+	       .probe_colour(w_probe_colour),
+	       .probe_ack(w_probe_ack),
+	       .probe_dirty(w_probe_dirty),
+	       .probe_data(w_probe_data)
+	       );
+`else
+   assign w_mem_req_mask = 16'hffff;
    l2_2way l2cache (
 	       .clk(clk),
 	       .reset(reset),
@@ -609,11 +975,181 @@ module
 	       .cache_hits(l2_cache_hits),
 	       .l2_empty(w_l2_empty)
 	       );
+`endif // R9999_MEM
    
 
 
 
    
+`ifdef R9999_MEM
+   /* r9999 L1D (PALCODE.md 2e) : store buffer at the exec LSU's slots, block /
+    * wake / st_done back to the LSU, back-invalidate probes from the L2 */
+   l1d dcache (
+	       .clk(clk),
+	       .reset(reset),
+	       .state(l1d_state),
+	       .head_of_rob_ptr(w_head_of_rob_ptr),
+	       .head_of_rob_ptr_valid(head_of_rob_ptr_valid),
+	       .clr_link_reg(w_clr_link_reg),
+	       .memq_empty(memq_empty),
+	       .dbg_rob_inflight(),
+	       .drain_ds_complete(drain_ds_complete),
+	       .dead_rob_mask(dead_rob_mask),
+	       .flush_req(flush_req_l1d),
+	       .flush_complete(l1d_flush_complete),
+	       .flush_cl_req(flush_cl_req),
+	       .flush_cl_addr(flush_cl_addr),
+	       .flush_cl_inval(1'b1),
+	       .probe_req(w_probe_req),
+	       .probe_addr(w_probe_addr),
+	       .probe_colour(w_probe_colour),
+	       .probe_ack(w_probe_ack),
+	       .probe_dirty(w_probe_dirty),
+	       .probe_data(w_probe_data),
+	       .core_mem_req_valid(core_mem_req_valid),
+	       .core_mem_req(core_mem_req),
+	       .core_mem_req_ack(core_mem_req_ack),
+	       .core_mem_rsp(core_mem_rsp),
+	       .core_mem_rsp_valid(core_mem_rsp_valid),
+	       .core_mem_blk_valid(w_core_mem_blk_valid),
+	       .core_mem_wake_valid(w_core_mem_wake_valid),
+	       .core_mem_st_done_valid(w_core_mem_st_done_valid),
+	       .core_mem_st_done_idx(w_core_mem_st_done_idx),
+	       .lsu_sb(w_lsu_sb),
+	       .restart_color(w_restart_color),
+	       .mem_color_busy(w_mem_color_busy),
+	       .mem_quiet(w_mem_quiet),
+	       .mem_req_ack(w_l1_mem_req_ack),
+	       .mem_req_valid(l1d_mem_req_valid),
+	       .mem_req_addr(w_l1d_mem_req_addr),
+	       .mem_req_colour(w_l1d_mem_req_colour),
+	       .mem_req_store_data(w_l1d_mem_req_store_data),
+	       .mem_req_opcode(w_l1d_mem_req_opcode),
+	       .mem_req_cacheable(w_l1d_mem_req_cacheable),
+	       .mem_req_mask(w_l1d_mem_req_mask),
+	       .mem_rsp_valid(l1d_mem_rsp_valid),
+	       .mem_rsp_load_data(w_l1_mem_load_data),
+	       .mem_rsp_bad(w_l1_mem_rsp_bad),
+	       .cache_accesses(l1d_cache_accesses),
+	       .cache_hits(l1d_cache_hits)
+	       );
+   assign core_store_data_ack = 1'b0;
+   assign w_l1d_tlb_hits = 64'd0;
+   assign w_l1d_tlb_accesses = 64'd0;
+`ifdef VERILATOR
+   /* PRESCHK (r9999 core_l1d_l1i.sv, sim only) : every 16K cycles walk the L1D
+    * and look each valid line's PA up in the L2.
+    *   not in the L2         -> an inclusion violation (unless the L1D has its own
+    *                            fill outstanding to that set : a benign transient)
+    *   pd clear / wrong pidx -> a presence-tracking bug
+    *   the same PA twice     -> a duplicate (alias) copy
+    * any count but the transient one is a failure */
+   localparam CHK_L1D_SETS = 1 << `LG_L1D_NUM_SETS;
+   localparam CHK_L1D_TAG_LSB = ((`LG_L1D_CL_LEN + `LG_L1D_NUM_SETS) < `LG_PG_SZ) ?
+				(`LG_L1D_CL_LEN + `LG_L1D_NUM_SETS) : `LG_PG_SZ;
+   localparam CHK_L2_IDX_STOP = `LG_L2_NUM_SETS + 4;
+   localparam CHK_IDX_IN_PG = CHK_L1D_TAG_LSB - `LG_L1D_CL_LEN;   /* set bits below the colour */
+   logic [13:0] r_preschk_cnt;
+   logic [63:0] r_preschk_bad, r_preschk_incl, r_preschk_lines, r_preschk_infl, r_preschk_dup;
+   always_ff@(posedge clk)
+     begin
+	if(reset)
+	  begin
+	     r_preschk_cnt <= 'd0;
+	     r_preschk_bad <= 'd0;
+	     r_preschk_incl <= 'd0;
+	     r_preschk_lines <= 'd0;
+	     r_preschk_infl <= 'd0;
+	     r_preschk_dup <= 'd0;
+	  end
+	else
+	  begin
+	     r_preschk_cnt <= r_preschk_cnt + 'd1;
+	     if(r_preschk_cnt == 'd0)
+	       begin
+		  logic [63:0] t_lines, t_bad, t_incl, t_infl, t_dup;
+		  int seen[logic [63:0]];
+		  t_lines = 'd0;
+		  t_bad = 'd0;
+		  t_incl = 'd0;
+		  t_infl = 'd0;
+		  t_dup = 'd0;
+		  seen.delete();
+		  for(integer i = 0; i < CHK_L1D_SETS; i = i + 1)
+		    begin
+		       if(dcache.dc_valid.b0.r_ram[i] != 'd0)
+			 begin
+			    logic [63:0] pa, l2i, l2t;
+			    int l2w;
+			    pa = ({{(64-$bits(dcache.dc_tag.b0.r_ram[i])){1'b0}}, dcache.dc_tag.b0.r_ram[i]} << CHK_L1D_TAG_LSB)
+			       | ((64'(i) << `LG_L1D_CL_LEN) & ((64'd1 << CHK_L1D_TAG_LSB) - 64'd1));
+			    l2i = (pa >> 4) & ((64'd1 << `LG_L2_NUM_SETS) - 64'd1);
+			    l2t = pa >> CHK_L2_IDX_STOP;
+			    t_lines = t_lines + 'd1;
+			    if(seen.exists(pa) != 0)
+			      begin
+				 if((r_preschk_dup + t_dup) < 'd20)
+				   begin
+				      $display("[PRESCHK] DUPLICATE: pa %x in L1D sets %0d and %0d", pa, seen[pa], i);
+				   end
+				 t_dup = t_dup + 'd1;
+			      end
+			    seen[pa] = i;
+			    l2w = -1;
+			    for(integer k = 0; k < `L2_WAYS; k = k + 1)
+			      begin
+				 if(l2cache.dbg_valid[k][l2i[`LG_L2_NUM_SETS-1:0]] &&
+				    (64'(l2cache.dbg_tag[k][l2i[`LG_L2_NUM_SETS-1:0]]) == l2t))
+				   begin
+				      l2w = k;
+				   end
+			      end
+			    if(l2w < 0)
+			      begin
+				 if((dcache.r_state != dcache.ACTIVE) &&
+				    (dcache.r_mem_req_idx == i[`LG_L1D_NUM_SETS-1:0]))
+				   begin
+				      t_infl = t_infl + 'd1;
+				   end
+				 else
+				   begin
+				      if((r_preschk_incl + t_incl) < 'd20)
+					begin
+					   $display("[PRESCHK] NOT-IN-L2: L1D set %0d pa %x | l1d state %0d | l2 state %0d",
+						    i, pa, dcache.r_state, l2cache.r_state);
+					end
+				      t_incl = t_incl + 'd1;
+				   end
+			      end
+			    else if(!l2cache.dbg_pres[l2w][l2i[`LG_L2_NUM_SETS-1:0]][l2cache.N_PIDX] ||
+				    (64'(l2cache.dbg_pres[l2w][l2i[`LG_L2_NUM_SETS-1:0]][l2cache.N_PIDX-1:0]) !=
+				     ((64'(i) >> CHK_IDX_IN_PG) & ((64'd1 << l2cache.N_PIDX) - 64'd1))))
+			      begin
+				 if((r_preschk_bad + t_bad) < 'd20)
+				   begin
+				      $display("[PRESCHK] L1D set %0d pa %x: L2 pres %b (want pd=1 pidx=%0d)",
+					       i, pa, l2cache.dbg_pres[l2w][l2i[`LG_L2_NUM_SETS-1:0]],
+					       (64'(i) >> CHK_IDX_IN_PG) & ((64'd1 << l2cache.N_PIDX) - 64'd1));
+				   end
+				 t_bad = t_bad + 'd1;
+			      end
+			 end
+		    end
+		  r_preschk_lines <= r_preschk_lines + t_lines;
+		  r_preschk_bad <= r_preschk_bad + t_bad;
+		  r_preschk_incl <= r_preschk_incl + t_incl;
+		  r_preschk_infl <= r_preschk_infl + t_infl;
+		  r_preschk_dup <= r_preschk_dup + t_dup;
+	       end
+	  end
+     end // always_ff@ (posedge clk)
+   final
+     begin
+	$display("[PRESCHK] scans: L1D lines checked %0d, tracking errors %0d, not-in-L2 (inclusion) %0d, not-in-L2 behind an own in-flight fill %0d, duplicate copies %0d",
+		 r_preschk_lines, r_preschk_bad, r_preschk_incl, r_preschk_infl, r_preschk_dup);
+     end
+`endif
+`else
 `ifdef PERFECT_L1_CACHES
    perfect_l1d dcache (
 `else
@@ -680,6 +1216,7 @@ module
 	       .tlb_hits(w_l1d_tlb_hits),
 	       .tlb_accesses(w_l1d_tlb_accesses)
 	       );
+`endif // R9999_MEM
 
 // `ifdef VERILATOR
 //    logic [63:0] r_cycle;
@@ -877,6 +1414,17 @@ module
 	     
 	     .core_mem_rsp_valid(core_mem_rsp_valid),
 	     .core_mem_rsp(core_mem_rsp),
+`ifdef R9999_MEM
+	     .core_mem_blk_valid(w_core_mem_blk_valid),
+	     .core_mem_wake_valid(w_core_mem_wake_valid),
+	     .core_mem_st_done_valid(w_core_mem_st_done_valid),
+	     .core_mem_st_done_idx(w_core_mem_st_done_idx),
+	     .lsu_sb(w_lsu_sb),
+	     .restart_color(w_restart_color),
+	     .mem_color_busy(w_mem_color_busy),
+	     .mem_quiet(w_mem_quiet),
+	     .clr_link_reg(w_clr_link_reg),
+`endif
 	     .alloc_valid(alloc_valid),
 	     .alloc_two_valid(alloc_two_valid),
 	     .iq_one_valid(iq_one_valid),

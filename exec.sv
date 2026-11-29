@@ -125,6 +125,27 @@ module exec(clk,
 	    mem_rsp_dst_ptr,
 	    mem_rsp_dst_valid,
 	    mem_rsp_load_data,
+`ifdef R9999_MEM
+	    mem_rsp_valid,
+	    mem_rsp_rob_ptr,
+	    mem_rsp_lsu_hold,
+	    mem_rsp_lsu_idx,
+	    mem_blk_valid,
+	    mem_blk_code,
+	    mem_blk_st,
+	    mem_wake_valid,
+	    mem_st_done_valid,
+	    mem_st_done_idx,
+	    lsu_sb,
+	    restart_color,
+	    mem_color_pending,
+	    retired_rob_ptr_valid,
+	    retired_rob_ptr_two_valid,
+	    retired_rob_ptr,
+	    retired_rob_ptr_two,
+	    head_of_rob_ptr_valid,
+	    head_of_rob_ptr,
+`endif
 	    mtimecmp,
 	    mtimecmp_val,	    
 	    branch_valid,
@@ -211,6 +232,33 @@ module exec(clk,
    input logic [`LG_PRF_ENTRIES-1:0] mem_rsp_dst_ptr;
    input logic 			     mem_rsp_dst_valid;
    input logic [63:0]		     mem_rsp_load_data;
+`ifdef R9999_MEM
+   /* r9999 LSU (PALCODE.md 2e) : a completing simple load frees its entry
+    * (mem_rsp_valid & lsu_hold); a block parks it with a code; a wakeup
+    * makes it issuable again; st_done frees a drained store */
+   input logic 			     mem_rsp_valid;
+   input logic [`LG_ROB_ENTRIES-1:0] mem_rsp_rob_ptr;
+   input logic 			     mem_rsp_lsu_hold;
+   input logic [`LG_MEM_SCHED_ENTRIES-1:0] mem_rsp_lsu_idx;
+   input logic 			     mem_blk_valid;
+   input 			     blk_code_t mem_blk_code;
+   input logic [(1<<`LG_MEM_SCHED_ENTRIES)-1:0] mem_blk_st;
+   input logic 			     mem_wake_valid;
+   input logic 			     mem_st_done_valid;
+   input logic [`LG_MEM_SCHED_ENTRIES-1:0] mem_st_done_idx;
+   output 			     lsu_sb_t lsu_sb;
+   /* restart color : flips at every restart, stamped into each request */
+   output logic 		     restart_color;
+   /* a request of color c is between issue and the l1d (AGU stage / FIFO) */
+   output logic [1:0] 		     mem_color_pending;
+   /* retirement : a plain store in the LSU becomes committable */
+   input logic 			     retired_rob_ptr_valid;
+   input logic 			     retired_rob_ptr_two_valid;
+   input logic [`LG_ROB_ENTRIES-1:0] retired_rob_ptr;
+   input logic [`LG_ROB_ENTRIES-1:0] retired_rob_ptr_two;
+   input logic 			     head_of_rob_ptr_valid;
+   input logic [`LG_ROB_ENTRIES-1:0] head_of_rob_ptr;
+`endif
 
    input logic [63:0]		      mtimecmp;
    input logic			      mtimecmp_val;
@@ -330,6 +378,44 @@ module exec(clk,
    wire [N_MEM_SCHED_ENTRIES-1:0]  w_mem_sched_oldest_ready;
    logic [N_MEM_SCHED_ENTRIES-1:0] t_mem_sched_mask_valid;
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_matrix [N_MEM_SCHED_ENTRIES-1:0];
+`ifdef R9999_MEM
+   /* r9999 LSU (exec.sv, PALCODE.md 2e) : the age-matrix scheduler extended to
+    * hold simple loads until answered and plain stores until written.  axpcore
+    * has none of r9999's CACHE / merge / FP-move classes */
+   logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_ld, n_mem_sched_ld;          /* simple load */
+   logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_st, n_mem_sched_st;          /* plain store (incl. stx_c) */
+   logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_old1, n_mem_sched_old1;      /* stx_c : issues only when oldest */
+   logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_issued, n_mem_sched_issued;  /* address pass issued */
+   logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_sd_sel, n_mem_sched_sd_sel;  /* store data read issued */
+   logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_sd_ok, n_mem_sched_sd_ok;    /* store data in the l1d */
+   logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_ret, n_mem_sched_ret;        /* store retired */
+   logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_cmt, n_mem_sched_cmt;        /* store commit issued */
+   logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_ep, n_mem_sched_ep;          /* slot epoch (per alloc) */
+   logic [N_MEM_SCHED_ENTRIES-1:0] n_mem_sched_valid;
+   blk_code_t r_mem_sched_blk[N_MEM_SCHED_ENTRIES-1:0];
+   blk_code_t n_mem_sched_blk[N_MEM_SCHED_ENTRIES-1:0];
+   logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_blk_st[N_MEM_SCHED_ENTRIES-1:0];   /* LSU-owned block : stores waited on */
+   logic [N_MEM_SCHED_ENTRIES-1:0] n_mem_sched_blk_st[N_MEM_SCHED_ENTRIES-1:0];
+   logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_ep_snap[N_MEM_SCHED_ENTRIES-1:0];  /* epochs at issue */
+   logic [N_MEM_SCHED_ENTRIES-1:0] n_mem_sched_ep_snap[N_MEM_SCHED_ENTRIES-1:0];
+   logic [N_MEM_SCHED_ENTRIES-1:0] n_mem_sched_matrix[N_MEM_SCHED_ENTRIES-1:0];
+   logic [N_MEM_SCHED_ENTRIES-1:0] t_mem_entry_rdy, t_mem_elig, t_mem_strict, t_mem_pending, t_mem_st_live;
+   logic [N_MEM_SCHED_ENTRIES-1:0] t_mem_free_entry, t_mem_survive;
+   logic [N_MEM_SCHED_ENTRIES-1:0] t_mem_cmt_rdy, t_mem_sd_rdy, t_mem_st_retire, t_blk_release;
+   logic [`LG_MEM_SCHED_ENTRIES:0] t_mem_sched_pick_ptr, t_mem_cmt_ptr, t_mem_sd_ptr;
+   logic 	t_mem_issue, t_mem_issue_addr, t_mem_issue_cmt;
+   logic 	t_mem_uq_generic_load, t_mem_uq_plain_store, t_mem_uq_old1;
+   /* the issued op, one stage on (AGU) */
+   logic [`LG_MEM_SCHED_ENTRIES-1:0] r_mem_uq_lsu_idx;
+   logic 	r_mem_uq_lsu_hold, r_mem_uq_commit, r_mem_uq_color;
+   logic 	r_restart_color;
+   logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_uq_older_st, r_mem_uq_older_ep;
+   /* store data capture (store-data PRF port 3) */
+   logic 	t_sd_go, r_sd_go, r_sd_sts;
+   logic [`LG_PRF_ENTRIES-1:0] t_sd_src;
+   logic [`LG_MEM_SCHED_ENTRIES-1:0] r_sd_idx;
+   logic [`LG_ROB_ENTRIES-1:0] r_sd_rob;
+`endif
    
    
    
@@ -521,8 +607,14 @@ module exec(clk,
 
    always_comb
      begin
+`ifdef R9999_MEM
+	/* the LSU captures store data itself (store-data PRF port): no data queue */
+	uq_full = t_uq_full | t_mem_uq_full;
+	uq_next_full = t_uq_next_full | t_mem_uq_next_full;
+`else
 	uq_full = t_uq_full | t_mem_uq_full | t_mem_dq_full;
 	uq_next_full = t_uq_next_full | t_mem_uq_next_full | t_mem_dq_next_full;
+`endif
      end
    
    always_ff@(posedge clk)
@@ -619,6 +711,10 @@ module exec(clk,
 	
 	t_push_one_dq = (uq_push_two && uq_uop_two.is_mem && uq_uop_two.srcB_valid) || 
 			(uq_push && uq_uop.is_mem && uq_uop.srcB_valid);
+`ifdef R9999_MEM
+	t_push_two_dq = 1'b0;
+	t_push_one_dq = 1'b0;
+`endif
 	
 	
 	if(t_push_two_dq)
@@ -690,11 +786,31 @@ module exec(clk,
 		  //if(uq_uop.is_mem) $display("uop with rob ptr %d, fetch cycle %d goes to mem port at cycle %d", uq_uop.rob_ptr, uq_uop.fetch_cycle, r_cycle);
 		  //else $display("uop with rob ptr %d, fetch cycle %d goes to mem port at cycle %d", uq_uop_two.rob_ptr, uq_uop_two.fetch_cycle, r_cycle);
 	       end
+`ifdef R9999_MEM
+	     /* r_mq_wait = "back in the LSU; will not complete if the machine
+	      * flushes now" (t_clr_mask drops its ROB inflight bit).  cleared at
+	      * the address issue and by the l1d's answer; set again only by an
+	      * LSU-owned block (it is re-picked).  a cache-owned block stays in
+	      * the l1d and is answered (r9999 exec.sv) */
+	     if(t_mem_issue_addr)
+	       begin
+		  r_mq_wait[t_picked_mem_uop.rob_ptr] <= 1'b0;
+	       end
+	     if(mem_rsp_valid)
+	       begin
+		  r_mq_wait[mem_rsp_rob_ptr] <= 1'b0;
+	       end
+	     if(mem_blk_valid && mem_blk_code[2])
+	       begin
+		  r_mq_wait[mem_rsp_rob_ptr] <= 1'b1;
+	       end
+`else
 	     if(r_mem_ready)
 	       begin
 		  //$display("clearing rob ptr %d, fetch cycle %d at cycle %d", mem_uop.rob_ptr, mem_uop.fetch_cycle, r_cycle);
 		  r_mq_wait[mem_uop.rob_ptr] <= 1'b0;		  
 	       end
+`endif
 	     //int port
 	     if(t_push_two_int)
 	       begin
@@ -2077,6 +2193,65 @@ module exec(clk,
 	       
    assign divide_ready = w_fdiv_free;
    
+`ifdef R9999_MEM
+   /* request FIFO between the AGU stage and the l1d (r9999 exec.sv) : the l1d
+    * accepts in order and never holds an lsu_hold op at admission, so the LSU
+    * only issues while the FIFO has room */
+   localparam N_MQ_ENTRIES = 1 << `LG_MQ_ENTRIES;
+   mem_req_t r_mem_q[N_MQ_ENTRIES-1:0];
+   logic [`LG_MQ_ENTRIES:0] r_mq_head_ptr, n_mq_head_ptr;
+   logic [`LG_MQ_ENTRIES:0] r_mq_tail_ptr, n_mq_tail_ptr;
+   logic [`LG_MQ_ENTRIES:0] r_mq_next_tail_ptr, n_mq_next_tail_ptr;
+   logic 		    mem_q_empty, mem_q_full, mem_q_next_full;
+   always_ff@(posedge clk)
+     begin
+	if(reset)
+	  begin
+	     r_mq_head_ptr <= 'd0;
+	     r_mq_tail_ptr <= 'd0;
+	     r_mq_next_tail_ptr <= 'd1;
+	  end
+	else
+	  begin
+	     r_mq_head_ptr <= n_mq_head_ptr;
+	     r_mq_tail_ptr <= n_mq_tail_ptr;
+	     r_mq_next_tail_ptr <= n_mq_next_tail_ptr;
+	  end
+     end // always_ff@ (posedge clk)
+   always_comb
+     begin
+	n_mq_head_ptr = r_mq_head_ptr;
+	n_mq_tail_ptr = r_mq_tail_ptr;
+	n_mq_next_tail_ptr = r_mq_next_tail_ptr;
+	if(r_mem_ready)
+	  begin
+	     n_mq_tail_ptr = r_mq_tail_ptr + 'd1;
+	     n_mq_next_tail_ptr = r_mq_next_tail_ptr + 'd1;
+	  end
+	if(mem_req_ack)
+	  begin
+	     n_mq_head_ptr = r_mq_head_ptr + 'd1;
+	  end
+	mem_q_empty = (r_mq_head_ptr == r_mq_tail_ptr);
+	mem_q_full = (r_mq_head_ptr != r_mq_tail_ptr) &&
+		     (r_mq_head_ptr[`LG_MQ_ENTRIES-1:0] == r_mq_tail_ptr[`LG_MQ_ENTRIES-1:0]);
+	mem_q_next_full = (r_mq_head_ptr != r_mq_next_tail_ptr) &&
+			  (r_mq_head_ptr[`LG_MQ_ENTRIES-1:0] == r_mq_next_tail_ptr[`LG_MQ_ENTRIES-1:0]);
+     end // always_comb
+   always_ff@(posedge clk)
+     begin
+	if(r_mem_ready)
+	  begin
+	     r_mem_q[r_mq_tail_ptr[`LG_MQ_ENTRIES-1:0]] <= t_mem_tail;
+	  end
+     end
+   assign mem_req = r_mem_q[r_mq_head_ptr[`LG_MQ_ENTRIES-1:0]];
+   assign mem_req_valid = !mem_q_empty;
+   /* the old store-data channel (nu_l1d) is unused : store data goes into the
+    * l1d store buffer through lsu_sb */
+   assign core_store_data_valid = 1'b0;
+   assign core_store_data = '0;
+`else
    mem_req_t r_mem_req,n_mem_req;
    logic [1:0] n_mem_st, r_mem_st;
    always_ff@(posedge clk)
@@ -2157,18 +2332,22 @@ module exec(clk,
    
 
    
+`endif // R9999_MEM
    assign uq_wait = r_uq_wait;
    assign mq_wait = r_mq_wait;
+`ifndef R9999_MEM
    assign core_store_data_valid = !mem_mdq_empty;
+`endif
    assign paging_active = r_paging_active;
    
-   
+`ifndef R9999_MEM
    always_ff@(posedge clk)
      begin
 	r_mdq_head_ptr <= (reset | mem_dq_clr) ? 'd0 : n_mdq_head_ptr;
 	r_mdq_tail_ptr <= (reset | mem_dq_clr) ? 'd0 : n_mdq_tail_ptr;
 	r_mdq_next_tail_ptr <= (reset | mem_dq_clr) ? 'd1 : n_mdq_next_tail_ptr;	
      end
+`endif
 
    
    always_ff@(posedge clk)
@@ -3707,6 +3886,16 @@ module exec(clk,
    
 
 
+`ifdef R9999_MEM
+   /* no data queue : the LSU reads store data itself (see the LSU block) */
+   always_comb
+     begin
+	t_pop_mem_dq = 1'b0;
+	/* store-data complete (the ROB's retire gate) : an LSU data capture */
+	core_store_data_ptr = r_sd_rob;
+	core_store_data_ptr_valid = r_sd_go;
+     end
+`else
    wire w_dq_ready = !r_prf_inflight[t_mem_dq.src_ptr] | t_fwd_int_mem_srcB | t_fwd_mem_mem_srcB | t_fwd_int2_mem_srcB;
    	
    always_comb
@@ -3756,8 +3945,10 @@ module exec(clk,
      end // always_ff@ (posedge clk)
 
    
+`endif // R9999_MEM
    //cases were address wraps the cacheline
 
+`ifndef R9999_MEM
    always_comb
      begin
 	t_picked_mem_uop = r_mem_sched_uops[t_mem_sched_select_ptr[`LG_MEM_SCHED_ENTRIES-1:0]];
@@ -3929,6 +4120,435 @@ module exec(clk,
      end // always_ff@ (posedge clk)
    
 
+`else // R9999_MEM
+   /* ---------------- LSU (r9999 exec.sv, PALCODE.md 2e) ----------------
+    * entry classes, by op at allocation :
+    *   simple load (r_mem_sched_ld) : held from issue until its data returns;
+    *     a block parks it (code in r_mem_sched_blk) until its wake condition.
+    *   plain store (r_mem_sched_st, incl. stx_c) : address pass at issue (PA
+    *     and mask land in the l1d store buffer, the ROB entry is acked), data
+    *     captured separately when its source is ready, held until it retires,
+    *     then committed oldest store first and freed when the l1d has written
+    *     it.  stx_c (r_mem_sched_old1) also issues only when oldest : it checks
+    *     the lock on its address pass.
+    *   strict (everything else : ldx_l) : issues only when every older entry
+    *     is gone and leaves at issue.
+    * ordering : an entry may issue only when no older entry is pending (a
+    * strict op, or a store whose address pass has not issued), so every older
+    * store has its PA in the store buffer before a load reaches the l1d. */
+   localparam logic [N_MEM_SCHED_ENTRIES-1:0] MEM_SCHED_USABLE = {N_MEM_SCHED_ENTRIES{1'b1}};
+
+   /* source A (the address base) : axpcore's per-entry ready bit with the
+    * same wakeup sources as the old scheduler.  it stays set once ready, so an
+    * entry the l1d blocked re-issues without waiting on it again */
+   always_comb
+     begin
+	t_mem_alloc_srcA_match = (
+				  (mem_rsp_dst_valid & (mem_rsp_dst_ptr == t_mem_uq.srcA)) |
+				  (t_mul_complete & (w_mul_prf_ptr == t_mem_uq.srcA)) |
+				  (r_start_int2 & t_wr_int_prf2 & (int_uop2.dst == t_mem_uq.srcA)) |
+				  (r_start_int & t_wr_int_prf & (int_uop.dst == t_mem_uq.srcA))
+				  );
+     end
+   generate
+      for(genvar i = 0; i < N_MEM_SCHED_ENTRIES; i=i+1)
+	begin : mem_srcA
+	   always_comb
+	     begin
+		t_mem_srcA_match[i] = (
+				       (mem_rsp_dst_valid & (mem_rsp_dst_ptr == r_mem_sched_uops[i].srcA)) |
+				       (t_mul_complete & (w_mul_prf_ptr == r_mem_sched_uops[i].srcA)) |
+				       (r_start_int2 & t_wr_int_prf2 & (int_uop2.dst == r_mem_sched_uops[i].srcA)) |
+				       (r_start_int & t_wr_int_prf & (int_uop.dst == r_mem_sched_uops[i].srcA))
+				       );
+	     end
+	   always_ff@(posedge clk)
+	     begin
+		if(reset)
+		  begin
+		     r_mem_srcA_rdy[i] <= 1'b0;
+		  end
+		else if(t_mem_alloc_entry[i])
+		  begin
+		     r_mem_srcA_rdy[i] <= (!r_prf_inflight[t_mem_uq.srcA] | t_mem_alloc_srcA_match);
+		  end
+		else if(r_mem_sched_valid[i])
+		  begin
+		     r_mem_srcA_rdy[i] <= r_mem_srcA_rdy[i] | t_mem_srcA_match[i];
+		  end
+	     end // always_ff@ (posedge clk)
+	end // block: mem_srcA
+   endgenerate
+
+   generate
+      for(genvar i = 0; i < N_MEM_SCHED_ENTRIES; i=i+1)
+	begin : mem_rdy
+	   always_comb
+	     begin
+		t_mem_entry_rdy[i] = r_mem_sched_valid[i] && !r_mem_sched_issued[i] &&
+				     (r_mem_sched_blk[i] == BLK_NONE) &&
+				     !(mem_q_next_full || mem_q_full) && !t_flash_clear &&
+				     (r_mem_srcA_rdy[i] | t_mem_srcA_match[i]);
+		t_mem_elig[i] = t_mem_entry_rdy[i] &
+				((t_mem_strict[i] | r_mem_sched_old1[i]) ? ((|r_mem_sched_matrix[i]) == 1'b0) :
+				 ((|(r_mem_sched_matrix[i] & t_mem_pending)) == 1'b0));
+		/* retired store, no older store still to commit, data in the l1d :
+		 * commit it (commits stay in program order through the FIFO and the
+		 * l1d MQ, so they pipeline back to back) */
+		t_mem_cmt_rdy[i] = t_mem_st_live[i] && r_mem_sched_ret[i] && r_mem_sched_sd_ok[i] && !r_mem_sched_cmt[i] &&
+				   ((|(r_mem_sched_matrix[i] & t_mem_st_live & ~r_mem_sched_cmt)) == 1'b0) &&
+				   !(mem_q_next_full || mem_q_full);
+		/* store data source ready : read through the store-data PRF port.
+		 * the inflight bit clears as the producer writes the PRF, so the
+		 * read a cycle later sees the value (no bypass needed) */
+		t_mem_sd_rdy[i] = t_mem_st_live[i] && !r_mem_sched_sd_sel[i] && !t_flash_clear &&
+				  (r_mem_sched_uops[i].srcB_valid ? !r_prf_inflight[r_mem_sched_uops[i].srcB] : 1'b1);
+		t_mem_st_retire[i] = t_mem_st_live[i] && r_mem_sched_issued[i] && !r_mem_sched_ret[i] &&
+				     ((retired_rob_ptr_valid && (r_mem_sched_uops[i].rob_ptr == retired_rob_ptr)) ||
+				      (retired_rob_ptr_two_valid && (r_mem_sched_uops[i].rob_ptr == retired_rob_ptr_two)));
+		/* LSU-owned blocks release when the stores they wait on have drained
+		 * (or, for BLK_SB_DATA, have their data); an uncached load waits for
+		 * the ROB head */
+		t_blk_release[i] = ((r_mem_sched_blk[i] == BLK_UNCACHEABLE) &&
+				    head_of_rob_ptr_valid && (head_of_rob_ptr == r_mem_sched_uops[i].rob_ptr)) ||
+				   ((r_mem_sched_blk[i] == BLK_SB_CONFLICT) && ((r_mem_sched_blk_st[i] & ~t_mem_free_entry) == 'd0)) ||
+				   ((r_mem_sched_blk[i] == BLK_SB_DATA) &&
+				    ((r_mem_sched_blk_st[i] & ~t_mem_free_entry & ~r_mem_sched_sd_ok) == 'd0));
+	     end // always_comb
+	   assign w_mem_sched_oldest_ready[i] = t_mem_elig[i] & (~(|(t_mem_elig & r_mem_sched_matrix[i])));
+	end // block: mem_rdy
+   endgenerate
+
+   find_first_set#(`LG_MEM_SCHED_ENTRIES) ffs_mem_sched_alloc( .in(~r_mem_sched_valid & MEM_SCHED_USABLE),
+							       .y(t_mem_sched_alloc_ptr));
+   find_first_set#(`LG_MEM_SCHED_ENTRIES) ffs_mem_sched_select( .in(w_mem_sched_oldest_ready),
+								.y(t_mem_sched_pick_ptr));
+   find_first_set#(`LG_MEM_SCHED_ENTRIES) ffs_mem_sched_cmt( .in(t_mem_cmt_rdy),
+							     .y(t_mem_cmt_ptr));
+   find_first_set#(`LG_MEM_SCHED_ENTRIES) ffs_mem_sched_sd( .in(t_mem_sd_rdy),
+							    .y(t_mem_sd_ptr));
+
+   always_comb
+     begin
+	t_pop_mem_uq = (!t_mem_uq_empty) & ((&r_mem_sched_valid) == 1'b0) & (!t_flash_clear);
+     end
+
+   /* restart color (rv64core's r_restart_counter, 1 bit) */
+   always_ff@(posedge clk)
+     begin
+	r_restart_color <= reset ? 1'b0 : (restart_complete ? !r_restart_color : r_restart_color);
+     end
+   assign restart_color = r_restart_color;
+
+   /* colors still on their way to the l1d : the AGU stage and the request FIFO
+    * (commits are never dead, so their color does not matter) */
+   always_comb
+     begin
+	logic [`LG_MQ_ENTRIES:0] t_cnt, t_p;
+	mem_color_pending = 2'd0;
+	if(r_mem_ready && !r_mem_uq_commit)
+	  begin
+	     mem_color_pending[r_mem_uq_color] = 1'b1;
+	  end
+	t_cnt = r_mq_tail_ptr - r_mq_head_ptr;
+	for(integer i = 0; i < N_MQ_ENTRIES; i = i + 1)
+	  begin
+	     t_p = r_mq_head_ptr + i[`LG_MQ_ENTRIES:0];
+	     if((i < t_cnt) && !r_mem_q[t_p[`LG_MQ_ENTRIES-1:0]].commit)
+	       begin
+		  mem_color_pending[r_mem_q[t_p[`LG_MQ_ENTRIES-1:0]].restart_id] = 1'b1;
+	       end
+	  end
+     end // always_comb
+
+   /* entry classes (registered state only) */
+   always_comb
+     begin
+	t_mem_strict = r_mem_sched_valid & ~r_mem_sched_ld & ~r_mem_sched_st;
+	t_mem_st_live = r_mem_sched_valid & r_mem_sched_st;
+	t_mem_pending = t_mem_strict | (t_mem_st_live & ~r_mem_sched_issued);
+     end // always_comb
+
+   always_comb
+     begin
+	/* one issue per cycle into the mem pipe : loads / address passes first
+	 * (when the LSU fills with retired stores nothing else is ready, so
+	 * commits cannot starve) */
+	t_mem_issue_addr = |w_mem_sched_oldest_ready;
+	t_mem_issue_cmt = (|t_mem_cmt_rdy) & !t_mem_issue_addr;
+	t_mem_issue = t_mem_issue_cmt | t_mem_issue_addr;
+	t_mem_sched_select_ptr = t_mem_issue_cmt ? t_mem_cmt_ptr : t_mem_sched_pick_ptr;
+	t_picked_mem_uop = r_mem_sched_uops[t_mem_sched_select_ptr[`LG_MEM_SCHED_ENTRIES-1:0]];
+	/* store data capture : the store-data PRF read port (port 3) */
+	t_sd_go = |t_mem_sd_rdy;
+	t_sd_src = r_mem_sched_uops[t_mem_sd_ptr[`LG_MEM_SCHED_ENTRIES-1:0]].srcB;
+	t_mem_alloc_entry = 'd0;
+	t_mem_select_entry = 'd0;
+	if(t_pop_mem_uq)
+	  begin
+	     t_mem_alloc_entry[t_mem_sched_alloc_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] = 1'b1;
+	  end
+	if(t_mem_issue)
+	  begin
+	     t_mem_select_entry[t_mem_sched_select_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] = 1'b1;
+	  end
+	/* freed : a strict op at issue, a simple load at its data response, a
+	 * plain store when the l1d has written it */
+	t_mem_free_entry = t_mem_select_entry & t_mem_strict & {N_MEM_SCHED_ENTRIES{t_mem_issue_addr}};
+	if(mem_rsp_valid && mem_rsp_lsu_hold && r_mem_sched_ld[mem_rsp_lsu_idx])
+	  begin
+	     t_mem_free_entry[mem_rsp_lsu_idx] = 1'b1;
+	  end
+	if(mem_st_done_valid)
+	  begin
+	     t_mem_free_entry[mem_st_done_idx] = 1'b1;
+	  end
+	t_mem_free_entry = t_mem_free_entry & r_mem_sched_valid;
+	t_mem_sched_mask_valid = r_mem_sched_valid & (~t_mem_free_entry);
+	t_mem_uq_generic_load = (t_mem_uq.op == LW) | (t_mem_uq.op == LD) |
+				(t_mem_uq.op == LBU) | (t_mem_uq.op == LHU) |
+				(t_mem_uq.op == LDQU) | (t_mem_uq.op == LDS) |
+				(t_mem_uq.op == PREFETCH_R);
+	t_mem_uq_plain_store = (t_mem_uq.op == SB) | (t_mem_uq.op == SH) |
+			       (t_mem_uq.op == SW) | (t_mem_uq.op == SD) |
+			       (t_mem_uq.op == STQU) | (t_mem_uq.op == STS) |
+			       (t_mem_uq.op == SCW) | (t_mem_uq.op == SCD);
+	t_mem_uq_old1 = (t_mem_uq.op == SCW) | (t_mem_uq.op == SCD);
+     end // always_comb
+
+   /* LSU state next-values */
+   always_comb
+     begin
+	n_mem_sched_valid = r_mem_sched_valid;
+	n_mem_sched_ld = r_mem_sched_ld;
+	n_mem_sched_st = r_mem_sched_st;
+	n_mem_sched_old1 = r_mem_sched_old1;
+	n_mem_sched_issued = r_mem_sched_issued;
+	n_mem_sched_sd_sel = r_mem_sched_sd_sel;
+	n_mem_sched_sd_ok = r_mem_sched_sd_ok;
+	n_mem_sched_ret = r_mem_sched_ret | t_mem_st_retire;
+	n_mem_sched_cmt = r_mem_sched_cmt;
+	n_mem_sched_ep = r_mem_sched_ep;
+	for(integer i = 0; i < N_MEM_SCHED_ENTRIES; i = i + 1)
+	  begin
+	     n_mem_sched_blk[i] = t_blk_release[i] ? BLK_NONE : r_mem_sched_blk[i];
+	     n_mem_sched_blk_st[i] = r_mem_sched_blk_st[i] & ~t_mem_free_entry;
+	     n_mem_sched_ep_snap[i] = r_mem_sched_ep_snap[i];
+	     n_mem_sched_matrix[i] = t_mem_alloc_entry[i] ? t_mem_sched_mask_valid :
+				     (r_mem_sched_matrix[i] & ~t_mem_free_entry);
+	  end
+	if(t_pop_mem_uq)
+	  begin
+	     n_mem_sched_valid[t_mem_sched_alloc_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] = 1'b1;
+	     n_mem_sched_ld[t_mem_sched_alloc_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] = t_mem_uq_generic_load;
+	     n_mem_sched_st[t_mem_sched_alloc_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] = t_mem_uq_plain_store;
+	     n_mem_sched_old1[t_mem_sched_alloc_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] = t_mem_uq_old1;
+	     n_mem_sched_ep[t_mem_sched_alloc_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] = !r_mem_sched_ep[t_mem_sched_alloc_ptr[`LG_MEM_SCHED_ENTRIES-1:0]];
+	  end
+	if(t_mem_issue_addr)
+	  begin
+	     n_mem_sched_issued[t_mem_sched_select_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] = 1'b1;
+	     n_mem_sched_ep_snap[t_mem_sched_select_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] = r_mem_sched_ep;
+	  end
+	if(t_mem_issue_cmt)
+	  begin
+	     n_mem_sched_cmt[t_mem_sched_select_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] = 1'b1;
+	  end
+	if(t_sd_go)
+	  begin
+	     n_mem_sched_sd_sel[t_mem_sd_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] = 1'b1;
+	  end
+	if(r_sd_go)
+	  begin
+	     n_mem_sched_sd_ok[r_sd_idx] = 1'b1;
+	  end
+	if(mem_blk_valid)
+	  begin
+	     n_mem_sched_issued[mem_rsp_lsu_idx] = 1'b0;
+	     n_mem_sched_blk[mem_rsp_lsu_idx] = mem_blk_code;
+	     /* LSU-owned : the stores to wait on, minus any drained (or slot
+	      * reused) since the l1d compared */
+	     n_mem_sched_blk_st[mem_rsp_lsu_idx] = mem_blk_st & t_mem_st_live & ~t_mem_free_entry &
+						   ~(r_mem_sched_ep ^ r_mem_sched_ep_snap[mem_rsp_lsu_idx]);
+	  end
+	if(mem_wake_valid)
+	  begin
+	     n_mem_sched_blk[mem_rsp_lsu_idx] = BLK_NONE;
+	  end
+	for(integer i = 0; i < N_MEM_SCHED_ENTRIES; i = i + 1)
+	  begin
+	     if(t_mem_free_entry[i])
+	       begin
+		  n_mem_sched_valid[i] = 1'b0;
+		  n_mem_sched_ld[i] = 1'b0;
+		  n_mem_sched_st[i] = 1'b0;
+		  n_mem_sched_old1[i] = 1'b0;
+		  n_mem_sched_issued[i] = 1'b0;
+		  n_mem_sched_sd_sel[i] = 1'b0;
+		  n_mem_sched_sd_ok[i] = 1'b0;
+		  n_mem_sched_ret[i] = 1'b0;
+		  n_mem_sched_cmt[i] = 1'b0;
+		  n_mem_sched_blk[i] = BLK_NONE;
+		  n_mem_sched_blk_st[i] = 'd0;
+	       end
+	  end
+	/* flush : everything speculative goes; retired stores are committed
+	 * state and stay (they keep draining through the flush) */
+	t_mem_survive = n_mem_sched_valid & n_mem_sched_st & n_mem_sched_ret;
+	if(t_flash_clear)
+	  begin
+	     n_mem_sched_valid = t_mem_survive;
+	     n_mem_sched_ld = 'd0;
+	     n_mem_sched_old1 = n_mem_sched_old1 & t_mem_survive;
+	     n_mem_sched_st = t_mem_survive;
+	     n_mem_sched_issued = n_mem_sched_issued & t_mem_survive;
+	     n_mem_sched_sd_sel = n_mem_sched_sd_sel & t_mem_survive;
+	     n_mem_sched_sd_ok = n_mem_sched_sd_ok & t_mem_survive;
+	     n_mem_sched_ret = n_mem_sched_ret & t_mem_survive;
+	     n_mem_sched_cmt = n_mem_sched_cmt & t_mem_survive;
+	     for(integer i = 0; i < N_MEM_SCHED_ENTRIES; i = i + 1)
+	       begin
+		  n_mem_sched_blk[i] = BLK_NONE;
+		  n_mem_sched_blk_st[i] = 'd0;
+		  n_mem_sched_matrix[i] = n_mem_sched_matrix[i] & t_mem_survive;
+	       end
+	  end
+	n_mem_sched_valid = n_mem_sched_valid & MEM_SCHED_USABLE;
+     end // always_comb
+
+   always_ff@(posedge clk)
+     begin
+	if(reset)
+	  begin
+	     r_mem_sched_valid <= 'd0;
+	     r_mem_sched_ld <= 'd0;
+	     r_mem_sched_st <= 'd0;
+	     r_mem_sched_old1 <= 'd0;
+	     r_mem_sched_issued <= 'd0;
+	     r_mem_sched_sd_sel <= 'd0;
+	     r_mem_sched_sd_ok <= 'd0;
+	     r_mem_sched_ret <= 'd0;
+	     r_mem_sched_cmt <= 'd0;
+	     r_mem_sched_ep <= 'd0;
+	     for(integer i = 0; i < N_MEM_SCHED_ENTRIES; i = i + 1)
+	       begin
+		  r_mem_sched_blk[i] <= BLK_NONE;
+		  r_mem_sched_blk_st[i] <= 'd0;
+		  r_mem_sched_ep_snap[i] <= 'd0;
+		  r_mem_sched_matrix[i] <= 'd0;
+	       end
+	  end
+	else
+	  begin
+	     r_mem_sched_valid <= n_mem_sched_valid;
+	     r_mem_sched_ld <= n_mem_sched_ld;
+	     r_mem_sched_st <= n_mem_sched_st;
+	     r_mem_sched_old1 <= n_mem_sched_old1;
+	     r_mem_sched_issued <= n_mem_sched_issued;
+	     r_mem_sched_sd_sel <= n_mem_sched_sd_sel;
+	     r_mem_sched_sd_ok <= n_mem_sched_sd_ok;
+	     r_mem_sched_ret <= n_mem_sched_ret;
+	     r_mem_sched_cmt <= n_mem_sched_cmt;
+	     r_mem_sched_ep <= n_mem_sched_ep;
+	     for(integer i = 0; i < N_MEM_SCHED_ENTRIES; i = i + 1)
+	       begin
+		  r_mem_sched_blk[i] <= n_mem_sched_blk[i];
+		  r_mem_sched_blk_st[i] <= n_mem_sched_blk_st[i];
+		  r_mem_sched_ep_snap[i] <= n_mem_sched_ep_snap[i];
+		  r_mem_sched_matrix[i] <= n_mem_sched_matrix[i];
+	       end
+	  end
+     end // always_ff@ (posedge clk)
+
+   always_ff@(posedge clk)
+     begin
+	if(t_pop_mem_uq)
+	  begin
+	     r_mem_sched_uops[t_mem_sched_alloc_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] <= t_mem_uq;
+	  end
+     end // always_ff@ (posedge clk)
+
+   /* store data capture : read at t (store-data PRF port), write the l1d
+    * store buffer at t+1 - also the ROB's store-data-complete (retire gate) */
+   always_ff@(posedge clk)
+     begin
+	r_sd_go <= reset ? 1'b0 : t_sd_go;
+	r_sd_idx <= t_mem_sd_ptr[`LG_MEM_SCHED_ENTRIES-1:0];
+	r_sd_rob <= r_mem_sched_uops[t_mem_sd_ptr[`LG_MEM_SCHED_ENTRIES-1:0]].rob_ptr;
+	r_sd_sts <= (r_mem_sched_uops[t_mem_sd_ptr[`LG_MEM_SCHED_ENTRIES-1:0]].op == STS);
+     end // always_ff@ (posedge clk)
+
+   always_comb
+     begin
+	lsu_sb.live = t_mem_st_live;
+	lsu_sb.epoch = r_mem_sched_ep;
+	lsu_sb.data_ok = r_mem_sched_sd_ok;
+	for(integer j = 0; j < N_MEM_SCHED_ENTRIES; j = j + 1)
+	  begin
+	     for(integer k = 0; k < N_MEM_SCHED_ENTRIES; k = k + 1)
+	       begin
+		  lsu_sb.matrix[j*N_MEM_SCHED_ENTRIES + k] = r_mem_sched_matrix[j][k];
+	       end
+	  end
+	lsu_sb.retired_pending = |(t_mem_st_live & r_mem_sched_ret);
+	lsu_sb.data_valid = r_sd_go;
+	lsu_sb.data_idx = r_sd_idx;
+	/* sts : the store buffer holds memory format - narrow it here
+	 * (alpha_fp.vh fp_sts_map) */
+	lsu_sb.data = r_sd_sts ? {32'd0, fp_sts_map(t_mem_srcB)} : t_mem_srcB;
+     end // always_comb
+
+`ifdef LSU_TRACE
+   always_ff@(negedge clk)
+     begin
+	if(mem_blk_valid)
+	  begin
+	     $display("[LSU] cyc=%0d blk idx=%0d code=%0d rob=%0d st=%b", r_cycle, mem_rsp_lsu_idx, mem_blk_code, mem_rsp_rob_ptr, mem_blk_st);
+	  end
+	if(mem_wake_valid)
+	  begin
+	     $display("[LSU] cyc=%0d wake idx=%0d", r_cycle, mem_rsp_lsu_idx);
+	  end
+	if(t_mem_issue)
+	  begin
+	     $display("[LSU] cyc=%0d %s idx=%0d rob=%0d pc=%x", r_cycle, t_mem_issue_cmt ? "commit" : "issue",
+		      t_mem_sched_select_ptr, t_picked_mem_uop.rob_ptr, t_picked_mem_uop.pc);
+	  end
+	if(mem_st_done_valid)
+	  begin
+	     $display("[LSU] cyc=%0d st_done idx=%0d", r_cycle, mem_st_done_idx);
+	  end
+	if(r_sd_go)
+	  begin
+	     $display("[LSU] cyc=%0d sdata idx=%0d data=%x", r_cycle, r_sd_idx, lsu_sb.data);
+	  end
+	if(r_mem_ready)
+	  begin
+	     $display("[LSU] cyc=%0d agu pc=%x rob=%0d cmt=%b addr=%x bad=%b srcA=%0d fwd(int=%b int2=%b mem=%b) base=%x",
+		      r_cycle, mem_uop.pc, mem_uop.rob_ptr, r_mem_uq_commit, t_mem_tail.addr, t_mem_tail.bad_addr,
+		      mem_uop.srcA, r_fwd_int_mem_srcA, r_fwd_int2_mem_srcA, r_fwd_mem_mem_srcA, t_mem_srcA);
+	  end
+     end // always_ff@ (negedge clk)
+`endif
+
+   uop_t mem_uop;
+   always_ff@(posedge clk)
+     begin
+	/* NOT gated by ds_done : address issues are already held off during a
+	 * flush (t_mem_entry_rdy), and a retired store's commit must keep
+	 * draining through one - dropping it here loses the store (found by the
+	 * checker : stq_u commit issued in the first flush cycle) */
+	r_mem_ready <= reset ? 1'b0 : t_mem_issue;
+	mem_uop <= t_picked_mem_uop;
+	r_mem_uq_lsu_idx <= t_mem_sched_select_ptr[`LG_MEM_SCHED_ENTRIES-1:0];
+	r_mem_uq_lsu_hold <= r_mem_sched_ld[t_mem_sched_select_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] |
+			     r_mem_sched_st[t_mem_sched_select_ptr[`LG_MEM_SCHED_ENTRIES-1:0]];
+	r_mem_uq_commit <= t_mem_issue_cmt;
+	r_mem_uq_color <= r_restart_color;
+	r_mem_uq_older_st <= r_mem_sched_matrix[t_mem_sched_select_ptr[`LG_MEM_SCHED_ENTRIES-1:0]] & t_mem_st_live;
+	r_mem_uq_older_ep <= r_mem_sched_ep;
+     end // always_ff@ (posedge clk)
+`endif // R9999_MEM
    wire [`M_WIDTH-1:0] w_agu_addr_raw;
    mwidth_add agu (.A(t_mem_srcA), .B(mem_uop.rvimm), .Y(w_agu_addr_raw));
    /* hw_ld / hw_st (decode imm[15], quad = imm[14]) take no alignment
@@ -3991,6 +4611,160 @@ module exec(clk,
      end
 `endif
    
+`ifdef R9999_MEM
+   /* AGU stage -> the r9999 mem_req_t.  misaligned accesses are flagged here
+    * (bad_addr) and the l1d answers them as faults; hw_ld / hw_st arrive
+    * already aligned (imm[15]).  cacheability is the l1d's call (PA<43>), so
+    * the hint is always 1.  ldx_l / stx_c are atomic : the l1d admits them
+    * only with its MQ empty */
+   always_comb
+     begin
+	t_mem_tail.op = MEM_LW;
+	t_mem_tail.addr = w_agu_addr;
+	t_mem_tail.rob_ptr = mem_uop.rob_ptr;
+	t_mem_tail.dst_valid = 1'b0;
+	t_mem_tail.dst_ptr = mem_uop.dst;
+	t_mem_tail.is_store = 1'b0;
+	t_mem_tail.is_atomic = 1'b0;
+	t_mem_tail.data = 'd0;
+	t_mem_tail.bad_addr = 1'b0;
+	t_mem_tail.cached = 1'b1;
+	t_mem_tail.pc = mem_uop.pc;
+	t_mem_tail.lsu_hold = r_mem_uq_lsu_hold;
+	t_mem_tail.lsu_idx = r_mem_uq_lsu_idx;
+	t_mem_tail.commit = 1'b0;
+	t_mem_tail.restart_id = r_mem_uq_color;
+	t_mem_tail.sc_ok = 1'b0;
+	t_mem_tail.lsu_older_st = r_mem_uq_older_st;
+	t_mem_tail.lsu_older_ep = r_mem_uq_older_ep;
+`ifdef VERILATOR
+	t_mem_tail.uuid = {32'd0, r_cycle[31:0]};
+`endif
+	case(mem_uop.op)
+	  SB:
+	    begin
+	       t_mem_tail.op = MEM_SB;
+	       t_mem_tail.is_store = 1'b1;
+	    end
+	  SH:
+	    begin
+	       t_mem_tail.op = MEM_SH;
+	       t_mem_tail.is_store = 1'b1;
+	       t_mem_tail.bad_addr = w_agu_addr[0];
+	    end
+	  SW:
+	    begin
+	       t_mem_tail.op = MEM_SW;
+	       t_mem_tail.is_store = 1'b1;
+	       t_mem_tail.bad_addr = (w_agu_addr[1:0] != 2'd0);
+	    end
+	  STS:
+	    begin
+	       /* the data is narrowed to S memory format at capture (lsu_sb) */
+	       t_mem_tail.op = MEM_SW;
+	       t_mem_tail.is_store = 1'b1;
+	       t_mem_tail.bad_addr = (w_agu_addr[1:0] != 2'd0);
+	    end
+	  SD:
+	    begin
+	       t_mem_tail.op = MEM_SD;
+	       t_mem_tail.is_store = 1'b1;
+	       t_mem_tail.bad_addr = (w_agu_addr[2:0] != 3'd0);
+	    end
+	  STQU:
+	    begin
+	       t_mem_tail.op = MEM_SD;
+	       t_mem_tail.is_store = 1'b1;
+	       t_mem_tail.addr = {w_agu_addr[`M_WIDTH-1:3], 3'd0};
+	    end
+	  SCW:
+	    begin
+	       t_mem_tail.op = MEM_SC;
+	       t_mem_tail.is_store = 1'b1;
+	       t_mem_tail.is_atomic = 1'b1;
+	       t_mem_tail.dst_valid = mem_uop.dst_valid;
+	       t_mem_tail.bad_addr = (w_agu_addr[1:0] != 2'd0);
+	    end
+	  SCD:
+	    begin
+	       t_mem_tail.op = MEM_SCD;
+	       t_mem_tail.is_store = 1'b1;
+	       t_mem_tail.is_atomic = 1'b1;
+	       t_mem_tail.dst_valid = mem_uop.dst_valid;
+	       t_mem_tail.bad_addr = (w_agu_addr[2:0] != 3'd0);
+	    end
+	  LRW:
+	    begin
+	       t_mem_tail.op = MEM_LL;
+	       t_mem_tail.is_atomic = 1'b1;
+	       t_mem_tail.dst_valid = mem_uop.dst_valid;
+	       t_mem_tail.bad_addr = (w_agu_addr[1:0] != 2'd0);
+	    end
+	  LRD:
+	    begin
+	       t_mem_tail.op = MEM_LLD;
+	       t_mem_tail.is_atomic = 1'b1;
+	       t_mem_tail.dst_valid = mem_uop.dst_valid;
+	       t_mem_tail.bad_addr = (w_agu_addr[2:0] != 3'd0);
+	    end
+	  LW:
+	    begin
+	       t_mem_tail.op = MEM_LW;
+	       t_mem_tail.dst_valid = mem_uop.dst_valid;
+	       t_mem_tail.bad_addr = (w_agu_addr[1:0] != 2'd0);
+	    end
+	  LDS:
+	    begin
+	       t_mem_tail.op = MEM_LDS;
+	       t_mem_tail.dst_valid = mem_uop.dst_valid;
+	       t_mem_tail.bad_addr = (w_agu_addr[1:0] != 2'd0);
+	    end
+	  LD:
+	    begin
+	       t_mem_tail.op = MEM_LD;
+	       t_mem_tail.dst_valid = mem_uop.dst_valid;
+	       t_mem_tail.bad_addr = (w_agu_addr[2:0] != 3'd0);
+	    end
+	  LDQU:
+	    begin
+	       /* ldq_u : quad load with the low address bits cleared */
+	       t_mem_tail.op = MEM_LD;
+	       t_mem_tail.addr = {w_agu_addr[`M_WIDTH-1:3], 3'd0};
+	       t_mem_tail.dst_valid = mem_uop.dst_valid;
+	    end
+	  LBU:
+	    begin
+	       t_mem_tail.op = MEM_LBU;
+	       t_mem_tail.dst_valid = mem_uop.dst_valid;
+	    end
+	  LHU:
+	    begin
+	       t_mem_tail.op = MEM_LHU;
+	       t_mem_tail.dst_valid = mem_uop.dst_valid;
+	       t_mem_tail.bad_addr = w_agu_addr[0];
+	    end
+	  PREFETCH_R:
+	    begin
+	       t_mem_tail.op = MEM_PREFETCH;
+	    end
+	  default:
+	    begin
+	    end
+	endcase // case (mem_uop.op)
+	if(r_mem_uq_commit)
+	  begin
+	     /* retired plain store drain : the l1d rebuilds it from its store
+	      * buffer (PA, data); non-faulting and cached so admission never
+	      * waits on the ROB head */
+	     t_mem_tail.commit = 1'b1;
+	     t_mem_tail.is_store = 1'b1;
+	     t_mem_tail.dst_valid = 1'b0;
+	     t_mem_tail.bad_addr = 1'b0;
+	     t_mem_tail.cached = 1'b1;
+	     t_mem_tail.addr = 'd0;
+	  end
+     end // always_comb
+`else
    always_comb
      begin
 	t_mem_tail.op = MEM_LW;
@@ -4162,6 +4936,7 @@ module exec(clk,
 	endcase // case (mem_uop.op)
 
      end // always_comb
+`endif // R9999_MEM
 
    
 
@@ -4176,13 +4951,25 @@ module exec(clk,
    always_comb
      begin
 	t_fwd_int_mem_srcA = r_start_int & t_wr_int_prf &&(t_picked_mem_uop.srcA == int_uop.dst);
+`ifdef R9999_MEM
+	t_fwd_int_mem_srcB = r_start_int & t_wr_int_prf &&(t_sd_src == int_uop.dst);
+`else
 	t_fwd_int_mem_srcB = r_start_int & t_wr_int_prf &&(t_mem_dq.src_ptr == int_uop.dst);
+`endif
 
 	t_fwd_int2_mem_srcA = r_start_int2 & t_wr_int_prf2 &&(t_picked_mem_uop.srcA == int_uop2.dst);
+`ifdef R9999_MEM
+	t_fwd_int2_mem_srcB = r_start_int2 & t_wr_int_prf2 &&(t_sd_src == int_uop2.dst);
+`else
 	t_fwd_int2_mem_srcB = r_start_int2 & t_wr_int_prf2 &&(t_mem_dq.src_ptr == int_uop2.dst);
+`endif
 	
 	t_fwd_mem_mem_srcA = mem_rsp_dst_valid & (t_picked_mem_uop.srcA == mem_rsp_dst_ptr);
+`ifdef R9999_MEM
+	t_fwd_mem_mem_srcB = mem_rsp_dst_valid & (t_sd_src == mem_rsp_dst_ptr);
+`else
 	t_fwd_mem_mem_srcB = mem_rsp_dst_valid & (t_mem_dq.src_ptr == mem_rsp_dst_ptr);
+`endif
      end
    
    always_ff@(posedge clk)
@@ -4219,7 +5006,11 @@ module exec(clk,
 	   .rdptr0(t_picked_uop.srcA),
 	   .rdptr1(t_picked_uop.srcB),
 	   .rdptr2(t_picked_mem_uop.srcA),
+`ifdef R9999_MEM
+	   .rdptr3(t_sd_src),
+`else
 	   .rdptr3(t_mem_dq.src_ptr),
+`endif
 	   .rdptr4(t_picked_uop2.srcA),
 	   .rdptr5(t_picked_uop2.srcB),
 	   .wrptr0(t_mul_complete ? w_mul_prf_ptr :

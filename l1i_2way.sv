@@ -480,7 +480,7 @@ endfunction
 
    assign mem_req_valid = r_mem_req_valid;
    assign mem_req_addr = r_mem_req_addr[`PA_WIDTH-1:0];
-   assign mem_req_opcode = MEM_LW;
+   assign mem_req_opcode = 5'(MEM_LW);   /* fills are MEM_LW (4) in both op encodings */
    assign cache_hits = r_cache_hits;
    assign cache_accesses = r_cache_accesses;
 

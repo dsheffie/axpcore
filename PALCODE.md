@@ -217,6 +217,28 @@ on r9999's software-refilled TLB path, so the D side is built once.
   architectural Icache is exact (the SRM decompressor relies on running
   its old copy loop) - revisit for 2f.
 
+**plan 2026-11-29 : step 2e (r9999 memory system back-port).**  donor =
+r9999 main (git show main:l1d.sv / l2.sv / core_l1d_l1i.sv / exec.sv).
+r9999's l1d expects the store queue in exec with retire-time release, so
+the swap is one coupled step : nu_l1d + l2_2way + mmu -> r9999 l1d + l2 +
+the core_l1d_l1i arbiter, and exec's mem scheduler + store-data queue ->
+r9999's age-matrix LSU.  l1i_2way stays (r9999 keeps the L1I out of
+inclusion).  all behind an R9999_MEM knob until it passes.
+- S0 prep on the old path : delete mmu.sv, store byte mask on the memory
+  port, LG_MEM_SCHED_ENTRIES 2 -> 3, the knob
+- S1 port l1d.sv / l2.sv, MIPS parts stripped (LWL/LWR merges, CACHE
+  ops, XPG, big-endian lanes, R4000 TLB); compile only
+- S2 integrate behind the knob (riskiest) : arbiter, LSU swap, core
+  retire/restart hooks, PRESCHK inclusion checker
+- S3 flip the default, delete the old path
+- S4 colour-based restart, L1I-only IMB
+- S5 uncached at PA<43> (PA_WIDTH 32 -> 44, harness device stub)
+- then the DTB on r9999's dtlb attach point (l1d.sv ~2598)
+decisions (dsheffie 11-29) : LL/SC = 21264 exact (64-byte lock block,
+cleared on trap delivery except DTBM / ITB_MISS); the L2's I-fill probe
+of dirty L1D lines (w_ifill_pd) is OFF behind a knob - the 21264 Icache
+is not coherent with stores and the SRM decompressor relies on it.
+
 ### phase 3 - FPGA platform + Linux on silicon
 - SoC shell for the ES40 devices (as henry : PL device models where
   timing needs them, ARM-side otherwise), console over the ARM, disk

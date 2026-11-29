@@ -715,41 +715,24 @@ module
 	    
       
    
-   mmu mmu0(
-	    .clk(clk),
-	    .reset(reset),
-	    .clear_tlb(w_clear_tlb),
-	    .page_table_root(w_page_table_root), 
-	    .l1i_req(w_l1i_page_walk_req_valid), 
-	    .l1i_va(w_l1i_page_walk_req_va), 
-	    .l1d_req(w_l1d_page_walk_req_valid),
-	    .l1d_st(1'b0), 
-	    .l1d_va(w_l1d_page_walk_req_va),
-	    .mem_req_valid(w_mmu_req_valid), 
-	    .mem_req_addr(w_mmu_req_addr),
-	    .mem_req_data(w_mmu_req_data),
-	    .mem_req_store(w_mmu_req_store),
-	    .mem_rsp_valid(w_mmu_rsp_valid),
-	    .mem_rsp_data(w_mmu_rsp_data),
-	    .mem_rsp_cacheline(w_mmu_rsp_cacheline),
-	    .page_walk_rsp(page_walk_rsp),
-	    
-	    .l1d_rsp_valid(w_l1d_rsp_valid),
-	    .l1i_rsp_valid(w_l1i_rsp_valid),
-	    .l1i_gnt(w_mmu_gnt_l1i),
-	    .l1d_gnt(w_mmu_gnt_l1d),
-
-	    .core_mark_dirty_valid(w_core_mark_dirty_valid),
-	    .core_mark_dirty_addr(w_core_mark_dirty_addr),
-	    .core_mark_dirty_rsp_valid(w_core_mark_dirty_rsp_valid),
-	    
-	    .mem_mark_valid(w_mem_mark_valid),
-	    .mem_mark_accessed(w_mem_mark_accessed),
-	    .mem_mark_dirty(w_mem_mark_dirty),
-	    .mem_mark_addr(w_mem_mark_addr),
-	    .mem_mark_rsp_valid(w_mem_mark_rsp_valid),
-	    .mmu_state(mmu_state)
-	    );
+   /* no page walker : the 21264 TBs are refilled by PALcode (ev6_ixlate
+    * on the I side; nu_l1d never pages - paging_active is always 0).
+    * the old mmu.sv outputs are constant */
+   assign w_mmu_req_valid = 1'b0;
+   assign w_mmu_req_store = 1'b0;
+   assign w_mmu_req_addr = 'd0;
+   assign w_mmu_req_data = 64'd0;
+   assign page_walk_rsp = '0;
+   assign w_l1d_rsp_valid = 1'b0;
+   assign w_l1i_rsp_valid = 1'b0;
+   assign w_mmu_gnt_l1i = 1'b0;
+   assign w_mmu_gnt_l1d = 1'b0;
+   assign w_core_mark_dirty_rsp_valid = 1'b0;
+   assign w_mem_mark_valid = 1'b0;
+   assign w_mem_mark_accessed = 1'b0;
+   assign w_mem_mark_dirty = 1'b0;
+   assign w_mem_mark_addr = 64'd0;
+   assign mmu_state = 4'd0;
    
    
  `ifdef PERFECT_L1_CACHES

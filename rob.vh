@@ -91,6 +91,7 @@ typedef struct packed {
 `endif
 } insn_fetch_t;
 
+`ifndef R9999_MEM
 typedef struct packed {
    logic [`M_WIDTH-1:0] addr;
    logic 	is_store;
@@ -118,6 +119,7 @@ typedef struct packed {
 `endif
    logic [3:0] 		    restart_id;   
 } mem_req_t;
+`endif // !R9999_MEM
 
 typedef struct packed {
    logic       uncachable;
@@ -146,6 +148,7 @@ typedef struct packed {
 `endif      
 } mem_data_t;
 
+`ifndef R9999_MEM
 typedef struct packed {
    logic [`M_WIDTH-1:0]	data;
    logic [`M_WIDTH-1:0]	addr;
@@ -156,6 +159,97 @@ typedef struct packed {
    logic		       has_cause;
    logic		       mark_page_dirty;
 } mem_rsp_t;
+`else
+/* ---- R9999_MEM: the l1d.sv / l2.sv (r9999 memory system) interface types ---- */
+
+/* LSU block codes: why a simple load could not complete on its port-2 pass.
+ * It parks in its LSU entry until its wake condition, then re-issues.
+ *   bit 2 clear: cache-owned -- the MQ entry fetches the line / waits out the
+ *                store, then the l1d sends a wakeup with the lsu_idx.
+ *   bit 2 set:   LSU-owned -- an older store still in the LSU overlaps the load
+ *                (blk_st = which ones); the LSU wakes it itself. */
+typedef enum logic [2:0] {
+   BLK_NONE = 3'd0,
+   BLK_MISS = 3'd1,         /* tag miss: the miss queue reloads the line */
+   BLK_ST_CONFLICT = 3'd2,  /* same set + byte overlap with a store in the l1d MQ */
+   BLK_SB_CONFLICT = 3'd4,  /* overlaps older LSU store(s), cannot forward: wait for them to drain */
+   BLK_SB_DATA = 3'd5,      /* would forward, but the youngest overlapping store has no data yet */
+   BLK_UNCACHEABLE = 3'd6   /* uncached (PA<43>) and not yet non-speculative:
+			     * re-issue once at the ROB head */
+} blk_code_t;
+
+/* exec LSU -> l1d store-buffer view.  The LSU owns the stores (allocation, age,
+ * retirement, drain); the l1d holds each store's translated PA / mask / data at
+ * its LSU slot, where a load's PA is known, and compares loads against it. */
+typedef struct packed {
+   logic [(1<<`LG_MEM_SCHED_ENTRIES)-1:0] live;     /* slot holds a plain store */
+   logic [(1<<`LG_MEM_SCHED_ENTRIES)-1:0] epoch;    /* toggles at each slot allocation */
+   logic [(1<<`LG_MEM_SCHED_ENTRIES)-1:0] data_ok;  /* store data has landed in the l1d */
+   /* matrix[j*N+k] = slot k is older than slot j (the LSU age matrix) */
+   logic [(1<<(2*`LG_MEM_SCHED_ENTRIES))-1:0] matrix;
+   logic 				   retired_pending; /* a retired store has not drained */
+   logic 				   data_valid;      /* store data write */
+   logic [`LG_MEM_SCHED_ENTRIES-1:0] 	   data_idx;
+   logic [63:0] 			   data;
+} lsu_sb_t;
+
+typedef struct packed {
+   logic [(`M_WIDTH-1):0] addr;   /* VA (the l1d translates it) */
+   logic 	is_store;
+   logic	is_atomic;   /* ldx_l / stx_c: admitted only with the l1d MQ empty */
+   mem_op_t op;
+   logic 	bad_addr;    /* misaligned (exec's alignment check) */
+   /* exec-side cacheability hint: 1 unless exec already knows the op is uncached.
+    * The l1d ANDs in the translated PA's alpha_pa_cached (PA<43>); the hint only
+    * matters for the admission-time ROB-head gate of non-lsu_hold ops */
+   logic	cached;
+   logic [`LG_ROB_ENTRIES-1:0] rob_ptr;
+   logic [`LG_PRF_ENTRIES-1:0] dst_ptr;
+   logic 		       dst_valid;
+   logic [(`M_WIDTH-1):0]      data;
+   logic [(`M_WIDTH-1):0]      pc;
+   /* simple load (LBU/LHU/LW/LD/LDS/LL/LLD) or plain store: its LSU entry stays
+    * until the data returns / it commits, so the l1d may block it instead of
+    * replaying it */
+   logic 		       lsu_hold;
+   logic [`LG_MEM_SCHED_ENTRIES-1:0] lsu_idx;
+   /* plain store drain: write the store held at lsu_idx (PA/data from the l1d
+    * store buffer); the store has retired, so rob_ptr is stale -- never use it */
+   logic 		       commit;
+   /* restart color (rv64core restart_id, 1 bit): flips at every restart; a
+    * request/response of the other color belongs to a flushed era and is dropped
+    * (commits are never dead and are exempt) */
+   logic 		       restart_id;
+   /* stx_c commit: the lock flag held at its address pass (write only if set) */
+   logic 		       sc_ok;
+   /* load: plain stores older than it at issue, with their slot epochs */
+   logic [(1<<`LG_MEM_SCHED_ENTRIES)-1:0] lsu_older_st;
+   logic [(1<<`LG_MEM_SCHED_ENTRIES)-1:0] lsu_older_ep;
+`ifdef VERILATOR
+   logic [(`M_WIDTH-1):0]      uuid;
+`endif
+} mem_req_t;
+
+typedef struct packed {
+   logic [(`M_WIDTH-1):0] data;   /* load data / stx_c status / the faulting VA */
+   logic [`LG_ROB_ENTRIES-1:0] rob_ptr;
+   logic [`LG_PRF_ENTRIES-1:0] dst_ptr;
+   logic 		       dst_valid;
+   logic 		       bad_addr;   /* misaligned access (echo of mem_req_t.bad_addr) */
+   /* DTB faults, in priority order -- PLACEHOLDERS, constant 0 until the 21264 DTB
+    * stage replaces the identity translation in l1d.sv and drives them */
+   logic 		       dtb_miss;   /* no DTB entry: DTBM_SINGLE / DTBM_DOUBLE */
+   logic 		       acv;        /* access violation (protection / KSEG / VA sign) */
+   logic 		       fo_r;       /* fault-on-read  (load) */
+   logic 		       fo_w;       /* fault-on-write (store) */
+   logic 		       mchk;       /* uncached load answered with a bus error -> machine check */
+   logic 		       lsu_hold;   /* echo of mem_req_t.lsu_hold */
+   logic [`LG_MEM_SCHED_ENTRIES-1:0] lsu_idx;
+   blk_code_t		       blk;        /* valid with core_mem_blk_valid */
+   logic [(1<<`LG_MEM_SCHED_ENTRIES)-1:0] blk_st;  /* BLK_SB_*: the overlapping store slots */
+   logic 		       restart_id; /* echo of the request's color */
+} mem_rsp_t;
+`endif // R9999_MEM
 
 typedef struct packed {
    logic       valid;

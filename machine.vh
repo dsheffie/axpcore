@@ -124,6 +124,81 @@
 
 `define MTIMECMP_ADDR (64'h40004000)
 
+/* R9999_MEM: r9999's memory system (l1d.sv, l2.sv: store buffer, LSU block/wake,
+ * inclusive colour-tracking L2 with L1D probes).  Stage S1 only makes the two
+ * modules elaborate standalone; nothing instantiates them yet, and the existing
+ * nu_l1d / l2_2way build is untouched while this stays undefined. */
+//`define R9999_MEM 1
+
+`ifdef R9999_MEM
+/* the L1D -> core response is registered (rv64core and r9999 both do this:
+ * the response feeds the PRF write port and the load-data forward, which must
+ * agree; a combinational path here is a timing hazard) */
+`define REG_L1D_RSP 1
+
+/* L1D_STATE_PROFILE (l1d.sv, sim instrumentation, off): per-state cycle
+ * occupancy of the L1D FSM, dumped every L1D_PROFILE_PERIOD cycles */
+//`define L1D_STATE_PROFILE 1
+`ifndef L1D_PROFILE_PERIOD
+ `define L1D_PROFILE_PERIOD 100000000
+`endif
+
+/* L1D set colour bits: the index bits above the page offset; the inclusive L2
+ * records the colour each line lives at (pidx).  1 when the L1D fits in a page. */
+`define L1D_N_COLOUR (((`LG_L1D_CL_LEN + `LG_L1D_NUM_SETS) > `LG_PG_SZ) ? (`LG_L1D_CL_LEN + `LG_L1D_NUM_SETS - `LG_PG_SZ) : 1)
+
+/* L2 associativity for l2.sv (one-hot way select, NRU replacement);
+ * LG_L2_NUM_SETS is the sets per way */
+`ifndef L2_WAYS
+ `define L2_WAYS 1
+`endif
+
+/* L2_IFILL_PROBE: on an L1I fill of a line the L1D may hold, probe it out of the
+ * L1D first so the L1I sees dirty data.  OFF: the 21264 Icache is not coherent
+ * with stores -- software (IMB / PALcode) makes code visible -- so the L2 serves
+ * the L1I its own copy, exactly as a 21264 Bcache would. */
+//`define L2_IFILL_PROBE 1
+
+/* r9999's 6-bit memory op.  The numeric codes the L2 compares on are r9999's and
+ * MUST NOT move: MEM_LW (4) = line fill / uncached load, MEM_SW (7) = writeback /
+ * uncached store, MEM_INVL (24), MEM_WB (26), MEM_SNOOP_INVL (30), MEM_PGDROP (31).
+ * MIPS-only codes are gone (LB/LH/LWU: Alpha has only zero-extending byte/word
+ * loads; LWL/LWR/SWL/SWR/LDL/LDR/SDL/SDR: LDQ_U/STQ_U are aligned LD/SD; TLBP;
+ * MOV; the CACHE-instruction and R10000 block ops); their codes stay unused.
+ * MEM_LDS and MEM_PREFETCH keep the codes they had in the 5-bit axpcore enum. */
+typedef enum logic [5:0] {
+   MEM_LBU  = 6'd1,    /* ldbu */
+   MEM_LDS  = 6'd2,    /* lds: 32-bit load, S memory format expanded to register format (fp_lds_map) */
+   MEM_LHU  = 6'd3,    /* ldwu */
+   MEM_LW   = 6'd4,    /* ldl (sign-extended); L2: line fill / uncached load */
+   MEM_SB   = 6'd5,    /* stb */
+   MEM_SH   = 6'd6,    /* stw */
+   MEM_SW   = 6'd7,    /* stl, sts (exec narrows to S format); L2: writeback / uncached store */
+   MEM_SC   = 6'd12,   /* stl_c */
+   MEM_LD   = 6'd14,   /* ldq, ldq_u (exec clears addr[2:0]), ldt */
+   MEM_SD   = 6'd15,   /* stq, stq_u, stt */
+   MEM_PREFETCH = 6'd16, /* load to r31/f31: answered with no register write, never faults */
+   MEM_LL   = 6'd21,   /* ldl_l */
+   MEM_LLD  = 6'd22,   /* ldq_l */
+   MEM_SCD  = 6'd23,   /* stq_c */
+   MEM_INVL = 6'd24,   /* L2 line invalidate (flush_cl inval); a dirty L2 line (or a dirty
+                        * other-colour L1D copy found by the alias probe) is written back first */
+   MEM_WB   = 6'd26,   /* writeback-through (flush_cl of a dirty line): L2 hit -> line to DRAM +
+                        * invalidate; L2 miss -> the carried data straight to DRAM */
+   MEM_SNOOP_INVL = 6'd30, /* DMA-coherence snoop (L2 internal: never from an L1) */
+   MEM_PGDROP = 6'd31  /* L2: drop the line WITHOUT writeback and ack.  The L1D no longer
+                        * issues it (r9999's XPG page walk is gone); the L2 keeps the handler */
+} mem_op_t;
+
+/* Alpha cacheability is one fixed PA bit: PA<43> set = I/O space = uncached.
+ * Never a range compare.  With PA_WIDTH <= 43 the bit does not exist and every
+ * access is cached. */
+function automatic logic alpha_pa_cached(input logic [`PA_WIDTH-1:0] pa);
+   logic [63:0] t_pa;
+   t_pa = 64'(pa);
+   return !t_pa[43];
+endfunction
+`else
 typedef enum logic [4:0] {
    MEM_LBU = 'd1,
    MEM_LDS = 'd2,   /* alpha lds : 32-bit load, S memory format expanded to fp register format */
@@ -139,5 +214,6 @@ typedef enum logic [4:0] {
    MEM_SD  = 'd13,
    MEM_PREFETCH = 'd16			  			  
 } mem_op_t;
+`endif // R9999_MEM
 
 `endif

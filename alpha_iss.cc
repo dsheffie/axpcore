@@ -314,6 +314,10 @@ static bool boot_srm(alpha_state_t *s, const char *fn, uint32_t mem_bits) {
   s->ipr[EV6_M_CTL] = 1UL << 4;    /* SMC = 1 */
   s->ipr[EV6_PCTX] = 1UL << 2;     /* FPE */
   s->shadow_active = true;         /* palmode && SDE1; both r22s = cpu 0 */
+  /* the state is zeroed with memset, so size the TBs here (21264 : 128) */
+  for(ev6_tb_t *t : {&s->itb, &s->dtb[0], &s->dtb[1]}) {
+    t->N = ev6_tb_t::N_HW;
+  }
   /* the SROM's data mapping : VA 0 -> PA 0, GH 3 (4 MB), all modes RW */
   s->dtb[0].fill(0, 0xff61, 0, false);
   s->dtb[1].fill(0, 0xff61, 0, false);
@@ -344,6 +348,13 @@ static uint64_t g_matched = 0;
 static uint64_t g_events = 0;
 static uint64_t g_hist[16];
 static uint32_t g_hist_ins[16];
+/* TB-miss excursion state (see golden_fetch_hook) */
+static bool g_iss_excursion = false;
+static uint64_t g_excursion_pc = 0;
+static uint64_t g_excursion_len = 0;
+static bool g_excursion_replay = false;   /* resume re-executes an already-matched insn */
+static uint64_t g_excursions_iss = 0, g_excursions_golden = 0;
+static const uint64_t EXCURSION_LIMIT = 20000;
 
 static const uint64_t GOLDEN_EVENT = ~0UL;
 enum { GOLDEN_EV_TICK = 1, GOLDEN_EV_EIR = 2 };
@@ -378,8 +389,8 @@ static golden_rec_t golden_pop() {
 }
 
 [[noreturn]] static void golden_fail(alpha_state_t *s, uint32_t ins, const char *why) {
-  fprintf(stderr, "\nalpha_iss[golden]: MISMATCH (%s) after %lu matched records (%lu events), icnt %lu\n",
-	  why, g_matched, g_events, s->icnt);
+  fprintf(stderr, "\nalpha_iss[golden]: MISMATCH (%s) after %lu matched records (%lu events, TB-miss excursions iss %lu golden %lu), icnt %lu\n",
+	  why, g_matched, g_events, g_excursions_iss, g_excursions_golden, s->icnt);
   fprintf(stderr, "  iss    pc %lx ins %08x hash %016lx\n",
 	  s->pc | (s->palmode ? 1 : 0), ins, gpr_hash(s));
   fprintf(stderr, "  golden pc %lx ins %08x hash %016lx aux %lx\n",
@@ -430,7 +441,77 @@ static void golden_pre_hook(alpha_state_t *s) {
   }
 }
 
+/* TB-miss excursions.  the 21264's TBs are 128 entries round-robin, ES40-Emu's
+ * 1024 with replace-on-match, so either side can take a miss the other does
+ * not.  the PAL fill flow leaves no visible state (shadow registers, PAL
+ * scratch, TB), so comparison skips it : until the ISS's hw_ret reaches the
+ * faulting pc again, or the golden's records do. */
+
+static bool is_tb_miss_vector(const alpha_state_t *s, uint64_t pc_pal) {
+  uint64_t base = (s->ipr[EV6_PAL_BASE] & EV6_PAL_BASE_MASK) | 1;
+  return (pc_pal == (base | PAL_DTBM_SINGLE)) || (pc_pal == (base | PAL_ITB_MISS)) ||
+    (pc_pal == (base | PAL_DTBM_DOUBLE_3)) || (pc_pal == (base | PAL_DTBM_DOUBLE_4));
+}
+
 static void golden_fetch_hook(alpha_state_t *s, uint32_t ins) {
+  uint64_t mypc = s->pc | (s->palmode ? 1 : 0);
+  if(g_iss_excursion) {
+    if(mypc != g_excursion_pc) {
+      if(++g_excursion_len > EXCURSION_LIMIT) {
+	golden_fail(s, ins, "ISS TB-miss excursion never returned");
+      }
+      return;
+    }
+    g_iss_excursion = false;
+    if(g_excursion_replay) {
+      /* a D-stream miss : the faulting instruction was matched when it was
+       * first fetched, and the golden executed it once.  its golden result
+       * is still the next instruction record's aux */
+      golden_fill(64);
+      for(int i = 0; i < g_qn; i++) {
+	if(g_q[i].pc != GOLDEN_EVENT) {
+	  s->trace_result = g_q[i].aux;
+	  break;
+	}
+      }
+      return;
+    }
+  }
+  golden_fill(1);
+  if((g_qn > 0) && (g_q[0].pc != GOLDEN_EVENT) && (g_q[0].pc != mypc)) {
+    if(is_tb_miss_vector(s, mypc) && !is_tb_miss_vector(s, g_q[0].pc)) {
+      /* ours : wait for the return to EXC_ADDR */
+      g_iss_excursion = true;
+      g_excursion_pc = s->ipr[EV6_EXC_ADDR];
+      /* ITB_MISS faults before the fetch hook; the D-stream vectors after it */
+      g_excursion_replay = mypc != ((s->ipr[EV6_PAL_BASE] & EV6_PAL_BASE_MASK) | PAL_ITB_MISS | 1);
+      g_excursion_len = 0;
+      g_excursions_iss++;
+      return;
+    }
+    if(is_tb_miss_vector(s, g_q[0].pc)) {
+      /* the golden's : drop its records until it is back at our pc */
+      uint64_t n = 0;
+      for(;;) {
+	golden_fill(1);
+	if(g_qn == 0) {
+	  break;
+	}
+	if(g_q[0].pc == GOLDEN_EVENT) {
+	  golden_pre_hook(s);
+	  continue;
+	}
+	if(g_q[0].pc == mypc) {
+	  break;
+	}
+	golden_pop();
+	if(++n > EXCURSION_LIMIT) {
+	  golden_fail(s, ins, "golden TB-miss excursion never returned");
+	}
+      }
+      g_excursions_golden++;
+    }
+  }
   golden_fill(1);
   if(g_qn == 0) {
     fprintf(stderr, "alpha_iss[golden]: trace ended after %lu matched records\n", g_matched);
@@ -442,11 +523,11 @@ static void golden_fetch_hook(alpha_state_t *s, uint32_t ins) {
   g_cur = golden_pop();
   /* rpcc gets the golden value : the next instruction record's aux is
    * this instruction's Ra as it left it */
-  s->cc_trace_value = 0;
+  s->trace_result = 0;
   golden_fill(64);
   for(int i = 0; i < g_qn; i++) {
     if(g_q[i].pc != GOLDEN_EVENT) {
-      s->cc_trace_value = g_q[i].aux;
+      s->trace_result = g_q[i].aux;
       break;
     }
   }
@@ -469,6 +550,7 @@ int main(int argc, char *argv[]) {
   namespace po = boost::program_options;
   std::string binary, palimage, kernel, initrd, srm, golden;
   uint32_t mem_bits = 28;
+  bool es40_tb = false;
   uint64_t maxicnt = ~0UL;
   bool dump_icnt = false;
   try {
@@ -482,6 +564,7 @@ int main(int argc, char *argv[]) {
       ("srm", po::value<std::string>(&srm), "ES40 SRM ROM (cl67srmrom.exe) : board-mode boot")
       ("membits", po::value<uint32_t>(&mem_bits)->default_value(28), "board RAM = 2^membits bytes")
       ("golden", po::value<std::string>(&golden), "ES40-Emu golden trace (file or fifo) to lockstep against")
+      ("es40-tb", po::bool_switch(&es40_tb), "TBs as ES40-Emu models them (1024 entries, replace on match, one DTB) instead of the 21264's 128-entry round-robin : keeps TB misses in lockstep")
       ("maxicnt,m", po::value<uint64_t>(&maxicnt)->default_value(~0UL), "maximum icnt")
       ("icnt,i", po::value<bool>(&dump_icnt)->default_value(false), "report icnt at exit");
     po::variables_map vm;
@@ -513,6 +596,13 @@ int main(int argc, char *argv[]) {
     if(!boot_srm(s, srm.c_str(), mem_bits)) {
       return -1;
     }
+    if(es40_tb) {
+      for(ev6_tb_t *t : {&s->itb, &s->dtb[0], &s->dtb[1]}) {
+	t->N = ev6_tb_t::N_MAX;
+	t->replace_match = true;
+      }
+      s->dtb_unified = true;
+    }
     if(!golden.empty()) {
       g_golden = fopen(golden.c_str(), "rb");
       if(g_golden == nullptr) {
@@ -522,7 +612,7 @@ int main(int argc, char *argv[]) {
       g_board->irq_slaved = true;
       s->pre_hook = golden_pre_hook;
       s->fetch_hook = golden_fetch_hook;
-      s->cc_from_trace = true;
+      s->from_trace = true;
     }
   }
   else if(!kernel.empty()) {

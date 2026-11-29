@@ -52,7 +52,175 @@ struct es40_board_t : public board_t {
    * mailbox.  ES40-Emu CDPR, contents included (SRM reads them) */
   uint8_t dpr[16384];
 
+  /* ALi M1543C built-in super I/O (datasheet 4.4.1) : config key
+   * <0x51,0x23> to CONFIG PORT 0x370 enters configuration mode, 0xBB
+   * leaves it; INDEX 0x370 / DATA 0x371 then reach the chip-level
+   * registers and the selected logical device's bank */
+  struct {
+    int key_pos;          /* config key progress */
+    bool config_mode;
+    uint8_t index;
+    uint8_t chip[0x30];   /* chip-level registers 0x00-0x2f */
+    uint8_t ldn[8][256];  /* per logical device, 0x30-0xff */
+  } sio;
+
+  /* 16550-compatible UARTs at 0x3f8 (COM1, IRQ4) and 0x2f8 (COM2, IRQ3),
+   * idealized like ES40-Emu's : transmit completes at once (THRE stays
+   * set, a THRE interrupt re-arms per character), modem inputs CTS+DSR.
+   * COM1 transmit goes to stdout. */
+  struct uart_t {
+    uint8_t rbr, dll, dlm, ier, iir, fcr, lcr, mcr, msr, scr;
+    bool thre_pending;
+    uint8_t rx[64];
+    int rx_rd, rx_wr;
+    int irq;
+    bool irq_level;
+  } uart[2];
+
+  /* time-of-year clock : M1543C built-in MC146818-compatible RTC at
+   * 0x70/0x71 (bank 0, 128 bytes) and 0x72/0x73 (bank 1).  standalone it
+   * runs on retired instructions at 500 MHz from the fixed boot time
+   * 2026-01-01 00:00:00 UTC; in lockstep data reads come from the trace */
+  struct {
+    uint8_t idx;        /* last port 0x70 write (bit 7 = NMI mask) */
+    uint8_t idx2;       /* last port 0x72 write */
+    uint8_t ram[256];   /* registers 0x00-0x0d, NVRAM, bank 1 at 0x80 */
+    uint64_t pf_count;  /* periodic flags already raised */
+    uint64_t sec_count; /* update cycles already done */
+    uint64_t base_sec;  /* time of day at icnt 0 (unix seconds) */
+  } rtc;
+
+  /* boot flash : AMD Am29F016 (2MB, 64KB sectors; mfr 0x01, device
+   * 0xAD), one byte per 64-byte stride at 801.0000.0000; the upper
+   * TIGbus lane (address bit 2) is not connected.  JEDEC command set :
+   * AA/55 unlock, then 90 autoselect, A0 program, 80/AA/55/10 chip or
+   * 30 sector erase, F0/FF reset.  operations complete at once; after an
+   * erase the next two reads return status 0x80 (DQ7 = done) */
+  enum { FL_READ, FL_STEP1, FL_STEP2, FL_AUTOSEL, FL_PROGRAM, FL_ERASE3, FL_ERASE4, FL_ERASE5,
+	 FL_CONFIRM0, FL_CONFIRM1 };
+  struct {
+    int mode;
+    uint8_t mem[2 << 20];
+  } flash;
+
+  /* PCI configuration space, hose 0 type 0 at 801.fe00.0000 + dev<<11 |
+   * fn<<8 | reg (Tsunami HRM 10.1.3).  byte-granular write masks; BAR
+   * sizing falls out of them.  populated : dev 7 ALi M1543C ISA bridge,
+   * dev 15 ALi M5229 IDE.  others master-abort (all ones). */
+  struct pci_fn_t {
+    bool present;
+    uint8_t cfg[256];
+    uint8_t mask[256];
+  } pci[32];
+
+  /* 8259A pair (master 0x20/0x21, slave 0xa0/0xa1 on master IR2) +
+   * M1543C ELCR (0x4d0/0x4d1).  the master's INT is Tsunami DRIR<55>;
+   * the vector is fetched by the PCI interrupt-acknowledge read at
+   * 801.f800.0000 */
+  struct pic_t {
+    uint8_t irr, isr, imr;
+    uint8_t lines;      /* input levels */
+    uint8_t elcr;       /* 1 = level triggered */
+    uint8_t icw2;       /* vector base */
+    uint8_t icw3, icw4;
+    int init_step;      /* 0 = operational, else next ICW expected */
+    bool icw4_needed, single;
+    bool read_isr;      /* OCW3 RR/RIS */
+    bool poll;
+    bool aeoi;
+  } pic[2];
+
+  /* 8254 PIT, 1.193182 MHz from board time; counter 0 -> IRQ0, counter
+   * 2 gated by port 61<0>, OUT2 -> port 61<5> */
+  struct pit_ctr_t {
+    uint8_t mode;       /* control word bits */
+    uint8_t rw;         /* 1 lsb, 2 msb, 3 lsb then msb */
+    uint32_t reload;    /* programmed count (0 = 65536) */
+    uint64_t start_ns;  /* when counting started */
+    bool counting;
+    bool write_msb_next, read_msb_next;
+    bool latched;
+    uint16_t latch;
+    bool status_latched;
+    uint8_t status;
+    uint8_t lsb_tmp;
+  } pit[3];
+  uint8_t port61;
+  uint8_t port80;
+  uint8_t pic_cfg_index;   /* M1543C PIC control index (port 0x22) */
+
+  /* 8237A pair : register file only (no ISA DMA masters are modelled) */
+  struct {
+    uint8_t reg[2][16];
+    bool ff[2];         /* byte pointer flip-flop */
+    uint16_t addr[8], count[8];
+    uint8_t page[16];   /* 0x80-0x8f */
+    uint8_t mask[2];
+  } dma;
+
+  /* 8042 keyboard controller (0x60 data, 0x64 status/command) */
+  struct {
+    uint8_t status;
+    uint8_t ccb;        /* controller command byte */
+    uint8_t outq[16];
+    int out_rd, out_wr;
+    uint8_t pending_cmd;   /* controller command waiting for a 0x60 data byte */
+    uint8_t dev_cmd;       /* keyboard command waiting for its argument */
+  } kbc;
+
+  /* M5229 IDE, compatibility ports (primary 1f0-1f7 / 3f6-3f7, secondary
+   * 170-177 / 376-377).  no drives yet : the command block floats high;
+   * alternate status and the 3x7 drive-address port read as the reference
+   * presents an empty channel (0, and the inverted select/head bits with
+   * head 0xff after reset) */
+  struct ide_chan_t {
+    uint8_t selected;
+    uint8_t head;
+    bool srst;
+    bool nien;
+  } ide[2];
+
   es40_board_t(alpha_state_t *s, uint32_t mem_bits);
+  uint64_t ide_read(int ch, uint32_t off, int bytes, bool ctl);
+  void ide_write(int ch, uint32_t off, uint64_t v, int bytes, bool ctl);
+  void pic_reset();
+  void pic_update();
+  int pic_highest(int n) const;
+  uint8_t pic_iack();
+  uint8_t pic_read(int n, uint32_t off);
+  void pic_write(int n, uint32_t off, uint8_t v);
+  void pit_reset();
+  uint32_t pit_count(int n) const;
+  bool pit_out(int n) const;
+  uint8_t pit_read(int n);
+  void pit_write(uint32_t port, uint8_t v);
+  void dma_reset();
+  uint8_t dma_read(uint32_t port);
+  void dma_write(uint32_t port, uint8_t v);
+  void kbc_reset();
+  void kbc_push(uint8_t v);
+  uint8_t kbc_read(uint32_t port);
+  void kbc_write(uint32_t port, uint8_t v);
+  void pci_reset();
+  uint64_t pci_cfg_read(int hose, uint32_t a, int bytes);
+  void pci_cfg_write(int hose, uint32_t a, uint64_t v, int bytes);
+  uint8_t flash_read(uint64_t off);
+  void flash_write(uint64_t off, uint8_t v);
+  uint64_t now_ns() const;
+  void rtc_reset();
+  void rtc_tick();
+  uint8_t rtc_read(uint32_t port);
+  void rtc_write(uint32_t port, uint8_t v);
+  void uart_reset(uart_t &u, int irq);
+  bool uart_irq_pending(uart_t &u);
+  uint8_t uart_read(int n, uint32_t off);
+  void uart_write(int n, uint32_t off, uint8_t v);
+  void isa_irq(int irq, bool level);
+  void sio_reset();
+  uint8_t sio_read(uint32_t port);
+  void sio_write(uint32_t port, uint8_t v);
+  uint64_t isa_read(uint32_t port, int bytes);
+  void isa_write(uint32_t port, uint64_t v, int bytes);
   void dpr_init();
   void dpr_write(uint32_t a, uint8_t v);
   void cpu_irq(int line, bool level);

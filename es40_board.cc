@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 
 es40_board_t::es40_board_t(alpha_state_t *s_, uint32_t mem_bits_) : s(s_), mem_bits(mem_bits_) {
   /* Tsunami::reset_chipset */
@@ -38,6 +39,23 @@ es40_board_t::es40_board_t(alpha_state_t *s_, uint32_t mem_bits_) : s(s_), mem_b
     tig.ipcr[i] = 0;
   }
   dpr_init();
+  sio_reset();
+  uart_reset(uart[0], 4);
+  uart_reset(uart[1], 3);
+  rtc_reset();
+  flash.mode = FL_READ;
+  memset(flash.mem, 0xff, sizeof(flash.mem));
+  pci_reset();
+  pic_reset();
+  pit_reset();
+  dma_reset();
+  kbc_reset();
+  for(int i = 0; i < 2; i++) {
+    ide[i].selected = 0;
+    ide[i].head = 0xff;
+    ide[i].srst = false;
+    ide[i].nien = false;
+  }
 }
 
 /* SPD image for one registered-ECC PC100 SDRAM DIMM : the contents
@@ -211,6 +229,1205 @@ void es40_board_t::dpr_write(uint32_t a, uint8_t v) {
       break;
     default:
       break;
+    }
+}
+
+/* ---- ALi M1543C super I/O (datasheet 4.4.1, Table 4-4-2) ---- */
+void es40_board_t::sio_reset() {
+  sio.key_pos = 0;
+  sio.config_mode = false;
+  sio.index = 0;
+  memset(sio.chip, 0, sizeof(sio.chip));
+  memset(sio.ldn, 0, sizeof(sio.ldn));
+  sio.chip[0x20] = 0x43;  /* ALi device identification (RO) */
+  sio.chip[0x21] = 0x15;
+  sio.chip[0x2d] = 0x20;
+  sio.chip[0x2e] = 0x20;
+  /* hard-reset defaults per logical device */
+  uint8_t *fdc = sio.ldn[0];
+  fdc[0x60] = 0x03; fdc[0x61] = 0xf0; fdc[0x70] = 0x06; fdc[0x74] = 0x02;
+  fdc[0xf0] = 0x08; fdc[0xf1] = 0x00; fdc[0xf2] = 0xff; fdc[0xf4] = 0x00;
+  uint8_t *lpt = sio.ldn[3];
+  lpt[0x60] = 0x03; lpt[0x61] = 0x78; lpt[0x70] = 0x05; lpt[0x74] = 0x04;
+  lpt[0xf0] = 0x0c; lpt[0xf1] = 0x05;
+  uint8_t *u1 = sio.ldn[4];
+  u1[0x60] = 0x03; u1[0x61] = 0xf8; u1[0x70] = 0x04;
+  u1[0xf0] = 0x00; u1[0xf1] = 0x02; u1[0xf2] = 0x0c;
+  uint8_t *u2 = sio.ldn[5];
+  u2[0x60] = 0x02; u2[0x61] = 0xf8; u2[0x70] = 0x03;
+  u2[0xf0] = 0x00; u2[0xf1] = 0x02; u2[0xf2] = 0x0c;
+  uint8_t *kbc = sio.ldn[7];
+  kbc[0x70] = 0x01; kbc[0x72] = 0x00;
+}
+
+uint8_t es40_board_t::sio_read(uint32_t port) {
+  if(!sio.config_mode || (port != 0x371)) {
+    return 0xff;   /* INDEX is write-only; nothing answers outside config mode */
+  }
+  if(sio.index < 0x30) {
+    return sio.chip[sio.index];
+  }
+  return sio.ldn[sio.chip[0x07] & 7][sio.index];
+}
+
+void es40_board_t::sio_write(uint32_t port, uint8_t v) {
+  if(port == 0x370) {
+    if(!sio.config_mode) {
+      /* <0x51, 0x23> */
+      if((sio.key_pos == 0) && (v == 0x51)) {
+	sio.key_pos = 1;
+      }
+      else if((sio.key_pos == 1) && (v == 0x23)) {
+	sio.config_mode = true;
+	sio.key_pos = 0;
+      }
+      else {
+	sio.key_pos = (v == 0x51) ? 1 : 0;
+      }
+      return;
+    }
+    if(v == 0xbb) {
+      sio.config_mode = false;
+      return;
+    }
+    sio.index = v;
+    return;
+  }
+  if(!sio.config_mode) {
+    return;
+  }
+  if(sio.index < 0x30) {
+    switch(sio.index)
+      {
+      case 0x02: /* soft reset of the configuration registers, self-clearing */
+	if(v & 1) {
+	  unmodelled("superio soft reset", 0x801fc000371UL, 1, true, v);
+	}
+	return;
+      case 0x07:
+	sio.chip[0x07] = v & 0x0f;
+	return;
+      case 0x20:
+      case 0x21: /* RO */
+	return;
+      default:
+	sio.chip[sio.index] = v;
+	return;
+      }
+  }
+  sio.ldn[sio.chip[0x07] & 7][sio.index] = v;
+}
+
+/* ---- UARTs (PC16550D) ---- */
+void es40_board_t::uart_reset(uart_t &u, int irq) {
+  memset(&u, 0, sizeof(u));
+  u.iir = 0x01;
+  u.msr = 0x30;   /* CTS, DSR */
+  u.irq = irq;
+}
+
+/* IIR priority (16550 table) : received data, then THRE */
+bool es40_board_t::uart_irq_pending(uart_t &u) {
+  if((u.ier & 1) && (u.rx_rd != u.rx_wr)) {
+    u.iir = 0x04;
+  }
+  else if((u.ier & 2) && u.thre_pending) {
+    u.iir = 0x02;
+  }
+  else {
+    u.iir = 0x01;
+  }
+  bool lvl = u.iir != 0x01;
+  if(lvl != u.irq_level) {
+    u.irq_level = lvl;
+    isa_irq(u.irq, lvl);
+  }
+  return lvl;
+}
+
+uint8_t es40_board_t::uart_read(int n, uint32_t off) {
+  uart_t &u = uart[n];
+  uint8_t v;
+  switch(off)
+    {
+    case 0:
+      if(u.lcr & 0x80) {
+	v = u.dll;
+	break;
+      }
+      if(u.rx_rd != u.rx_wr) {
+	u.rbr = u.rx[u.rx_rd];
+	u.rx_rd = (u.rx_rd + 1) % 64;
+      }
+      v = u.rbr;
+      break;
+    case 1:
+      v = (u.lcr & 0x80) ? u.dlm : u.ier;
+      break;
+    case 2:
+      uart_irq_pending(u);
+      v = u.iir;
+      if(u.iir == 0x02) {
+	u.thre_pending = false;   /* reading IIR = THRE clears it */
+      }
+      break;
+    case 3: v = u.lcr; break;
+    case 4: v = u.mcr; break;
+    case 5: v = (u.rx_rd != u.rx_wr) ? 0x61 : 0x60; break;   /* THRE|TEMT [|DR] */
+    case 6: v = u.msr; break;
+    default: v = u.scr; break;
+    }
+  uart_irq_pending(u);
+  return v;
+}
+
+void es40_board_t::uart_write(int n, uint32_t off, uint8_t v) {
+  uart_t &u = uart[n];
+  switch(off)
+    {
+    case 0:
+      if(u.lcr & 0x80) {
+	u.dll = v;
+	break;
+      }
+      u.thre_pending = true;
+      if(u.mcr & 0x10) {   /* loopback : THR -> RBR */
+	int nx = (u.rx_wr + 1) % 64;
+	if(nx != u.rx_rd) {
+	  u.rx[u.rx_wr] = v;
+	  u.rx_wr = nx;
+	}
+      }
+      else if(n == 0) {
+	fputc(v, stdout);
+	fflush(stdout);
+      }
+      break;
+    case 1:
+      if(u.lcr & 0x80) {
+	u.dlm = v;
+	break;
+      }
+      if((v & 2) && !(u.ier & 2)) {
+	u.thre_pending = true;   /* enabling ETBEI with THR empty interrupts */
+      }
+      u.ier = v;
+      break;
+    case 2: u.fcr = v; break;
+    case 3: u.lcr = v; break;
+    case 4:
+      u.mcr = v;
+      /* loopback : RTS->CTS, DTR->DSR, OUT1->RI, OUT2->DCD; otherwise CTS+DSR */
+      u.msr = (v & 0x10) ? (((v & 2) << 3) | ((v & 1) << 5) | ((v & 0x0c) << 4)) : 0x30;
+      break;
+    default: u.scr = v; break;
+    }
+  uart_irq_pending(u);
+}
+
+/* ---- 8259A pair + ELCR (8259A datasheet; M1543C 4d0h/4d1h) ---- */
+void es40_board_t::pic_reset() {
+  memset(pic, 0, sizeof(pic));
+}
+
+/* highest-priority request that may interrupt (fully nested mode, IR0
+ * highest) : IRR & ~IMR above every in-service level; -1 if none */
+int es40_board_t::pic_highest(int n) const {
+  const pic_t &p = pic[n];
+  uint8_t req = p.irr & ~p.imr;
+  for(int i = 0; i < 8; i++) {
+    if(p.isr & (1 << i)) {
+      return -1;         /* a higher (or equal) level is in service */
+    }
+    if(req & (1 << i)) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/* recompute the cascade : slave INT drives master IR2, master INT
+ * drives Tsunami DRIR<55> */
+void es40_board_t::pic_update() {
+  for(int n = 1; n >= 0; n--) {
+    pic_t &p = pic[n];
+    /* level-triggered requests follow the line; edge requests are
+     * withdrawn if the line drops before acknowledge */
+    p.irr = (p.irr & p.lines) | (p.lines & p.elcr);
+    if(n == 1) {
+      bool sint = pic_highest(1) >= 0;
+      uint8_t old = pic[0].lines;
+      pic[0].lines = sint ? (old | 4) : (old & ~4);
+      if(sint && !(old & 4)) {
+	pic[0].irr |= 4;
+      }
+    }
+  }
+  bool mint = pic_highest(0) >= 0;
+  cchip.drir = mint ? (cchip.drir | (1UL << 55)) : (cchip.drir & ~(1UL << 55));
+  recompute_irqs();
+}
+
+void es40_board_t::isa_irq(int irq, bool level) {
+  pic_t &p = pic[irq >> 3];
+  uint8_t b = 1 << (irq & 7);
+  bool was = (p.lines & b) != 0;
+  if(level) {
+    p.lines |= b;
+    if(!was) {
+      p.irr |= b;     /* rising edge */
+    }
+  }
+  else {
+    p.lines &= ~b;
+  }
+  pic_update();
+}
+
+/* INTA : vector of the highest request, IRR -> ISR (unless AEOI).  an
+ * interrupt that vanished before the acknowledge gives IR7 (spurious) */
+uint8_t es40_board_t::pic_iack() {
+  int m = pic_highest(0);
+  if(m < 0) {
+    return pic[0].icw2 | 7;
+  }
+  pic[0].irr &= ~(1 << m);
+  if(!pic[0].aeoi) {
+    pic[0].isr |= 1 << m;
+  }
+  uint8_t vec;
+  if((m == 2) && !pic[0].single) {
+    int sl = pic_highest(1);
+    if(sl < 0) {
+      sl = 7;
+    }
+    else {
+      pic[1].irr &= ~(1 << sl);
+      if(!pic[1].aeoi) {
+	pic[1].isr |= 1 << sl;
+      }
+    }
+    vec = pic[1].icw2 | sl;
+  }
+  else {
+    vec = pic[0].icw2 | m;
+  }
+  pic_update();
+  return vec;
+}
+
+uint8_t es40_board_t::pic_read(int n, uint32_t off) {
+  pic_t &p = pic[n];
+  if(off == 0) {
+    if(p.poll) {
+      /* poll : 0x80 | level, acknowledges like INTA */
+      p.poll = false;
+      int i = pic_highest(n);
+      if(i < 0) {
+	return 0;
+      }
+      p.irr &= ~(1 << i);
+      p.isr |= 1 << i;
+      pic_update();
+      return 0x80 | i;
+    }
+    return p.read_isr ? p.isr : p.irr;
+  }
+  return p.imr;
+}
+
+void es40_board_t::pic_write(int n, uint32_t off, uint8_t v) {
+  pic_t &p = pic[n];
+  if(off == 0) {
+    if(v & 0x10) {
+      /* ICW1 : starts initialization */
+      p.init_step = 2;
+      p.icw4_needed = v & 1;
+      p.single = (v >> 1) & 1;
+      p.imr = 0;
+      p.isr = 0;
+      p.irr &= p.elcr;   /* edge sense resets */
+      p.read_isr = false;
+      p.poll = false;
+      p.aeoi = false;
+    }
+    else if((v & 0x18) == 0x08) {
+      /* OCW3 */
+      if(v & 0x02) {
+	p.read_isr = v & 1;
+      }
+      p.poll = (v & 0x04) != 0;
+    }
+    else {
+      /* OCW2 : EOI flavours (rotation is not used by SRM/Linux here) */
+      uint32_t r = (v >> 5) & 7;
+      if((r == 1) || (r == 5)) {         /* non-specific EOI */
+	for(int i = 0; i < 8; i++) {
+	  if(p.isr & (1 << i)) {
+	    p.isr &= ~(1 << i);
+	    break;
+	  }
+	}
+      }
+      else if((r == 3) || (r == 7)) {    /* specific EOI */
+	p.isr &= ~(1 << (v & 7));
+      }
+      else if(r != 0 && r != 2 && r != 4 && r != 6) {
+	unmodelled("8259 OCW2", n ? 0x801fc0000a0UL : 0x801fc000020UL, 1, true, v);
+      }
+    }
+    pic_update();
+    return;
+  }
+  switch(p.init_step)
+    {
+    case 2: /* ICW2 */
+      p.icw2 = v & 0xf8;
+      p.init_step = p.single ? (p.icw4_needed ? 4 : 0) : 3;
+      return;
+    case 3: /* ICW3 */
+      p.icw3 = v;
+      p.init_step = p.icw4_needed ? 4 : 0;
+      return;
+    case 4: /* ICW4 */
+      p.icw4 = v;
+      p.aeoi = (v >> 1) & 1;
+      p.init_step = 0;
+      return;
+    default: /* OCW1 */
+      p.imr = v;
+      pic_update();
+      return;
+    }
+}
+
+/* ---- 8254 PIT ---- */
+static const uint64_t PIT_HZ = 1193182;
+
+void es40_board_t::pit_reset() {
+  memset(pit, 0, sizeof(pit));
+  port61 = 0;
+  port80 = 0;
+  pic_cfg_index = 0;
+}
+
+uint32_t es40_board_t::pit_count(int n) const {
+  const pit_ctr_t &c = pit[n];
+  uint32_t reload = c.reload ? c.reload : 0x10000;
+  if(!c.counting) {
+    return reload & 0xffff;
+  }
+  uint64_t ticks = (now_ns() - c.start_ns) * PIT_HZ / 1000000000UL;
+  uint32_t mode = (c.mode >> 1) & 7;
+  if(mode == 3 || mode == 7) {
+    /* square wave counts down by two per clock */
+    return (reload - ((2 * ticks) % reload)) & 0xffff;
+  }
+  if(mode == 2 || mode == 6) {
+    return (reload - (ticks % reload)) & 0xffff;
+  }
+  return static_cast<uint32_t>((reload - ticks) & 0xffff);   /* modes 0/1/4/5 wrap */
+}
+
+bool es40_board_t::pit_out(int n) const {
+  const pit_ctr_t &c = pit[n];
+  uint32_t mode = (c.mode >> 1) & 7;
+  if(!c.counting) {
+    return mode != 0;
+  }
+  uint32_t reload = c.reload ? c.reload : 0x10000;
+  uint64_t ticks = (now_ns() - c.start_ns) * PIT_HZ / 1000000000UL;
+  switch(mode)
+    {
+    case 0: return ticks >= reload;                   /* terminal count, stays high */
+    case 2: case 6: return (ticks % reload) != (reload - 1);   /* low for one clock */
+    case 3: case 7: return (ticks % reload) < (reload + 1) / 2;
+    default: return true;
+    }
+}
+
+uint8_t es40_board_t::pit_read(int n) {
+  pit_ctr_t &c = pit[n];
+  uint8_t v;
+  if(c.status_latched) {
+    c.status_latched = false;
+    v = c.status;
+  }
+  else {
+    uint16_t cnt = c.latched ? c.latch : pit_count(n);
+    uint32_t rw = (c.mode >> 4) & 3;
+    bool msb = (rw == 2) || ((rw == 3) && c.read_msb_next);
+    v = msb ? (cnt >> 8) : (cnt & 0xff);
+    if(rw == 3) {
+      c.read_msb_next = !c.read_msb_next;
+    }
+    if(c.latched && ((rw != 3) || !c.read_msb_next)) {
+      c.latched = false;
+    }
+  }
+  if(s->from_trace) {
+    v = s->trace_result & 0xff;   /* the golden PIT is wall-clock */
+  }
+  return v;
+}
+
+void es40_board_t::pit_write(uint32_t port, uint8_t v) {
+  if(port == 0x43) {
+    uint32_t sc = v >> 6;
+    if(sc == 3) {
+      /* 8254 read-back : bit5 clear latches count, bit4 clear latches status */
+      for(int n = 0; n < 3; n++) {
+	if(v & (2 << n)) {
+	  if(!(v & 0x20) && !pit[n].latched) {
+	    pit[n].latched = true;
+	    pit[n].latch = pit_count(n);
+	  }
+	  if(!(v & 0x10)) {
+	    pit[n].status_latched = true;
+	    pit[n].status = (pit_out(n) ? 0x80 : 0) | (pit[n].mode & 0x3f);
+	  }
+	}
+      }
+      return;
+    }
+    pit_ctr_t &c = pit[sc];
+    if((v & 0x30) == 0) {
+      /* counter latch command */
+      if(!c.latched) {
+	c.latched = true;
+	c.latch = pit_count(sc);
+      }
+      return;
+    }
+    c.mode = v & 0x3f;
+    c.counting = false;
+    c.write_msb_next = false;
+    c.read_msb_next = false;
+    c.latched = false;
+    return;
+  }
+  int n = port - 0x40;
+  pit_ctr_t &c = pit[n];
+  uint32_t rw = (c.mode >> 4) & 3;
+  if((rw == 3) && !c.write_msb_next) {
+    c.lsb_tmp = v;
+    c.write_msb_next = true;
+    return;
+  }
+  if(rw == 1) {
+    c.reload = v;
+  }
+  else if(rw == 2) {
+    c.reload = static_cast<uint32_t>(v) << 8;
+  }
+  else {
+    c.reload = c.lsb_tmp | (static_cast<uint32_t>(v) << 8);
+    c.write_msb_next = false;
+  }
+  /* counter 2 runs only while its gate (port 61<0>) is high */
+  c.counting = (n != 2) || (port61 & 1);
+  c.start_ns = now_ns();
+}
+
+/* ---- 8237A pair : register state only ---- */
+void es40_board_t::dma_reset() {
+  memset(&dma, 0, sizeof(dma));
+  dma.mask[0] = 0x0f;
+  dma.mask[1] = 0x0f;
+}
+
+uint8_t es40_board_t::dma_read(uint32_t port) {
+  if((port >= 0x80) && (port <= 0x8f)) {
+    return (port == 0x80) ? port80 : dma.page[port - 0x80];
+  }
+  int c = (port >= 0xc0) ? 1 : 0;
+  uint32_t r = c ? ((port - 0xc0) >> 1) : port;
+  if(r < 8) {
+    /* address / count, low byte then high byte via the flip-flop */
+    int ch = (c ? 4 : 0) + (r >> 1);
+    uint16_t v = (r & 1) ? dma.count[ch] : dma.addr[ch];
+    uint8_t b = dma.ff[c] ? (v >> 8) : (v & 0xff);
+    dma.ff[c] = !dma.ff[c];
+    return b;
+  }
+  switch(r)
+    {
+    case 8:  return 0;             /* status : no TC, no requests */
+    case 15: return dma.mask[c];   /* mask register (82C37 extension) */
+    default: return 0xff;
+    }
+}
+
+void es40_board_t::dma_write(uint32_t port, uint8_t v) {
+  if((port >= 0x80) && (port <= 0x8f)) {
+    if(port == 0x80) {
+      port80 = v;      /* POST / diagnostic port */
+    }
+    else {
+      dma.page[port - 0x80] = v;
+    }
+    return;
+  }
+  int c = (port >= 0xc0) ? 1 : 0;
+  uint32_t r = c ? ((port - 0xc0) >> 1) : port;
+  if(r < 8) {
+    int ch = (c ? 4 : 0) + (r >> 1);
+    uint16_t &w = (r & 1) ? dma.count[ch] : dma.addr[ch];
+    w = dma.ff[c] ? ((w & 0x00ff) | (v << 8)) : ((w & 0xff00) | v);
+    dma.ff[c] = !dma.ff[c];
+    return;
+  }
+  switch(r)
+    {
+    case 10: /* single mask bit */
+      dma.mask[c] = (v & 4) ? (dma.mask[c] | (1 << (v & 3))) : (dma.mask[c] & ~(1 << (v & 3)));
+      break;
+    case 12: /* clear byte pointer flip-flop */
+      dma.ff[c] = false;
+      break;
+    case 13: /* master clear */
+      dma.ff[c] = false;
+      dma.mask[c] = 0x0f;
+      break;
+    case 14: /* clear mask register */
+      dma.mask[c] = 0;
+      break;
+    case 15: /* write all mask bits */
+      dma.mask[c] = v & 0x0f;
+      break;
+    default: /* command, request, mode */
+      dma.reg[c][r] = v;
+      break;
+    }
+}
+
+/* ---- 8042 keyboard controller ---- */
+void es40_board_t::kbc_reset() {
+  memset(&kbc, 0, sizeof(kbc));
+  kbc.status = 0x14;   /* SYS flag, keyboard not inhibited */
+  kbc.ccb = 0x45;      /* translate, sys, kbd irq */
+}
+
+void es40_board_t::kbc_push(uint8_t v) {
+  int nx = (kbc.out_wr + 1) % 16;
+  if(nx != kbc.out_rd) {
+    kbc.outq[kbc.out_wr] = v;
+    kbc.out_wr = nx;
+  }
+  kbc.status |= 0x01;   /* OBF */
+}
+
+uint8_t es40_board_t::kbc_read(uint32_t port) {
+  if(port == 0x64) {
+    return kbc.status;
+  }
+  uint8_t v = 0;
+  if(kbc.out_rd != kbc.out_wr) {
+    v = kbc.outq[kbc.out_rd];
+    kbc.out_rd = (kbc.out_rd + 1) % 16;
+  }
+  if(kbc.out_rd == kbc.out_wr) {
+    kbc.status &= ~0x21;
+  }
+  return v;
+}
+
+void es40_board_t::kbc_write(uint32_t port, uint8_t v) {
+  if(port == 0x64) {
+    kbc.status |= 0x08;   /* last write was a command */
+    switch(v)
+      {
+      case 0x20: kbc_push(kbc.ccb); break;          /* read command byte */
+      case 0x60: kbc.pending_cmd = v; break;        /* write command byte */
+      case 0xa7: kbc.ccb |= 0x20; break;            /* disable aux */
+      case 0xa8: kbc.ccb &= ~0x20; break;           /* enable aux */
+      case 0xa9: kbc_push(0x00); break;             /* aux interface test */
+      case 0xaa: kbc_push(0x55); break;             /* self test */
+      case 0xab: kbc_push(0x00); break;             /* keyboard interface test */
+      case 0xad: kbc.ccb |= 0x10; break;            /* disable keyboard */
+      case 0xae: kbc.ccb &= ~0x10; break;           /* enable keyboard */
+      case 0xd4: kbc.pending_cmd = v; break;        /* write to aux device */
+      default:
+	unmodelled("8042 command", 0x801fc000064UL, 1, true, v);
+      }
+    return;
+  }
+  kbc.status &= ~0x08;
+  if(kbc.pending_cmd == 0x60) {
+    kbc.ccb = v;
+    kbc.pending_cmd = 0;
+    return;
+  }
+  if(kbc.pending_cmd == 0xd4) {
+    kbc.pending_cmd = 0;
+    unmodelled("8042 aux device", 0x801fc000060UL, 1, true, v);
+  }
+  if(kbc.dev_cmd) {
+    kbc.dev_cmd = 0;   /* argument byte (LEDs, rate, scan set) */
+    kbc_push(0xfa);
+    return;
+  }
+  switch(v)
+    {
+    case 0xff: kbc_push(0xfa); kbc_push(0xaa); break;               /* reset + BAT ok */
+    case 0xf2: kbc_push(0xfa); kbc_push(0xab); kbc_push(0x83); break; /* identify MF2 */
+    case 0xed: case 0xf3: case 0xf0: kbc.dev_cmd = v; kbc_push(0xfa); break;
+    case 0xf4: case 0xf5: case 0xf6: kbc_push(0xfa); break;
+    default:
+      unmodelled("keyboard command", 0x801fc000060UL, 1, true, v);
+    }
+}
+
+/* ---- PCI configuration space ---- */
+static void put32(uint8_t *b, uint32_t off, uint32_t v) {
+  for(int i = 0; i < 4; i++) {
+    b[off + i] = v >> (8*i);
+  }
+}
+
+/* reset values and writable bits as the reference board presents them
+ * (M1543C datasheet section 3 register map; the routing defaults at
+ * 44h / 74h are IDE IRQ14 / IRQ15, USB IRQ10, SMBus IRQ9) */
+void es40_board_t::pci_reset() {
+  memset(pci, 0, sizeof(pci));
+  pci_fn_t &isa = pci[7];
+  isa.present = true;
+  put32(isa.cfg, 0x00, 0x153310b9);   /* ALi M1533/M1543C */
+  put32(isa.cfg, 0x04, 0x0200000f);
+  put32(isa.cfg, 0x08, 0x060100c3);   /* ISA bridge, rev c3 */
+  put32(isa.cfg, 0x44, 0x0000000d);
+  put32(isa.cfg, 0x54, 0x00000200);
+  put32(isa.cfg, 0x74, 0x01000f03);
+  static const uint32_t isa_mask[] = {
+    0xffcfff7f, 0xff00cbdf, 0xffffffff, 0x000000ff,   /* 40-4c */
+    0xcfff8fff, 0xe0ffff00, 0x020f0d7f, 0xffe0027f,   /* 50-5c */
+    0x00000000, 0x00000000, 0x00000000, 0x00ffbf00,   /* 60-6c */
+    0xffefefff, 0x1fcf1fdf,                           /* 70-74 */
+  };
+  for(uint32_t i = 0; i < sizeof(isa_mask) / 4; i++) {
+    put32(isa.mask, 0x40 + 4*i, isa_mask[i]);
+  }
+  pci_fn_t &ide = pci[15];
+  ide.present = true;
+  put32(ide.cfg, 0x00, 0x522910b9);   /* ALi M5229 */
+  put32(ide.cfg, 0x04, 0x02800000);
+  put32(ide.cfg, 0x08, 0x0101fac1);   /* IDE, prog-if fa (both channels compatibility) */
+  put32(ide.cfg, 0x10, 0x000001f1);
+  put32(ide.cfg, 0x14, 0x000003f5);
+  put32(ide.cfg, 0x18, 0x00000171);
+  put32(ide.cfg, 0x1c, 0x00000375);
+  put32(ide.cfg, 0x20, 0x0000f001);
+  put32(ide.cfg, 0x3c, 0x040201ff);
+  put32(ide.cfg, 0x48, 0x4a000000);
+  put32(ide.cfg, 0x4c, 0x1aba0000);
+  put32(ide.cfg, 0x54, 0x44445555);
+  put32(ide.cfg, 0x78, 0x00000021);
+  put32(ide.mask, 0x04, 0x00000105);
+  put32(ide.mask, 0x0c, 0x0000ffff);
+  put32(ide.mask, 0x10, 0xfffffff8);
+  put32(ide.mask, 0x14, 0xfffffffc);
+  put32(ide.mask, 0x18, 0xfffffff8);
+  put32(ide.mask, 0x1c, 0xfffffffc);
+  put32(ide.mask, 0x20, 0xfffffff0);
+  put32(ide.mask, 0x3c, 0x000000ff);
+  put32(ide.mask, 0x50, 0x08000000);
+}
+
+/* hose 1 (Pchip1) has no devices */
+uint64_t es40_board_t::pci_cfg_read(int hose, uint32_t a, int bytes) {
+  uint32_t bus = (a >> 16) & 0xff;
+  uint32_t dev = (a >> 11) & 31;
+  uint32_t fn = (a >> 8) & 7;
+  uint32_t reg = a & 0xff;
+  if((hose != 0) || (bus != 0) || (fn != 0) || !pci[dev].present) {
+    return (bytes == 8) ? ~0UL : ((1UL << (8*bytes)) - 1);
+  }
+  const pci_fn_t &f = pci[dev];
+  uint64_t v = 0;
+  for(int i = 0; i < bytes; i++) {
+    uint32_t r = reg + i;
+    uint8_t b = f.cfg[r & 0xff];
+    /* IDE 53h bit 3 hides the BARs of compatibility-mode channels */
+    if((dev == 15) && (f.cfg[0x53] & 0x08) && (r >= 0x10) && (r < 0x20)) {
+      int ch = (r - 0x10) / 8;
+      bool native = (f.cfg[0x09] >> (2*ch)) & 1;
+      if(!native) {
+	b = 0;
+      }
+    }
+    if((dev == 7) && (r == 0x6f)) {
+      unmodelled("ali 6Fh DMA shadow", 0x801fe000000UL | a, bytes, false, 0);
+    }
+    v |= static_cast<uint64_t>(b) << (8*i);
+  }
+  return v;
+}
+
+void es40_board_t::pci_cfg_write(int hose, uint32_t a, uint64_t v, int bytes) {
+  uint32_t bus = (a >> 16) & 0xff;
+  uint32_t dev = (a >> 11) & 31;
+  uint32_t fn = (a >> 8) & 7;
+  uint32_t reg = a & 0xff;
+  if((hose != 0) || (bus != 0) || (fn != 0) || !pci[dev].present) {
+    /* master abort : a configuration write logs PERROR<NDS> (Tsunami HRM
+     * 8.8.2.1), CMD = B, ADDR<47:18> = PCI AD<31:2>.  type 0 drives the
+     * IDSEL of Table 10-3 (device n -> AD<n+11>, n <= 20; the table
+     * stops there : 21 is not logged, 22-31 assert no IDSEL) */
+    uint32_t ad = a & 0xfffffc;
+    if(bus == 0) {
+      if(dev == 21) {
+	return;
+      }
+      ad = a & 0x7fc;
+      if(dev <= 20) {
+	ad |= 1u << (dev + 11);
+      }
+    }
+    pchip_latch_error(hose, (0xbUL << 52) | (static_cast<uint64_t>(ad) << 16) | 0x100);
+    return;
+  }
+  pci_fn_t &f = pci[dev];
+  for(int i = 0; i < bytes; i++) {
+    uint32_t r = (reg + i) & 0xff;
+    uint8_t b = v >> (8*i);
+    f.cfg[r] = (f.cfg[r] & ~f.mask[r]) | (b & f.mask[r]);
+  }
+}
+
+/* ---- boot flash (Am29F016) ---- */
+uint8_t es40_board_t::flash_read(uint64_t off) {
+  if(off & 4) {
+    return 0;
+  }
+  uint32_t a = off >> 6;
+  if(a >= sizeof(flash.mem)) {
+    return 0xff;
+  }
+  switch(flash.mode)
+    {
+    case FL_AUTOSEL:
+      switch(a & 0xff)
+	{
+	case 0: return 0x01;   /* AMD */
+	case 1: return 0xad;   /* Am29F016 */
+	default: return 0;     /* sector protect : unprotected */
+	}
+    case FL_CONFIRM1:
+      flash.mode = FL_CONFIRM0;
+      return 0x80;
+    case FL_CONFIRM0:
+      flash.mode = FL_READ;
+      return 0x80;
+    default:
+      return flash.mem[a];
+    }
+}
+
+void es40_board_t::flash_write(uint64_t off, uint8_t v) {
+  if(off & 4) {
+    return;
+  }
+  uint32_t a = off >> 6;
+  if(a >= sizeof(flash.mem)) {
+    flash.mode = FL_READ;
+    return;
+  }
+  uint32_t ad = a & 0xffff;
+  if((flash.mode != FL_PROGRAM) && ((v == 0xf0) || (v == 0xff))) {
+    flash.mode = FL_READ;   /* reset / read array */
+    return;
+  }
+  switch(flash.mode)
+    {
+    case FL_PROGRAM:
+      flash.mem[a] &= v;    /* programming only clears bits */
+      flash.mode = FL_READ;
+      return;
+    case FL_STEP1:
+      flash.mode = ((ad == 0x2aaa) && (v == 0x55)) ? FL_STEP2 : FL_READ;
+      return;
+    case FL_STEP2:
+      if(ad != 0x5555) {
+	flash.mode = FL_READ;
+      }
+      else if(v == 0x90) {
+	flash.mode = FL_AUTOSEL;
+      }
+      else if(v == 0xa0) {
+	flash.mode = FL_PROGRAM;
+      }
+      else if(v == 0x80) {
+	flash.mode = FL_ERASE3;
+      }
+      else {
+	flash.mode = FL_READ;
+      }
+      return;
+    case FL_ERASE3:
+      flash.mode = ((ad == 0x5555) && (v == 0xaa)) ? FL_ERASE4 : FL_READ;
+      return;
+    case FL_ERASE4:
+      flash.mode = ((ad == 0x2aaa) && (v == 0x55)) ? FL_ERASE5 : FL_READ;
+      return;
+    case FL_ERASE5:
+      if((ad == 0x5555) && (v == 0x10)) {
+	memset(flash.mem, 0xff, sizeof(flash.mem));
+	flash.mode = FL_CONFIRM1;
+      }
+      else if(v == 0x30) {
+	memset(&flash.mem[a & ~0xffffu], 0xff, 0x10000);
+	flash.mode = FL_CONFIRM1;
+      }
+      else {
+	flash.mode = FL_READ;
+      }
+      return;
+    default: /* read, autoselect, confirm : only the unlock starts a command */
+      flash.mode = ((ad == 0x5555) && (v == 0xaa)) ? FL_STEP1 : FL_READ;
+      return;
+    }
+}
+
+/* ---- RTC (MC146818A / DS1287A semantics) ---- */
+static const uint64_t RTC_BOOT_UNIX = 1767225600UL;   /* 2026-01-01 00:00:00 UTC */
+
+/* board time : retired instructions at 500 MHz (2 ns each) */
+uint64_t es40_board_t::now_ns() const {
+  return s->icnt * 2;
+}
+
+void es40_board_t::rtc_reset() {
+  memset(&rtc, 0, sizeof(rtc));
+  rtc.ram[0x0a] = 0x26;   /* 32.768 kHz time base, 1024 Hz periodic rate */
+  rtc.ram[0x0d] = 0x80;   /* VRT : battery good */
+  rtc.base_sec = RTC_BOOT_UNIX;
+}
+
+static uint8_t rtc_enc(uint8_t regb, int v) {
+  return (regb & 4) ? v : to_bcd(v);
+}
+
+static int rtc_dec(uint8_t regb, uint8_t v) {
+  return (regb & 4) ? v : ((v >> 4) * 10 + (v & 15));
+}
+
+/* periodic rate (register A RS3-0) for the 32.768 kHz time base */
+static uint64_t rtc_periodic_hz(uint8_t rega) {
+  uint32_t rs = rega & 15;
+  if(rs == 0) {
+    return 0;
+  }
+  if(rs <= 2) {
+    return 256 >> (rs - 1);
+  }
+  return 32768 >> (rs - 1);
+}
+
+/* bring the clock up to now : periodic flag, once-a-second update
+ * cycle (time registers, UF, alarm compare -> AF), IRQF and IRQ8 */
+void es40_board_t::rtc_tick() {
+  uint8_t *r = rtc.ram;
+  uint64_t ns = now_ns();
+  uint64_t hz = rtc_periodic_hz(r[0x0a]);
+  if(hz) {
+    uint64_t due = ns * hz / 1000000000UL;
+    if(due != rtc.pf_count) {
+      rtc.pf_count = due;
+      r[0x0c] |= 0x40;
+    }
+  }
+  uint64_t sec = ns / 1000000000UL;
+  bool running = ((r[0x0b] & 0x80) == 0) && (((r[0x0a] >> 4) & 7) == 2);
+  if(sec != rtc.sec_count) {
+    rtc.sec_count = sec;
+    if(running) {
+      time_t t = static_cast<time_t>(rtc.base_sec + sec);
+      struct tm tm;
+      gmtime_r(&t, &tm);
+      uint8_t b = r[0x0b];
+      r[0] = rtc_enc(b, tm.tm_sec);
+      r[2] = rtc_enc(b, tm.tm_min);
+      if(b & 2) {
+	r[4] = rtc_enc(b, tm.tm_hour);
+      }
+      else {
+	int h = tm.tm_hour % 12;
+	r[4] = rtc_enc(b, (h == 0) ? 12 : h) | ((tm.tm_hour >= 12) ? 0x80 : 0);
+      }
+      r[6] = tm.tm_wday + 1;
+      r[7] = rtc_enc(b, tm.tm_mday);
+      r[8] = rtc_enc(b, tm.tm_mon + 1);
+      r[9] = rtc_enc(b, tm.tm_year % 100);
+      r[0x0c] |= 0x10;   /* UF */
+      /* alarm : 0xc0-0xff in an alarm byte is don't-care */
+      bool am = true;
+      for(int i = 0; i < 6; i += 2) {
+	if(((r[i + 1] & 0xc0) != 0xc0) && (r[i + 1] != r[i])) {
+	  am = false;
+	}
+      }
+      if(am) {
+	r[0x0c] |= 0x20;
+      }
+    }
+  }
+  uint8_t irqf = r[0x0c] & r[0x0b] & 0x70;
+  r[0x0c] = (r[0x0c] & 0x70) | (irqf ? 0x80 : 0);
+  isa_irq(8, irqf != 0);
+}
+
+uint8_t es40_board_t::rtc_read(uint32_t port) {
+  switch(port)
+    {
+    case 0x70:
+      return rtc.idx;
+    case 0x72:
+      return rtc.idx2;
+    default:
+      break;
+    }
+  rtc_tick();
+  uint8_t a = (port == 0x71) ? (rtc.idx & 0x7f) : (0x80 | (rtc.idx2 & 0x7f));
+  uint8_t v = rtc.ram[a];
+  if(a == 0x0a) {
+    /* UIP : the last 244 us before each update cycle */
+    bool running = ((rtc.ram[0x0b] & 0x80) == 0);
+    v = (v & 0x7f) | ((running && ((now_ns() % 1000000000UL) >= (1000000000UL - 244000UL))) ? 0x80 : 0);
+  }
+  if(a == 0x0c) {
+    rtc.ram[0x0c] = 0;   /* cleared by the read */
+    isa_irq(8, false);
+  }
+  if(s->from_trace) {
+    v = s->trace_result & 0xff;   /* the golden RTC is wall-clock */
+  }
+  return v;
+}
+
+void es40_board_t::rtc_write(uint32_t port, uint8_t v) {
+  switch(port)
+    {
+    case 0x70:
+      rtc.idx = v;
+      return;
+    case 0x72:
+      rtc.idx2 = v;
+      return;
+    default:
+      break;
+    }
+  rtc_tick();
+  uint8_t a = (port == 0x71) ? (rtc.idx & 0x7f) : (0x80 | (rtc.idx2 & 0x7f));
+  uint8_t *r = rtc.ram;
+  switch(a)
+    {
+    case 0x0a: /* UIP read-only */
+      r[a] = (r[a] & 0x80) | (v & 0x7f);
+      return;
+    case 0x0b:
+      if((r[0x0b] & 0x80) && !(v & 0x80)) {
+	/* SET 1 -> 0 : the clock restarts from the time just written */
+	struct tm tm = {};
+	tm.tm_sec = rtc_dec(v, r[0]);
+	tm.tm_min = rtc_dec(v, r[2]);
+	int h = rtc_dec(v, r[4] & 0x7f);
+	if(!(v & 2)) {
+	  h = (h % 12) + ((r[4] & 0x80) ? 12 : 0);
+	}
+	tm.tm_hour = h;
+	tm.tm_mday = rtc_dec(v, r[7]);
+	tm.tm_mon = rtc_dec(v, r[8]) - 1;
+	tm.tm_year = rtc_dec(v, r[9]);
+	if(tm.tm_year < 70) {
+	  tm.tm_year += 100;
+	}
+	rtc.base_sec = timegm(&tm) - rtc.sec_count;
+      }
+      r[a] = v;
+      return;
+    case 0x0c: /* C and D are read-only */
+    case 0x0d:
+      return;
+    default:
+      r[a] = v;
+      return;
+    }
+}
+
+/* ---- ISA I/O space, PCI hose 0 I/O at 801.fc00.0000 ---- */
+/* ---- M5229 IDE (no drives) ---- */
+uint64_t es40_board_t::ide_read(int ch, uint32_t off, int bytes, bool ctl) {
+  ide_chan_t &c = ide[ch];
+  if(!ctl) {
+    return (bytes == 8) ? ~0UL : ((1UL << (8*bytes)) - 1);   /* nothing drives the bus */
+  }
+  if(off == 0) {
+    return 0;   /* alternate status, no device selected */
+  }
+  uint8_t v = ((c.selected == 0) ? 1 : 2) | (c.head << 2);
+  return static_cast<uint8_t>(~v);   /* drive address register */
+}
+
+void es40_board_t::ide_write(int ch, uint32_t off, uint64_t v, int bytes, bool ctl) {
+  (void)bytes;
+  ide_chan_t &c = ide[ch];
+  if(!ctl) {
+    if(off == 6) {   /* device / head */
+      c.selected = (v >> 4) & 1;
+      c.head = v & 0x0f;
+    }
+    return;          /* no device to take the rest */
+  }
+  if(off == 0) {     /* device control : SRST <2>, nIEN <1> */
+    bool was = c.srst;
+    c.srst = (v >> 2) & 1;
+    c.nien = (v >> 1) & 1;
+    if(was && !c.srst) {
+      c.selected = 0;   /* reset done : drive 0, empty-slot signature */
+      c.head = 0xff;
+    }
+  }
+}
+
+static bool is_dma_port(uint32_t port) {
+  return (port <= 0x0f) || ((port >= 0x80) && (port <= 0x8f)) || ((port >= 0xc0) && (port <= 0xdf));
+}
+
+uint64_t es40_board_t::isa_read(uint32_t port, int bytes) {
+  if(is_dma_port(port)) {
+    return dma_read(port);
+  }
+  if((port >= 0x1f0) && (port <= 0x1f7)) {
+    return ide_read(0, port - 0x1f0, bytes, false);
+  }
+  if((port >= 0x170) && (port <= 0x177)) {
+    return ide_read(1, port - 0x170, bytes, false);
+  }
+  if((port == 0x3f6) || (port == 0x3f7)) {
+    return ide_read(0, port - 0x3f6, bytes, true);
+  }
+  if((port == 0x376) || (port == 0x377)) {
+    return ide_read(1, port - 0x376, bytes, true);
+  }
+  switch(port)
+    {
+    case 0x370:
+    case 0x371:
+      return sio_read(port);
+    case 0x70: case 0x71: case 0x72: case 0x73:
+      return rtc_read(port);
+    case 0x20: case 0x21:
+      return pic_read(0, port & 1);
+    case 0xa0: case 0xa1:
+      return pic_read(1, port & 1);
+    case 0x4d0: case 0x4d1:
+      return pic[port & 1].elcr;
+    case 0x22:
+      return pic_cfg_index;
+    case 0x23: /* PIC control : 3 / 4 = ELCR1 / ELCR2, 1 2 5 = CFG (unmodelled, read 0) */
+      switch(pic_cfg_index)
+	{
+	case 0x03: return pic[0].elcr;
+	case 0x04: return pic[1].elcr;
+	case 0x01: case 0x02: case 0x05: return 0;
+	default: return 0xff;
+	}
+    case 0x40: case 0x41: case 0x42:
+      return pit_read(port - 0x40);
+    case 0x61: {
+      /* port B : refresh toggle <4> (15 us), OUT2 <5> */
+      uint8_t v = (port61 & 0x0f) | (((now_ns() / 15000) & 1) ? 0x10 : 0) | (pit_out(2) ? 0x20 : 0);
+      if(s->from_trace) {
+	v = s->trace_result & 0xff;   /* wall-clock refresh bit in the golden */
+      }
+      return v;
+    }
+    case 0x60: case 0x64:
+      return kbc_read(port);
+    case 0x3f8: case 0x3f9: case 0x3fa: case 0x3fb: case 0x3fc: case 0x3fd: case 0x3fe: case 0x3ff:
+      return uart_read(0, port - 0x3f8);
+    case 0x2f8: case 0x2f9: case 0x2fa: case 0x2fb: case 0x2fc: case 0x2fd: case 0x2fe: case 0x2ff:
+      return uart_read(1, port - 0x2f8);
+    default:
+      unmodelled("isa port", 0x801fc000000UL | port, bytes, false, 0);
+    }
+}
+
+void es40_board_t::isa_write(uint32_t port, uint64_t v, int bytes) {
+  if(is_dma_port(port)) {
+    dma_write(port, v);
+    return;
+  }
+  if((port >= 0x1f0) && (port <= 0x1f7)) {
+    ide_write(0, port - 0x1f0, v, bytes, false);
+    return;
+  }
+  if((port >= 0x170) && (port <= 0x177)) {
+    ide_write(1, port - 0x170, v, bytes, false);
+    return;
+  }
+  if((port == 0x3f6) || (port == 0x3f7)) {
+    ide_write(0, port - 0x3f6, v, bytes, true);
+    return;
+  }
+  if((port == 0x376) || (port == 0x377)) {
+    ide_write(1, port - 0x376, v, bytes, true);
+    return;
+  }
+  switch(port)
+    {
+    case 0x370:
+    case 0x371:
+      sio_write(port, v);
+      return;
+    case 0x70: case 0x71: case 0x72: case 0x73:
+      rtc_write(port, v);
+      return;
+    case 0x20: case 0x21:
+      pic_write(0, port & 1, v);
+      return;
+    case 0xa0: case 0xa1:
+      pic_write(1, port & 1, v);
+      return;
+    case 0x4d0: case 0x4d1:
+      pic[port & 1].elcr = v & ((port & 1) ? 0xde : 0xf8);   /* IRQ0-2, 8, 13 are edge only */
+      pic_update();
+      return;
+    case 0x40: case 0x41: case 0x42: case 0x43:
+      pit_write(port, v);
+      return;
+    case 0x22:
+      pic_cfg_index = v;
+      return;
+    case 0x23:
+      if((pic_cfg_index == 0x03) || (pic_cfg_index == 0x04)) {
+	pic[pic_cfg_index - 3].elcr = v;
+	pic_update();
+      }
+      else if((pic_cfg_index != 0x01) && (pic_cfg_index != 0x02) && (pic_cfg_index != 0x05)) {
+	unmodelled("PIC control index", 0x801fc000023UL, 1, true, v);
+      }
+      return;
+    case 0x61: {
+      bool rise = !(port61 & 1) && (v & 1);
+      port61 = v & 0x0f;
+      if(rise) {
+	pit[2].counting = true;      /* gate 2 rising (re)starts counter 2 */
+	pit[2].start_ns = now_ns();
+      }
+      return;
+    }
+    case 0x60: case 0x64:
+      kbc_write(port, v);
+      return;
+    case 0x3f8: case 0x3f9: case 0x3fa: case 0x3fb: case 0x3fc: case 0x3fd: case 0x3fe: case 0x3ff:
+      uart_write(0, port - 0x3f8, v);
+      return;
+    case 0x2f8: case 0x2f9: case 0x2fa: case 0x2fb: case 0x2fc: case 0x2fd: case 0x2fe: case 0x2ff:
+      uart_write(1, port - 0x2f8, v);
+      return;
+    default:
+      unmodelled("isa port", 0x801fc000000UL | port, bytes, true, v);
     }
 }
 
@@ -499,11 +1716,31 @@ uint64_t es40_board_t::io_read(uint64_t pa, int bytes) {
   if((pa >= 0x801b0000000UL) && (pa <= 0x801bfffffffUL)) {
     return dchip_read(pa & 0xfffffff) * 0x0101010101010101UL;
   }
+  if((pa >= 0x80100000000UL) && (pa < 0x80108000000UL)) {
+    return flash_read(pa - 0x80100000000UL);
+  }
   if((pa >= 0x80110000000UL) && (pa < 0x80110100000UL)) {
     return dpr[(pa - 0x80110000000UL) >> 6];
   }
   if((pa >= 0x80130000000UL) && (pa <= 0x8013fffffffUL)) {
     return tig_read(pa & 0x3fffffff);
+  }
+  if((pa >= 0x801fc000000UL) && (pa < 0x801fc010000UL)) {
+    return isa_read(pa & 0xffff, bytes);
+  }
+  if((pa >= 0x801fe000000UL) && (pa < 0x801ff000000UL)) {
+    return pci_cfg_read(0, pa & 0xffffff, bytes);
+  }
+  if((pa >= 0x803fe000000UL) && (pa < 0x803ff000000UL)) {
+    return pci_cfg_read(1, pa & 0xffffff, bytes);
+  }
+  if(pa == 0x801f8000000UL) {
+    return pic_iack();   /* PCI interrupt acknowledge (Tsunami HRM 10.1.3) */
+  }
+  if((pa >= 0x80000000000UL) && (pa < 0x80001000000UL)) {
+    /* hose 0 memory below 16MB with no PCI target : the M1543C claims it
+     * subtractively as ISA memory, an empty ISA bus floats high */
+    return (bytes == 8) ? ~0UL : ((1UL << (8*bytes)) - 1);
   }
   unmodelled("physical", pa, bytes, false, 0);
 }
@@ -521,6 +1758,10 @@ void es40_board_t::io_write(uint64_t pa, uint64_t v, int bytes) {
     pchip_write(1, pa & 0xfffffff, v);
     return;
   }
+  if((pa >= 0x80100000000UL) && (pa < 0x80108000000UL)) {
+    flash_write(pa - 0x80100000000UL, v);
+    return;
+  }
   if((pa >= 0x80110000000UL) && (pa < 0x80110100000UL)) {
     dpr_write((pa - 0x80110000000UL) >> 6, v);
     return;
@@ -528,6 +1769,21 @@ void es40_board_t::io_write(uint64_t pa, uint64_t v, int bytes) {
   if((pa >= 0x80130000000UL) && (pa <= 0x8013fffffffUL)) {
     tig_write(pa & 0x3fffffff, v);
     return;
+  }
+  if((pa >= 0x801fc000000UL) && (pa < 0x801fc010000UL)) {
+    isa_write(pa & 0xffff, v, bytes);
+    return;
+  }
+  if((pa >= 0x801fe000000UL) && (pa < 0x801ff000000UL)) {
+    pci_cfg_write(0, pa & 0xffffff, v, bytes);
+    return;
+  }
+  if((pa >= 0x803fe000000UL) && (pa < 0x803ff000000UL)) {
+    pci_cfg_write(1, pa & 0xffffff, v, bytes);
+    return;
+  }
+  if((pa >= 0x80000000000UL) && (pa < 0x80001000000UL)) {
+    return;   /* ISA memory, nothing there */
   }
   unmodelled("physical", pa, bytes, true, v);
 }

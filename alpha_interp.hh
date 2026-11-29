@@ -158,6 +158,7 @@ struct alpha_state_t {
   board_t *board;
   ev6_tb_t itb;
   ev6_tb_t dtb[2];        /* one copy per load pipe; lookups use copy 0 */
+  bool dtb_unified;       /* lockstep compat : DTB_PTE1 also fills copy 0 (ES40-Emu has one DTB) */
   ev6_icache_t icache;    /* not coherent with stores : IC_FLUSH / IMB */
   uint64_t itb_tag;       /* ITB_TAG latch */
   uint64_t dtb_tag[2];    /* DTB_TAG0/1 latches */
@@ -167,12 +168,14 @@ struct alpha_state_t {
   bool cc_ena;            /* CC_CTL[32] */
   uint64_t cc_base;       /* CC[31:0] at the last CC_CTL write */
   uint64_t cc_icnt0;      /* icnt at the last CC_CTL write */
-  /* lockstep against the ES40-Emu golden trace : the cycle counter
-   * there is wall-clock, so rpcc takes its value from the trace */
+  /* lockstep against the ES40-Emu golden trace.  its cycle counter and
+   * clock-driven devices (RTC, port 61) are wall-clock, so those reads
+   * take the golden value : trace_result = the golden Ra this
+   * instruction leaves (valid while from_trace) */
   void (*pre_hook)(alpha_state_t *s);                  /* each boundary, before the interrupt check */
   void (*fetch_hook)(alpha_state_t *s, uint32_t ins);  /* after each good fetch */
-  bool cc_from_trace;
-  uint64_t cc_trace_value;
+  bool from_trace;
+  uint64_t trace_result;
 
   /* PAL-in-C state (system_mode scoping path only, retired as the
    * real OSF PAL takes over in phase 1) */

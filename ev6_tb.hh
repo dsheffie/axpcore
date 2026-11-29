@@ -22,9 +22,14 @@ struct ev6_tbe_t {
 };
 
 struct ev6_tb_t {
-  static const int N = 128;
-  ev6_tbe_t e[N];
+  static const int N_HW = 128;    /* the 21264 */
+  static const int N_MAX = 1024;  /* ES40-Emu's software TB (lockstep compat) */
+  ev6_tbe_t e[N_MAX];
   int rr;
+  int N = N_HW;   /* alpha_state_t is memset : boot_srm sets it again */
+  /* lockstep compat with ES40-Emu : a fill that matches an existing entry
+   * overwrites it instead of taking the round-robin slot */
+  bool replace_match = false;
 
   static uint64_t vpn(uint64_t va) {
     return (va >> 13) & 0x7ffffffffUL;
@@ -35,9 +40,16 @@ struct ev6_tb_t {
   bool match(const ev6_tbe_t &x, uint64_t va, uint32_t asn) const {
     return x.valid && (x.asm_ || (x.asn == asn)) && (((x.tag ^ vpn(va)) & ~gh_lo(x.gh)) == 0);
   }
+  mutable int last = 0;
   int lookup(uint64_t va, uint32_t asn) const {
+    /* compat mode : ES40-Emu tries its last hit first; the 21264 mode keeps
+     * the exact lowest-index-wins scan of ev6_tb.sv */
+    if(replace_match && match(e[last], va, asn)) {
+      return last;
+    }
     for(int i = 0; i < N; i++) {
       if(match(e[i], va, asn)) {
+	last = i;
 	return i;
       }
     }
@@ -51,7 +63,12 @@ struct ev6_tb_t {
   /* PTE write : ITB_PTE carries PFN in [43:13], DTB_PTE in [62:32];
    * the protection / GH / ASM fields share one layout */
   void fill(uint64_t tag_va, uint64_t pte, uint32_t asn, bool iside) {
-    ev6_tbe_t &x = e[rr];
+    int slot = replace_match ? lookup(tag_va, asn) : -1;
+    if(slot < 0) {
+      slot = rr;
+      rr = (rr + 1) % N;
+    }
+    ev6_tbe_t &x = e[slot];
     x.valid = true;
     x.tag = vpn(tag_va);
     x.asn = asn;
@@ -61,7 +78,6 @@ struct ev6_tb_t {
     x.re = (pte >> 8) & 0xf;
     x.we = iside ? 0 : (pte >> 12) & 0xf;
     x.fo = iside ? 0 : (pte >> 1) & 3;
-    rr = (rr + 1) % N;
   }
   /* ITB_IA leaves the round-robin pointer alone; DTB_IA resets it */
   void ia(bool reset_ptr) {

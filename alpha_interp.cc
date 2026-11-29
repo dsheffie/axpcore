@@ -274,8 +274,8 @@ static const uint32_t EV6_CHIP_ID = 0x21;   /* I_CTL[29:24] : EV68CB, as ES40-Em
  * the count is retired instructions (deterministic); lockstep takes the
  * golden trace's value. */
 static uint64_t ev6_cc(const alpha_state_t *s) {
-  if(s->cc_from_trace) {
-    return s->cc_trace_value;
+  if(s->from_trace) {
+    return s->trace_result;
   }
   uint64_t cnt = s->cc_ena ? (s->cc_base + (s->icnt - s->cc_icnt0)) : s->cc_base;
   return (s->ipr[EV6_CC] & 0xffffffff00000000UL) | (cnt & 0xffffffffUL);
@@ -391,7 +391,7 @@ static void ipr_write(alpha_state_t *s, uint32_t idx, uint64_t v) {
       s->dtb[0].fill(s->dtb_tag[0], v, (s->ipr[EV6_DTB_ASN0] >> 56) & 0xff, false);
       return;
     case EV6_DTB_PTE1:
-      s->dtb[1].fill(s->dtb_tag[1], v, (s->ipr[EV6_DTB_ASN1] >> 56) & 0xff, false);
+      s->dtb[s->dtb_unified ? 0 : 1].fill(s->dtb_tag[1], v, (s->ipr[EV6_DTB_ASN1] >> 56) & 0xff, false);
       return;
     case EV6_DTB_IS0:
       s->dtb[0].is(v, (s->ipr[EV6_DTB_ASN0] >> 56) & 0xff);

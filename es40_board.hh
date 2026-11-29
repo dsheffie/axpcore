@@ -124,6 +124,8 @@ struct es40_board_t : public board_t {
     uint8_t elcr;       /* 1 = level triggered */
     uint8_t icw2;       /* vector base */
     uint8_t icw3, icw4;
+    uint8_t icw2_raw;   /* as written, for the M1543C 6Fh shadow */
+    uint8_t ocw2, ocw3; /* last written, same */
     int init_step;      /* 0 = operational, else next ICW expected */
     bool icw4_needed, single;
     bool read_isr;      /* OCW3 RR/RIS */
@@ -160,6 +162,8 @@ struct es40_board_t : public board_t {
     uint16_t addr[8], count[8];
     uint8_t page[16];   /* 0x80-0x8f */
     uint8_t mask[2];
+    uint8_t mode[8];    /* per-channel mode register (written byte) */
+    uint8_t request[2]; /* software request bits, one per channel */
   } dma;
 
   /* 8042 keyboard controller (0x60 data, 0x64 status/command) */
@@ -200,6 +204,10 @@ struct es40_board_t : public board_t {
     uint32_t remaining;    /* sectors still to transfer */
     uint16_t buf[256 * 128];
     uint32_t ptr, size;    /* words */
+    /* Bus Master IDE (M1543C datasheet M5229 BAR4 block, SFF-8038i) */
+    uint8_t bm_cmd;        /* <3> direction, <0> start */
+    uint8_t bm_status;     /* <6:5> DMA capable, <2> interrupt, <1> error, <0> active */
+    uint32_t bm_prd;       /* descriptor table pointer <31:2> */
   } ide[2];
 
   /* standalone console input : typed into COM1 once SRM first prints
@@ -223,6 +231,9 @@ struct es40_board_t : public board_t {
   bool attach_disk(int ch, int unit, const char *fn);
   void ide_reset_chan(int ch);
   void ide_irq(int ch, bool level);
+  bool bm_claims(uint32_t port) const;
+  uint8_t bm_read8(uint32_t off);
+  void bm_write8(uint32_t off, uint8_t v);
   void ide_command(int ch, uint8_t cmd);
   void ide_identify(int ch);
   bool ide_load_block(int ch);
@@ -241,6 +252,12 @@ struct es40_board_t : public board_t {
   void dma_reset();
   uint8_t dma_read(uint32_t port);
   void dma_write(uint32_t port, uint8_t v);
+  uint8_t ali_shadow_read(uint8_t sel);
+  bool ali_shadow_zero = false;
+  /* lockstep : ES40-Emu's BM IDE status reports DMA capable for every
+   * attached disk instead of holding what software wrote, and sets the
+   * interrupt bit only on DMA completion, not on any IDE interrupt edge */
+  bool bm_es40 = false;  /* lockstep : ES40-Emu reads the 8254/8259 shadows as 0 */
   void kbc_reset();
   void kbc_push(uint8_t v);
   uint8_t kbc_read(uint32_t port);
@@ -262,6 +279,7 @@ struct es40_board_t : public board_t {
   void uart_write(int n, uint32_t off, uint8_t v);
   void isa_irq(int irq, bool level);
   void sio_reset();
+  void sio_cfg_reset();
   uint8_t sio_read(uint32_t port);
   void sio_write(uint32_t port, uint8_t v);
   uint64_t isa_read(uint32_t port, int bytes);

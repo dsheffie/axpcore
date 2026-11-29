@@ -324,6 +324,23 @@ static bool boot_srm(alpha_state_t *s, const char *fn, uint32_t mem_bits) {
   return true;
 }
 
+/* a flash that carries the partitioned ES40 layout (CPQ header at the
+ * SRM partition, signature "CPQ\0" at +0x14) holds the console the SROM
+ * really boots : its self-decompressing payload follows the 0x40-byte
+ * header and loads at the same PA as the cl67srmrom.exe payload */
+static const uint32_t FLASH_SRM_OFF = 0x10000;
+static const uint32_t FLASH_SRM_LEN = 0xe0000;
+static const uint32_t FLASH_CPQ_HDR = 0x40;
+
+static bool boot_srm_flash(alpha_state_t *s, const uint8_t *flash) {
+  const uint8_t *sig = flash + FLASH_SRM_OFF + 0x14;
+  if(!(sig[0] == 'C' && sig[1] == 'P' && sig[2] == 'Q' && sig[3] == 0)) {
+    return false;
+  }
+  memcpy(s->mem + SRM_LOAD_PA, flash + FLASH_SRM_OFF + FLASH_CPQ_HDR, FLASH_SRM_LEN - FLASH_CPQ_HDR);
+  return true;
+}
+
 /* lockstep against ES40-Emu (es40-trace) : one record per fetched
  * instruction, pc | palmode, the instruction, and a hash of the 31
  * visible integer registers before it executes.  aux = the previous
@@ -571,6 +588,8 @@ int main(int argc, char *argv[]) {
   bool es40_tb = false;
   bool es40_prefetch = false;
   bool es40_fpcr = false;
+  bool es40_shadow = false;
+  bool es40_bmide = false;
   std::string flash_img, toy_img, dpr_img, disk0, console_in, console_prompt;
   uint64_t maxicnt = ~0UL;
   bool dump_icnt = false;
@@ -592,6 +611,8 @@ int main(int argc, char *argv[]) {
       ("toy", po::value<std::string>(&toy_img), "ES40 CMOS image (256 bytes)")
       ("dpr", po::value<std::string>(&dpr_img), "ES40 DPR image (ES40-Emu dpr.rom)")
       ("es40-prefetch", po::bool_switch(&es40_prefetch), "loads to R31/F31 as ES40-Emu models them (no translation, no fault) instead of the 21264's faulting prefetch (HRM 2.6) : keeps lockstep")
+      ("es40-bmide", po::bool_switch(&es40_bmide), "BM IDE status as ES40-Emu has it (DMA capable = attached disks; interrupt bit only from DMA) instead of the datasheet's software-set bits and IDE interrupt edge : keeps lockstep")
+      ("es40-shadow", po::bool_switch(&es40_shadow), "M1543C 6Fh reads the 8254/8259 shadows as 0, as ES40-Emu does, instead of the written ICW/OCW/count values (datasheet 6Eh/6Fh) : keeps lockstep")
       ("es40-fpcr", po::bool_switch(&es40_fpcr), "FP exceptions set the FPCR status bits in hardware, as ES40-Emu does, instead of leaving them to the ARITH PALcode (HRM 6.7.1) : keeps lockstep")
       ("es40-tb", po::bool_switch(&es40_tb), "TBs as ES40-Emu models them (1024 entries, replace on match, one DTB) instead of the 21264's 128-entry round-robin : keeps TB misses in lockstep")
       ("maxicnt,m", po::value<uint64_t>(&maxicnt)->default_value(~0UL), "maximum icnt")
@@ -631,6 +652,9 @@ int main(int argc, char *argv[]) {
        (!disk0.empty() && !g_board->attach_disk(0, 0, disk0.c_str()))) {
       return -1;
     }
+    if(!flash_img.empty() && boot_srm_flash(s, g_board->flash.mem)) {
+      fprintf(stderr, "alpha_iss: console loaded from the flash SRM partition\n");
+    }
     s->pre_hook = board_pre_hook;   /* golden mode replaces it */
     if(!console_in.empty()) {
       g_board->console_input = console_in + "\r";
@@ -647,6 +671,8 @@ int main(int argc, char *argv[]) {
     }
     s->prefetch_nop = es40_prefetch;
     s->fpcr_hw_sticky = es40_fpcr;
+    g_board->ali_shadow_zero = es40_shadow;
+    g_board->bm_es40 = es40_bmide;
     if(!golden.empty()) {
       g_golden = fopen(golden.c_str(), "rb");
       if(g_golden == nullptr) {

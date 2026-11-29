@@ -281,11 +281,18 @@ void es40_board_t::sio_reset() {
   sio.key_pos = 0;
   sio.config_mode = false;
   sio.index = 0;
-  memset(sio.chip, 0, sizeof(sio.chip));
-  memset(sio.ldn, 0, sizeof(sio.ldn));
   fdc_dor = 0;      /* FDC H/W reset state (Table 4-4-6) */
   fdc_tdr = 0;
   fdc_dsr = 0x02;
+  sio_cfg_reset();
+}
+
+/* the configuration registers' defaults ("Hard reset, Soft reset default
+ * values", datasheet 4.4.1; the two columns agree).  index 02h bit 0 reloads
+ * them without leaving configuration mode */
+void es40_board_t::sio_cfg_reset() {
+  memset(sio.chip, 0, sizeof(sio.chip));
+  memset(sio.ldn, 0, sizeof(sio.ldn));
   sio.chip[0x20] = 0x43;  /* ALi device identification (RO) */
   sio.chip[0x21] = 0x15;
   sio.chip[0x2d] = 0x20;
@@ -296,13 +303,13 @@ void es40_board_t::sio_reset() {
   fdc[0xf0] = 0x08; fdc[0xf1] = 0x00; fdc[0xf2] = 0xff; fdc[0xf4] = 0x00;
   uint8_t *lpt = sio.ldn[3];
   lpt[0x60] = 0x03; lpt[0x61] = 0x78; lpt[0x70] = 0x05; lpt[0x74] = 0x04;
-  lpt[0xf0] = 0x0c; lpt[0xf1] = 0x05;
+  lpt[0xf0] = 0x8c; lpt[0xf1] = 0x85;
   uint8_t *u1 = sio.ldn[4];
   u1[0x60] = 0x03; u1[0x61] = 0xf8; u1[0x70] = 0x04;
-  u1[0xf0] = 0x00; u1[0xf1] = 0x02; u1[0xf2] = 0x0c;
+  u1[0xf0] = 0x00; u1[0xf1] = 0x00; u1[0xf2] = 0x0c;
   uint8_t *u2 = sio.ldn[5];
   u2[0x60] = 0x02; u2[0x61] = 0xf8; u2[0x70] = 0x03;
-  u2[0xf0] = 0x00; u2[0xf1] = 0x02; u2[0xf2] = 0x0c;
+  u2[0xf0] = 0x00; u2[0xf1] = 0x00; u2[0xf2] = 0x0c;
   uint8_t *kbc = sio.ldn[7];
   kbc[0x70] = 0x01; kbc[0x72] = 0x00;
 }
@@ -352,7 +359,7 @@ void es40_board_t::sio_write(uint32_t port, uint8_t v) {
       {
       case 0x02: /* soft reset of the configuration registers, self-clearing */
 	if(v & 1) {
-	  unmodelled("superio soft reset", 0x801fc000371UL, 1, true, v);
+	  sio_cfg_reset();
 	}
 	return;
       case 0x07:
@@ -595,6 +602,26 @@ uint8_t es40_board_t::pic_iack() {
 
 uint8_t es40_board_t::pic_read(int n, uint32_t off) {
   pic_t &p = pic[n];
+  if((off == 0) && s->from_trace) {
+    /* the golden's IRR follows its wall-clock PIT : take what it read and
+     * adopt it, so the ISS PIC state stays the golden's */
+    uint8_t v = s->trace_result & 0xff;
+    if(p.poll) {
+      p.poll = false;
+      if(v & 0x80) {
+	p.irr &= ~(1 << (v & 7));
+	p.isr |= 1 << (v & 7);
+      }
+    }
+    else if(p.read_isr) {
+      p.isr = v;
+    }
+    else {
+      p.irr = v;
+    }
+    pic_update();
+    return v;
+  }
   if(off == 0) {
     if(p.poll) {
       /* poll : 0x80 | level, acknowledges like INTA */
@@ -630,6 +657,7 @@ void es40_board_t::pic_write(int n, uint32_t off, uint8_t v) {
     }
     else if((v & 0x18) == 0x08) {
       /* OCW3 */
+      p.ocw3 = v;
       if(v & 0x02) {
 	p.read_isr = v & 1;
       }
@@ -637,6 +665,7 @@ void es40_board_t::pic_write(int n, uint32_t off, uint8_t v) {
     }
     else {
       /* OCW2 : EOI flavours (rotation is not used by SRM/Linux here) */
+      p.ocw2 = v;
       uint32_t r = (v >> 5) & 7;
       if((r == 1) || (r == 5)) {         /* non-specific EOI */
 	for(int i = 0; i < 8; i++) {
@@ -660,6 +689,7 @@ void es40_board_t::pic_write(int n, uint32_t off, uint8_t v) {
     {
     case 2: /* ICW2 */
       p.icw2 = v & 0xf8;
+      p.icw2_raw = v;
       p.init_step = p.single ? (p.icw4_needed ? 4 : 0) : 3;
       return;
     case 3: /* ICW3 */
@@ -862,9 +892,16 @@ void es40_board_t::dma_write(uint32_t port, uint8_t v) {
     case 12: /* clear byte pointer flip-flop */
       dma.ff[c] = false;
       break;
+    case 9:  /* request : bit 2 set/reset, bits 1:0 channel */
+      dma.request[c] = (v & 4) ? (dma.request[c] | (1 << (v & 3))) : (dma.request[c] & ~(1 << (v & 3)));
+      break;
+    case 11: /* mode : bits 1:0 select the channel */
+      dma.mode[(c ? 4 : 0) + (v & 3)] = v;
+      break;
     case 13: /* master clear */
       dma.ff[c] = false;
       dma.mask[c] = 0x0f;
+      dma.request[c] = 0;
       break;
     case 14: /* clear mask register */
       dma.mask[c] = 0;
@@ -878,11 +915,72 @@ void es40_board_t::dma_write(uint32_t port, uint8_t v) {
     }
 }
 
+/* M1543C 6Eh/6Fh (ISPSS / ISPSD) : 6Eh<7:5> picks the device, <4:0> the
+ * port, and 6Fh reads back state the ports themselves don't return.
+ * "master 8237" is the 16-bit pair at C0h (channels 4-7) that the 8-bit
+ * one cascades into.  the datasheet leaves the nibble order of the
+ * combined request/mask byte open : request is the high nibble here, as
+ * ES40-Emu has it */
+uint8_t es40_board_t::ali_shadow_read(uint8_t sel) {
+  uint32_t dev = sel >> 5;
+  uint32_t r = sel & 0x1f;
+  if((dev == 1) || (dev == 2) || (dev == 3)) {
+    if(ali_shadow_zero) {
+      return 0;
+    }
+    if(dev == 1) {   /* 8254 : programmed count, low then high byte */
+      if(r > 5) {
+	return 0;
+      }
+      uint32_t v = pit[r >> 1].reload;
+      return (r & 1) ? ((v >> 8) & 0xff) : (v & 0xff);
+    }
+    /* 8259 : the fields of the "M8259's Supported Shadow I/O ports" table;
+     * the ICW3 rows are fixed (master 04h, slave 02h) */
+    const pic_t &p = pic[dev - 2];
+    switch(r)
+      {
+      case 0: return 0x10 | (p.single ? 2 : 0) | (p.icw4_needed ? 1 : 0);
+      case 1: return p.icw2_raw;
+      case 2: return (dev == 2) ? 0x04 : 0x02;
+      case 3: return (p.icw4 & 0x12) | 0x01;
+      case 4: return p.imr;
+      case 5: return p.ocw2 & 0xe0;
+      case 6: return 0x4a | (p.ocw3 & 0x25);
+      default: return 0;
+      }
+  }
+  if((dev != 4) && (dev != 5)) {
+    return 0;   /* reserved device */
+  }
+  int c = (dev == 4) ? 1 : 0;
+  if(r < 4) {
+    return dma.mode[4*c + r];
+  }
+  if(r == 4) {
+    return static_cast<uint8_t>((dma.request[c] << 4) | (dma.mask[c] & 0x0f));
+  }
+  if(r > 0x14) {
+    return 0;   /* reserved */
+  }
+  uint32_t off = r - 5;
+  int ch = 4*c + off/4;
+  uint16_t v = (off & 2) ? dma.count[ch] : dma.addr[ch];
+  return (off & 1) ? (v >> 8) : (v & 0xff);
+}
+
 /* ---- 8042 keyboard controller ---- */
 void es40_board_t::kbc_reset() {
   memset(&kbc, 0, sizeof(kbc));
-  kbc.status = 0x14;   /* SYS flag, keyboard not inhibited */
-  kbc.ccb = 0x45;      /* translate, sys, kbd irq */
+  /* keyboard not inhibited; SYS (bit 2) is 0 at power-on until a passing
+   * self test or a command byte with bit 2 sets it (PC/AT TR); C/D (bit 3)
+   * has no defined power-on state : 1 here, as the reference has it */
+  kbc.status = 0x18;
+  /* the M1543C datasheet leaves the KBC firmware's power-on command byte
+   * open (on the PC/AT the BIOS writes it) : translate, aux disabled, IRQ12
+   * and IRQ1 enabled, as the reference has it.  reads return bit 2 as the
+   * SYS flag and bit 3 as 0 */
+  kbc.ccb = 0x63;
 }
 
 void es40_board_t::kbc_push(uint8_t v) {
@@ -914,12 +1012,12 @@ void es40_board_t::kbc_write(uint32_t port, uint8_t v) {
     kbc.status |= 0x08;   /* last write was a command */
     switch(v)
       {
-      case 0x20: kbc_push(kbc.ccb); break;          /* read command byte */
+      case 0x20: kbc_push((kbc.ccb & ~0x0c) | (kbc.status & 0x04)); break;  /* read command byte */
       case 0x60: kbc.pending_cmd = v; break;        /* write command byte */
       case 0xa7: kbc.ccb |= 0x20; break;            /* disable aux */
       case 0xa8: kbc.ccb &= ~0x20; break;           /* enable aux */
       case 0xa9: kbc_push(0x00); break;             /* aux interface test */
-      case 0xaa: kbc_push(0x55); break;             /* self test */
+      case 0xaa: kbc_push(0x55); kbc.status |= 0x04; break;  /* self test passed : SYS */
       case 0xab: kbc_push(0x00); break;             /* keyboard interface test */
       case 0xad: kbc.ccb |= 0x10; break;            /* disable keyboard */
       case 0xae: kbc.ccb &= ~0x10; break;           /* enable keyboard */
@@ -932,6 +1030,7 @@ void es40_board_t::kbc_write(uint32_t port, uint8_t v) {
   kbc.status &= ~0x08;
   if(kbc.pending_cmd == 0x60) {
     kbc.ccb = v;
+    kbc.status = (kbc.status & ~0x04) | (v & 0x04);   /* SYS follows CCB<2> */
     kbc.pending_cmd = 0;
     return;
   }
@@ -1033,7 +1132,7 @@ uint64_t es40_board_t::pci_cfg_read(int hose, uint32_t a, int bytes) {
       }
     }
     if((dev == 7) && (r == 0x6f)) {
-      unmodelled("ali 6Fh DMA shadow", 0x801fe000000UL | a, bytes, false, 0);
+      b = ali_shadow_read(f.cfg[0x6e]);
     }
     v |= static_cast<uint64_t>(b) << (8*i);
   }
@@ -1392,8 +1491,72 @@ void es40_board_t::ide_reset_chan(int ch) {
 
 /* INTRQ -> IRQ14 / IRQ15 (M1543C 44h / 75h defaults), masked by nIEN */
 void es40_board_t::ide_irq(int ch, bool level) {
+  bool was = ide[ch].intrq && !ide[ch].nien;
   ide[ch].intrq = level;
-  isa_irq(ch ? 15 : 14, level && !ide[ch].nien);
+  bool now = level && !ide[ch].nien;
+  if(now && !was && !bm_es40) {
+    ide[ch].bm_status |= 0x04;   /* BM status <2> : rising edge of the IDE interrupt */
+  }
+  isa_irq(ch ? 15 : 14, now);
+}
+
+/* Bus Master IDE registers : 16 bytes at BAR4 (M5229 20h, I/O) while the
+ * function's I/O decode (04h<0>) is on.  primary at +0, secondary at +8 :
+ * +0 command, +2 status, +4..+7 descriptor table pointer, the odd bytes
+ * device specific (read 0).  no transfer engine yet : a start with a DMA
+ * command pending is reported */
+bool es40_board_t::bm_claims(uint32_t port) const {
+  const uint8_t *cfg = pci[15].cfg;
+  uint32_t base = ((static_cast<uint32_t>(cfg[0x21]) << 8) | cfg[0x20]) & 0xfff0;
+  return (cfg[0x04] & 1) && (cfg[0x20] & 1) && (base != 0) && (port >= base) && (port < base + 16);
+}
+
+uint8_t es40_board_t::bm_read8(uint32_t off) {
+  ide_chan_t &c = ide[(off >> 3) & 1];
+  uint32_t r = off & 7;
+  switch(r)
+    {
+    case 0: return c.bm_cmd;
+    case 2:
+      if(bm_es40) {
+	return (c.bm_status & 0x07) | (c.drv[0].present ? 0x20 : 0) | (c.drv[1].present ? 0x40 : 0);
+      }
+      return c.bm_status;
+    case 4: case 5: case 6: case 7: return (c.bm_prd >> (8*(r - 4))) & 0xff;
+    default: return 0;
+    }
+}
+
+void es40_board_t::bm_write8(uint32_t off, uint8_t v) {
+  int ch = (off >> 3) & 1;
+  ide_chan_t &c = ide[ch];
+  uint32_t r = off & 7;
+  switch(r)
+    {
+    case 0:
+      if((v & 1) && !(c.bm_cmd & 1)) {
+	unmodelled("IDE bus master start", 0x801fc000000UL | off, 1, true, v);
+      }
+      if(!(v & 1)) {
+	c.bm_status &= ~0x01;   /* stop clears active */
+      }
+      c.bm_cmd = v & 0x09;
+      return;
+    case 2:
+      c.bm_status = (c.bm_status & 0x01) | (v & 0x60) | (c.bm_status & 0x06 & ~v);
+      if(bm_es40 && (v & 1)) {
+	c.bm_status &= ~0x01;   /* ES40-Emu : writing 1 to active clears it */
+      }
+      return;
+    case 4: case 5: case 6: case 7: {
+      uint32_t sh = 8*(r - 4);
+      c.bm_prd = (c.bm_prd & ~(0xffU << sh)) | (static_cast<uint32_t>(v) << sh);
+      c.bm_prd &= ~3U;
+      return;
+    }
+    default:
+      return;
+    }
 }
 
 uint64_t es40_board_t::ide_lba(int ch) const {
@@ -1724,6 +1887,15 @@ uint8_t es40_board_t::fdc_read(uint32_t port) {
   uint32_t off = port - ((static_cast<uint32_t>(f[0x60]) << 8) | f[0x61]);
   switch(off)
     {
+    case 0:
+    case 1:
+      /* SRA / SRB : PS/2 mode only; in AT mode (LDN 0 F0h<3>) SD[7:0] are
+       * tri-state, so the read floats high like an empty port */
+      if(f[0xf0] & 0x08) {
+	return 0xff;
+      }
+      unmodelled("FDC PS/2 status register read", 0x801fc000000UL | port, 1, false, 0);
+      return 0xff;
     case 2: return fdc_dor;
     case 3: return fdc_tdr & 3;   /* <7:2> undriven; the reference reads them 0 */
     case 4: return (fdc_dor & 4) ? 0x80 : 0x00;  /* MSR : RQM once out of reset (DOR nRESET) */
@@ -1737,6 +1909,9 @@ void es40_board_t::fdc_write(uint32_t port, uint8_t v) {
   uint32_t off = port - ((static_cast<uint32_t>(f[0x60]) << 8) | f[0x61]);
   switch(off)
     {
+    case 0:
+    case 1:
+      return;   /* SRA / SRB are read only (Table 4-3) */
     case 2: fdc_dor = v; return;
     case 3: fdc_tdr = v & 3; return;
     case 4: fdc_dsr = v; return;
@@ -1752,6 +1927,15 @@ static bool is_dma_port(uint32_t port) {
 uint64_t es40_board_t::isa_read(uint32_t port, int bytes) {
   if(is_dma_port(port)) {
     return dma_read(port);
+  }
+  if(bm_claims(port)) {
+    const uint8_t *cfg = pci[15].cfg;
+    uint32_t base = ((static_cast<uint32_t>(cfg[0x21]) << 8) | cfg[0x20]) & 0xfff0;
+    uint64_t v = 0;
+    for(int i = 0; i < bytes; i++) {
+      v |= static_cast<uint64_t>(bm_read8((port - base + i) & 15)) << (8*i);
+    }
+    return v;
   }
   if((port >= 0x1f0) && (port <= 0x1f7)) {
     return ide_read(0, port - 0x1f0, bytes, false);
@@ -1815,6 +1999,14 @@ uint64_t es40_board_t::isa_read(uint32_t port, int bytes) {
 void es40_board_t::isa_write(uint32_t port, uint64_t v, int bytes) {
   if(is_dma_port(port)) {
     dma_write(port, v);
+    return;
+  }
+  if(bm_claims(port)) {
+    const uint8_t *cfg = pci[15].cfg;
+    uint32_t base = ((static_cast<uint32_t>(cfg[0x21]) << 8) | cfg[0x20]) & 0xfff0;
+    for(int i = 0; i < bytes; i++) {
+      bm_write8((port - base + i) & 15, (v >> (8*i)) & 0xff);
+    }
     return;
   }
   if((port >= 0x1f0) && (port <= 0x1f7)) {

@@ -1139,6 +1139,9 @@ static void exec_body(alpha_state_t *s, alpha_t m, uint64_t pc, uint64_t &npc) {
 	s->lock_valid = false;
       }
       if(do_st) {
+	if(s->log_store) {
+	  s->log_store(pc, pa, s->gpr[m.m.ra]);   /* as stl / stq log it */
+	}
 	if(qw) {
 	  s->phys_store64(pa, s->gpr[m.m.ra]);
 	}

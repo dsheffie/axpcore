@@ -156,6 +156,33 @@ against ES40-Emu running the same ROM/disk.
 - exit : directed PAL tests then the phase-1 Linux boot in lockstep
   RTL vs ISS; area re-measured (target : fits the ZU3EG at 100 MHz)
 
+**status 2026-11-29 : step 2a (PAL mode skeleton) + physical hw_ld/hw_st done.**
+- exec.sv holds the IPR file (raw 256 x 64 by EV6 index, as alpha_iss
+  ipr[], plus PCTX field select, IER_CM bit select, I_CTL readback,
+  read-only EXC_ADDR/EXC_SUM/MM_STAT, SIRR mask, W1C I_STAT/DC_STAT)
+  and palmode.  mode changes happen only in serializing ops (hw_mtpr,
+  hw_ret, CALL_PAL) or exception entry, so decode reads them directly.
+- decode_alpha : hw_mfpr / hw_mtpr / hw_ret / hw_ld / hw_st (hw_ok =
+  palmode or kernel+HWE), CALL_PAL dispatch with the HRM 6.8.1 OPCDEC
+  rules (0xb0 stays the co-sim transport), PALshadow as a decode-time
+  rename : with palmode && SDE1, r4-r7 / r20-r23 are arch 64-71 (RAT
+  72 entries), CALL_PAL links into arch 71 (shadow r23).
+- exception entry reuses ARCH_FAULT -> WRITE_CSRS : exec forms
+  PAL_BASE + vector, writes EXC_ADDR = pc | palmode.  only OPCDEC is
+  routed to PAL so far; other faults still halt the co-sim.
+- hw_ld/hw_st have no TB yet : every type is a plain access with the
+  address forced aligned (no alignment traps); type 001 = LL/SC.
+- harness : rv64_core --palcode <elf> loads the PAL image (checker
+  too) and plays reset PAL (PAL_BASE, I_CTL[SDE1]) through DPI; the
+  checker compares both register sets of the PALshadow pair and steps
+  over the faulting instruction on PAL exception entry.
+- gate : pal/phase1_pal under pal/toy_pal runs on the RTL with the
+  checker, output identical to alpha_iss; mutation-checked (shadow
+  remap off, PCTX without field select : both caught).
+- open : TB / IC_FLUSH / CC IPR side effects (2c), lock force-fail on
+  trap delivery (HRM D.23), CALL_PAL is serializing here (the 21264
+  is not - performance only), the remaining traps and interrupts (2d).
+
 ### phase 3 - FPGA platform + Linux on silicon
 - SoC shell for the ES40 devices (as henry : PL device models where
   timing needs them, ARM-side otherwise), console over the ARM, disk

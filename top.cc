@@ -193,6 +193,21 @@ LOAD(mtval);
 LOAD(icnt);
 #undef LOAD
 
+/* 21264 PAL substrate reset state for exec (--palcode) : the harness
+ * plays the reset PAL, as alpha_iss's loader does */
+static bool g_pal_en = false;
+static uint64_t g_pal_base = 0;
+static uint64_t g_i_ctl = 0;
+int load_pal_en() {
+  return g_pal_en ? 1 : 0;
+}
+long long load_pal_base() {
+  return g_pal_base;
+}
+long long load_i_ctl() {
+  return g_i_ctl;
+}
+
 uint64_t schedules[2] = {0};
 uint64_t schedules_alloc[2] = {0};
 
@@ -613,13 +628,58 @@ static long long lrc = -1;
 /* RTL architectural FP registers (retire ptrs 32-63 = f0-f31); the
  * integer side lives in s->gpr */
 static uint64_t g_rtl_fpr[32] = {0};
+/* RTL PALshadow registers (retire ptrs 64-71, decode_alpha int_reg) */
+static uint64_t g_rtl_shadow[8] = {0};
 static void rtl_write_arch(state_t *st, int ptr, uint64_t v) {
   if(ptr < 32) {
     st->gpr[ptr] = v;
   }
-  else {
+  else if(ptr < 64) {
     g_rtl_fpr[ptr - 32] = v;
   }
+  else {
+    g_rtl_shadow[ptr - 64] = v;
+  }
+}
+/* integer registers as the ISS sees them : while its shadow set is live
+ * (palmode && SDE1) gpr[4-7,20-23] are the RTL's shadow registers and
+ * ssa->shadow[] holds the RTL's normal ones, else the other way round.
+ * a cycle-counter read legitimately differs - adopt the RTL value */
+static int shadow_slot(int r) {
+  for(int k = 0; k < 8; k++) {
+    if(k_ev6_shadow_gpr[k] == r) {
+      return k;
+    }
+  }
+  return -1;
+}
+static bool alpha_gpr_diverged(alpha_state_t *a, state_t *st, uint64_t pc, const char *port) {
+  bool d = false;
+  for(int i = 0; i < 32; i++) {
+    int k = shadow_slot(i);
+    uint64_t &r = ((k >= 0) && a->shadow_active) ? g_rtl_shadow[k] : reinterpret_cast<uint64_t&>(st->gpr[i]);
+    if(a->gpr[i] != r) {
+      if(a->did_rpcc) {
+	a->gpr[i] = r;
+	continue;
+      }
+      std::cout << "alpha reg r" << i << " mismatch" << port << " : rtl "
+		<< std::hex << r << ", sim " << a->gpr[i]
+		<< " at pc " << pc << std::dec << "\n";
+      d = true;
+    }
+  }
+  for(int k = 0; k < 8; k++) {
+    int i = k_ev6_shadow_gpr[k];
+    uint64_t r = a->shadow_active ? static_cast<uint64_t>(st->gpr[i]) : g_rtl_shadow[k];
+    if(a->shadow[k] != r) {
+      std::cout << "alpha " << (a->shadow_active ? "off-duty r" : "shadow r") << i << " mismatch" << port
+		<< " : rtl " << std::hex << r << ", sim " << a->shadow[k]
+		<< " at pc " << pc << std::dec << "\n";
+      d = true;
+    }
+  }
+  return d;
 }
 static bool alpha_fpr_diverged(alpha_state_t *a, uint64_t pc, const char *port) {
   bool d = false;
@@ -979,6 +1039,7 @@ int main(int argc, char **argv) {
   // Initialize Verilators variables
   std::string sysArgs, pipelog;
   std::string rv32_binary = "dhrystone3";
+  std::string palimage;
   std::string retire_name;
   bool window, retiretrace = false, verbose = false;
   uint64_t heartbeat = 1UL<<36, start_trace_at = ~0UL;
@@ -1001,6 +1062,7 @@ int main(int argc, char **argv) {
       ("checker,c", po::value<bool>(&enable_checker)->default_value(true), "use checker")
       ("isdump,d", po::value<bool>(&use_checkpoint)->default_value(false), "is a dump")
       ("file,f", po::value<std::string>(&rv32_binary), "mips binary")
+      ("palcode", po::value<std::string>(&palimage), "alpha PAL image (ELF, 32KB-aligned entry = PAL_BASE) : real CALL_PAL / OPCDEC dispatch")
       ("heartbeat,h", po::value<uint64_t>(&heartbeat)->default_value(1UL<<24), "heartbeat for stats")
       ("memlat,m", po::value<uint64_t>(&mem_lat)->default_value(4), "memory latency")
       ("pipelog,p", po::value<std::string>(&pipelog), "log for pipeline tracing")
@@ -1086,6 +1148,26 @@ int main(int argc, char **argv) {
     ssa = new alpha_state_t;
     memset(ssa, 0, sizeof(*ssa));
     ssa->mem = mmap4G();
+    if(not(palimage.empty())) {
+      uint64_t pal_entry = 0;
+      if(not(load_alpha_elf(palimage.c_str(), s->mem, pal_entry) and
+	     load_alpha_elf(palimage.c_str(), ssa->mem, pal_entry))) {
+	std::cerr << "pal image load failed\n";
+	return -1;
+      }
+      if(pal_entry & ~EV6_PAL_BASE_MASK) {
+	std::cerr << "pal image entry " << std::hex << pal_entry << std::dec
+		  << " is not 32KB aligned (PAL_BASE[43:15])\n";
+	return -1;
+      }
+      /* PALshadow on, as the reset PAL leaves it (HRM 6.6) */
+      g_pal_en = true;
+      g_pal_base = pal_entry;
+      g_i_ctl = EV6_I_CTL_SDE1;
+      ssa->ipr[EV6_PAL_BASE] = pal_entry;
+      ssa->ipr[EV6_I_CTL] = EV6_I_CTL_SDE1;
+      ssa->pal_loaded = true;
+    }
     if(not(load_alpha_elf(rv32_binary.c_str(), s->mem, entry) and
 	   load_alpha_elf(rv32_binary.c_str(), ssa->mem, entry))) {
       std::cerr << "alpha elf load failed\n";
@@ -1212,6 +1294,13 @@ int main(int argc, char **argv) {
     }
     if(tb->retire_valid) {
       priv[tb->priv & 3] += tb->retire_valid + tb->retire_two_valid;
+    }
+    /* a PAL exception entry (took_exc) : the faulting instruction does
+     * not retire in the RTL, but the ISS counts it as executed - its
+     * effect is entering PAL.  step the checker over it; the next
+     * retired pc (the PAL vector) is compared as usual */
+    if(enable_checker and globals::is_alpha and g_pal_en and tb->took_exc) {
+      execAlpha(ssa);
     }
     
     if(tb->retire_valid and retiretrace) {
@@ -1377,19 +1466,8 @@ int main(int argc, char **argv) {
 	execAlpha(ssa);
 	bool adiverged = false;
 	{
-	  for(int i = 0; i < 32; i++) {
-	    if(ssa->gpr[i] != s->gpr[i]) {
-	      if(ssa->did_rpcc) {
-		/* cycle counter legitimately differs (cycles vs icnt) -
-		 * adopt the RTL value */
-		ssa->gpr[i] = s->gpr[i];
-		continue;
-	      }
-	      std::cout << "alpha reg r" << i << " mismatch : rtl "
-			<< std::hex << s->gpr[i] << ", sim " << ssa->gpr[i]
-			<< " at pc " << tb->retire_pc << std::dec << "\n";
-	      adiverged = true;
-	    }
+	  if(alpha_gpr_diverged(ssa, s, tb->retire_pc, "")) {
+	    adiverged = true;
 	  }
 	  if(alpha_fpr_diverged(ssa, tb->retire_pc, "")) {
 	    adiverged = true;
@@ -1595,17 +1673,8 @@ int main(int argc, char **argv) {
 	if(tb->retire_two_pc == ssa->pc) {
 	  execAlpha(ssa);
 	  bool bdiverged = false;
-	  for(int i = 0; i < 32; i++) {
-	    if(ssa->gpr[i] != s->gpr[i]) {
-	      if(ssa->did_rpcc) {
-		ssa->gpr[i] = s->gpr[i];
-		continue;
-	      }
-	      std::cout << "alpha reg r" << i << " mismatch (port b) : rtl "
-			<< std::hex << s->gpr[i] << ", sim " << ssa->gpr[i]
-			<< " at pc " << tb->retire_two_pc << std::dec << "\n";
-	      bdiverged = true;
-	    }
+	  if(alpha_gpr_diverged(ssa, s, tb->retire_two_pc, " (port b)")) {
+	    bdiverged = true;
 	  }
 	  if(alpha_fpr_diverged(ssa, tb->retire_two_pc, " (port b)")) {
 	    bdiverged = true;

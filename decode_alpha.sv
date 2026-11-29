@@ -35,6 +35,11 @@ module decode_alpha(
 		    fetch_cycle,
 `endif
 		    syscall_emu,
+		    pal_en,
+		    palmode,
+		    shadow_en,
+		    hw_ok,
+		    cm_kernel,
 		    uop);
 
    input logic [31:0] insn;
@@ -50,6 +55,20 @@ module decode_alpha(
    input logic [63:0]		fetch_cycle;
 `endif
    input logic			syscall_emu;
+   /* 21264 PAL substrate (PALCODE.md phase 2) :
+    *  pal_en    - a PAL image is loaded : CALL_PAL dispatches to PAL,
+    *              illegal opcodes vector to OPCDEC
+    *  palmode   - executing PALcode
+    *  shadow_en - palmode && I_CTL[SDE1] : r4-r7 / r20-r23 name the
+    *              PALshadow registers, arch 64-71 (HRM 6.6)
+    *  hw_ok     - the hw_* opcodes are legal (palmode, or kernel with
+    *              I_CTL[HWE])
+    *  cm_kernel - IER_CM[4:3] == kernel (privileged CALL_PAL) */
+   input logic			pal_en;
+   input logic			palmode;
+   input logic			shadow_en;
+   input logic			hw_ok;
+   input logic			cm_kernel;
    output	uop_t uop;
 
    /* 6'h01 is an unallocated alpha opcode - park faulted/irq slots
@@ -58,9 +77,25 @@ module decode_alpha(
    wire [5:0]	opc = (page_fault|irq|bad_page_permissions) ? 6'h01 : insn[31:26];
 
    localparam ZP = (`LG_PRF_ENTRIES-5);
-   wire [`LG_PRF_ENTRIES-1:0] ra = {{ZP{1'b0}}, insn[25:21]};
-   wire [`LG_PRF_ENTRIES-1:0] rb = {{ZP{1'b0}}, insn[20:16]};
-   wire [`LG_PRF_ENTRIES-1:0] rc = {{ZP{1'b0}}, insn[4:0]};
+   localparam SP = (`LG_PRF_ENTRIES-7);
+   /* PALshadow : with shadow_en, r4-r7 -> arch 64-67 and r20-r23 ->
+    * arch 68-71 ; every other register keeps its number */
+   function automatic logic [`LG_PRF_ENTRIES-1:0] int_reg(input logic [4:0] r, input logic sh);
+      logic t_is_sh;
+      t_is_sh = sh & ((r[4:2] == 3'b001) | (r[4:2] == 3'b101));
+      int_reg = t_is_sh ? {{SP{1'b0}}, 1'b1, 3'd0, r[4], r[1:0]} : {{ZP{1'b0}}, r};
+   endfunction // int_reg
+   wire [`LG_PRF_ENTRIES-1:0] ra = int_reg(insn[25:21], shadow_en);
+   wire [`LG_PRF_ENTRIES-1:0] rb = int_reg(insn[20:16], shadow_en);
+   wire [`LG_PRF_ENTRIES-1:0] rc = int_reg(insn[4:0], shadow_en);
+   /* CALL_PAL's linkage register is PALshadow r23 whatever SDE says */
+   wire [`LG_PRF_ENTRIES-1:0] w_shadow_r23 = {{SP{1'b0}}, 1'b1, 3'd0, 3'd7};
+   wire [7:0]	w_pal_func = insn[7:0];
+   /* HRM 6.8.1 : OPCDEC for 0x40-0x7f, > 0xbf, or privileged (< 0x40)
+    * outside kernel mode.  the function field is insn[25:0]; only the
+    * low 8 bits are architected, the rest must be zero */
+   wire		w_pal_func_ok = (insn[25:8] == 18'd0) &
+			(w_pal_func[7] ? (w_pal_func[6] == 1'b0) : ((w_pal_func[6] == 1'b0) & cm_kernel));
 
    wire		w_ra_is_z = (insn[25:21] == 5'd31);
    wire		w_rc_is_z = (insn[4:0] == 5'd31);
@@ -134,7 +169,23 @@ module decode_alpha(
 	case(opc)
 	  6'h00: /* call_pal */
 	    begin
-	       if(syscall_emu && ((insn[25:0] == 26'h83) || (insn[25:0] == 26'hb0)))
+	       if(pal_en && !(syscall_emu && (insn[25:0] == 26'hb0)))
+		 begin
+		    /* real dispatch (HRM 6.8.1).  0xb0 stays the co-sim
+		     * transport.  exec forms the entry offset from the
+		     * function (imm) and the link (next pc | palmode). */
+		    if(w_pal_func_ok)
+		      begin
+			 uop.op = CALL_PAL;
+			 uop.dst = w_shadow_r23;
+			 uop.dst_valid = 1'b1;
+			 uop.imm = {8'd0, w_pal_func};
+			 uop.serializing_op = 1'b1;
+			 uop.must_restart = 1'b1;
+			 uop.is_int = 1'b1;
+		      end
+		 end
+	       else if(syscall_emu && ((insn[25:0] == 26'h83) || (insn[25:0] == 26'hb0)))
 		 begin
 		    /* 0xb0 is our htif escape : magic-mem args via
 		     * tohost, results written back to memory by the
@@ -154,6 +205,83 @@ module decode_alpha(
 		    uop.is_int = 1'b1;
 		 end
 	    end // case: 6'h00
+	  6'h19: /* hw_mfpr (HRM 6.4.4) : Ra <- IPR[insn[15:8]] */
+	    begin
+	       if(hw_ok)
+		 begin
+		    uop.op = HW_MFPR;
+		    uop.dst = ra;
+		    uop.dst_valid = !w_ra_is_z;
+		    uop.imm = {8'd0, insn[15:8]};
+		    uop.serializing_op = 1'b1;
+		    uop.is_int = 1'b1;
+		 end
+	    end
+	  6'h1d: /* hw_mtpr (HRM 6.4.4) : IPR[insn[15:8]] <- Rb (Rb on EV6) */
+	    begin
+	       if(hw_ok)
+		 begin
+		    uop.op = HW_MTPR;
+		    uop.srcA = rb;
+		    uop.srcA_valid = 1'b1;
+		    uop.imm = {8'd0, insn[15:8]};
+		    uop.serializing_op = 1'b1;
+		    uop.must_restart = 1'b1;
+		    uop.is_int = 1'b1;
+		 end
+	    end
+	  6'h1b: /* hw_ld (HRM 6.4.1) : type [15:13], len [12] (1 = quad),
+		  * 12-bit signed disp.  no alignment traps : imm[15] tells the
+		  * AGU to force the address aligned (imm[14] = quad).  no TB
+		  * yet, so every type is a plain access; type 001 (physical
+		  * load-locked) sets the lock.  011 is reserved */
+	    begin
+	       if(hw_ok && (insn[15:13] != 3'b011))
+		 begin
+		    uop.op = (insn[15:13] == 3'b001) ? (insn[12] ? LRD : LRW) : (insn[12] ? LD : LW);
+		    uop.dst = ra;
+		    uop.dst_valid = !w_ra_is_z;
+		    uop.srcA = rb;
+		    uop.srcA_valid = 1'b1;
+		    uop.rvimm = {{(`M_WIDTH-12){insn[11]}}, insn[11:0]};
+		    uop.imm = {1'b1, insn[12], 14'd0};
+		    uop.is_mem = 1'b1;
+		    uop.serializing_op = (insn[15:13] == 3'b001);
+		 end
+	    end
+	  6'h1f: /* hw_st (HRM 6.4.2) : same layout; type 001 = physical
+		  * store-conditional, the lock flag back in Ra.  000 phys,
+		  * 010 virt, 110 virt/alt; the rest are reserved */
+	    begin
+	       if(hw_ok && ((insn[15:13] == 3'b000) || (insn[15:13] == 3'b001) ||
+			    (insn[15:13] == 3'b010) || (insn[15:13] == 3'b110)))
+		 begin
+		    uop.op = (insn[15:13] == 3'b001) ? (insn[12] ? SCD : SCW) : (insn[12] ? SD : SW);
+		    uop.dst = ra;
+		    uop.dst_valid = (insn[15:13] == 3'b001) & !w_ra_is_z;
+		    uop.srcA = rb;
+		    uop.srcA_valid = 1'b1;
+		    uop.srcB = ra;
+		    uop.srcB_valid = 1'b1;
+		    uop.rvimm = {{(`M_WIDTH-12){insn[11]}}, insn[11:0]};
+		    uop.imm = {1'b1, insn[12], 14'd0};
+		    uop.is_mem = 1'b1;
+		    uop.is_store = (insn[15:13] != 3'b001);
+		    uop.serializing_op = (insn[15:13] == 3'b001);
+		 end
+	    end
+	  6'h1e: /* hw_ret (HRM 6.4.3) : pc <- Rb & ~3, palmode <- Rb[0] */
+	    begin
+	       if(hw_ok)
+		 begin
+		    uop.op = HW_RET;
+		    uop.srcA = rb;
+		    uop.srcA_valid = 1'b1;
+		    uop.serializing_op = 1'b1;
+		    uop.must_restart = 1'b1;
+		    uop.is_int = 1'b1;
+		 end
+	    end
 	  6'h08: /* lda */
 	    begin
 	       uop.op = w_ra_is_z ? NOP : ADDI;

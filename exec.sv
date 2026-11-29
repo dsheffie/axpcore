@@ -38,6 +38,11 @@ import "DPI-C" function longint load_sscratch();
 import "DPI-C" function longint load_mepc();
 import "DPI-C" function longint load_mtval();
 import "DPI-C" function longint load_icnt();
+/* 21264 PAL substrate reset state (PALCODE.md phase 2) : the harness
+ * stands in for the reset PAL, as alpha_iss's loader does */
+import "DPI-C" function int load_pal_en();
+import "DPI-C" function longint load_pal_base();
+import "DPI-C" function longint load_i_ctl();
 
 
 import "DPI-C" function void report_exec(input int int_valid, 
@@ -78,6 +83,11 @@ module exec(clk,
 	    priv_update,
 	    page_table_root,
 	    paging_active,
+	    pal_en,
+	    palmode,
+	    shadow_en,
+	    hw_ok,
+	    cm_kernel,
 	    clear_tlb,
 	    mode64,
 	    retire,
@@ -144,6 +154,12 @@ module exec(clk,
    output logic [63:0] page_table_root;
    
    output logic	       paging_active;
+   /* 21264 PAL substrate state, to decode (decode_alpha) */
+   output logic	       pal_en;
+   output logic	       palmode;
+   output logic	       shadow_en;
+   output logic	       hw_ok;
+   output logic	       cm_kernel;
    
    output logic	      clear_tlb;
    input logic	      mode64;
@@ -382,6 +398,38 @@ module exec(clk,
     * mode, affects results) is written by the serializing mt_fpcr */
    logic	       t_is_fp, t_start_fdiv, t_wr_fpcr;
    logic [63:0]	       r_fpcr;
+   /* 21264 PAL substrate (PALCODE.md phase 2a) : the IPR file
+    * (21264/EV67 HRM Table 5-1), indexed like alpha_iss's ipr[] - a
+    * raw 256 x 64 store plus the side effects the substrate needs.
+    * written only by serializing hw_mtpr (nothing younger in flight)
+    * and by exception entry */
+   localparam IPR_EXC_ADDR = 8'h06;
+   localparam IPR_IVA_FORM = 8'h07;
+   localparam IPR_IER_CM = 8'h0b;
+   localparam IPR_SIRR = 8'h0c;
+   localparam IPR_ISUM = 8'h0d;
+   localparam IPR_EXC_SUM = 8'h0f;
+   localparam IPR_PAL_BASE = 8'h10;
+   localparam IPR_I_CTL = 8'h11;
+   localparam IPR_I_STAT = 8'h16;
+   localparam IPR_MM_STAT = 8'h27;
+   localparam IPR_DC_STAT = 8'h2a;
+   localparam IPR_PCTX = 8'h40;
+   localparam IPR_CC = 8'hc0;
+   localparam IPR_VA_FORM = 8'hc3;
+   localparam [63:0] PAL_BASE_MASK = 64'h00000fffffff8000;   /* [43:15] */
+   localparam [63:0] CM_MASK = 64'h18;                       /* IER_CM[4:3] */
+   localparam [63:0] IER_MASK = 64'h7fffffe000;              /* IER_CM[38:13] */
+   localparam [7:0] CHIP_ID = 8'h21;                         /* I_CTL[29:24] : EV68CB */
+   logic [63:0]	       r_ipr[255:0];
+   logic	       r_palmode, n_palmode;
+   logic	       r_pal_en;
+   logic	       t_wr_ipr, t_hw_ret, t_call_pal;
+   logic [63:0]	       t_ipr_rd;
+   logic [63:0]	       t_ipr_wmask;
+   logic [7:0]	       t_ipr_widx;
+   logic [63:0]	       t_ipr_wval;
+   logic	       t_ipr_unimpl;
    wire		       w_fdiv_free;
    
    logic	       t_is_clzw_ctzw_cpopw;
@@ -2264,6 +2312,9 @@ module exec(clk,
 	t_is_fp = 1'b0;
 	t_start_fdiv = 1'b0;
 	t_wr_fpcr = 1'b0;
+	t_wr_ipr = 1'b0;
+	t_hw_ret = 1'b0;
+	t_call_pal = 1'b0;
 	
 	case(int_uop.op)
 	  //riscv
@@ -2743,6 +2794,36 @@ module exec(clk,
 	       t_wr_int_prf = 1'b1;
 	       t_alu_valid = 1'b1;
 	    end	  
+	  HW_MFPR:
+	    begin
+	       t_result = t_ipr_rd;
+	       t_wr_int_prf = 1'b1;
+	       t_pc = w_pc4;
+	       t_alu_valid = 1'b1;
+	    end
+	  HW_MTPR:
+	    begin
+	       t_wr_ipr = r_start_int;
+	       t_pc = w_pc4;
+	       t_alu_valid = 1'b1;
+	    end
+	  HW_RET:
+	    begin
+	       t_hw_ret = r_start_int;
+	       t_pc = {t_srcA[63:2], 2'd0};
+	       t_alu_valid = 1'b1;
+	    end
+	  CALL_PAL:
+	    begin
+	       /* link = next pc | old palmode; entry PAL_BASE[43:15] | 0x2000 |
+		* func<7> << 12 | func<5:0> << 6 (HRM 6.8.1) */
+	       t_call_pal = r_start_int;
+	       t_result = {w_pc4[63:1], r_palmode};
+	       t_wr_int_prf = 1'b1;
+	       t_pc = (r_ipr[IPR_PAL_BASE] & PAL_BASE_MASK) | 64'h2000 |
+		      {51'd0, int_uop.imm[7], 12'd0} | {52'd0, int_uop.imm[5:0], 6'd0};
+	       t_alu_valid = 1'b1;
+	    end
 	  SRET:
 	    begin
 	       t_rd_csr_en = 1'b1;
@@ -2907,11 +2988,165 @@ module exec(clk,
 	     t_delegate = irq ? w_mideleg[cause] : w_medeleg[cause[3:0]];
 	  end
 	exc_pc = t_delegate ? r_stvec : r_mtvec;
+	if(r_pal_en)
+	  begin
+	     /* 21264 PAL entry (HRM Table 6-8) : PAL_BASE[43:15] + the
+	      * vector for the cause.  phase 2a routes OPCDEC only */
+	     exc_pc = (r_ipr[IPR_PAL_BASE] & PAL_BASE_MASK) |
+		      ((cause == ILLEGAL_INSTRUCTION) ? 64'h400 : 64'h780);
+	  end
      end
    
    always_ff@(posedge clk)
      begin
 	r_clear_tlb <= reset ? 1'b0 : t_clear_tlb;
+     end
+
+   /* ---- 21264 PAL substrate ---- */
+   assign pal_en = r_pal_en;
+   assign palmode = r_palmode;
+   assign shadow_en = r_palmode & r_ipr[IPR_I_CTL][7];          /* SDE[1] */
+   assign cm_kernel = ((r_ipr[IPR_IER_CM] & CM_MASK) == 64'd0);
+   assign hw_ok = r_palmode | (r_ipr[IPR_I_CTL][12] & cm_kernel);  /* HWE */
+
+   /* hw_mfpr (alpha_interp.cc ipr_read) */
+   always_comb
+     begin
+	t_ipr_rd = r_ipr[int_uop.imm[7:0]];
+	t_ipr_unimpl = 1'b0;
+	if(int_uop.imm[7:6] == 2'b01)
+	  begin
+	     t_ipr_rd = r_ipr[IPR_PCTX];
+	  end
+	else if(int_uop.imm[7:2] == 6'b000010)
+	  begin
+	     t_ipr_rd = r_ipr[IPR_IER_CM];
+	  end
+	else if(int_uop.imm[7:0] == IPR_I_CTL)
+	  begin
+	     /* CHIP_ID [29:24] RO, BIST_FAIL / SL_RCV read 0, VPTB [47:30]
+	      * sign-extended; SL_XMIT [13] reads back what was written */
+	     t_ipr_rd = (r_ipr[IPR_I_CTL] & 64'h0000ffffc07fbfff) | {34'd0, CHIP_ID[5:0], 24'd0};
+	     t_ipr_rd[63:48] = {16{t_ipr_rd[47]}};
+	  end
+	else if((int_uop.imm[7:0] == IPR_IVA_FORM) || (int_uop.imm[7:0] == IPR_ISUM) ||
+		(int_uop.imm[7:0] == IPR_CC) || (int_uop.imm[7:0] == IPR_VA_FORM))
+	  begin
+	     t_ipr_unimpl = 1'b1;   /* computed IPRs : later phase 2 steps */
+	  end
+     end
+
+   /* hw_mtpr (alpha_interp.cc ipr_write) : the masked update of one
+    * index; the field-select forms all land in their base IPR */
+   always_comb
+     begin
+	t_ipr_widx = int_uop.imm[7:0];
+	t_ipr_wval = t_srcA;
+	t_ipr_wmask = 64'hffffffffffffffff;
+	if(int_uop.imm[7:6] == 2'b01)
+	  begin
+	     /* PCTX (5.2.21) : index [4:0] selects ASN, ASTER, ASTRR, PPCE, FPE */
+	     t_ipr_widx = IPR_PCTX;
+	     t_ipr_wmask = (int_uop.imm[0] ? (64'hff << 39) : 64'd0) |
+			   (int_uop.imm[1] ? (64'hf << 5) : 64'd0) |
+			   (int_uop.imm[2] ? (64'hf << 9) : 64'd0) |
+			   (int_uop.imm[3] ? 64'h2 : 64'd0) |
+			   (int_uop.imm[4] ? 64'h4 : 64'd0);
+	  end
+	else if(int_uop.imm[7:2] == 6'b000010)
+	  begin
+	     /* IER_CM (5.2.7-5.2.9) : index bit 0 writes CM[4:3], bit 1 IER[38:13] */
+	     t_ipr_widx = IPR_IER_CM;
+	     t_ipr_wmask = (int_uop.imm[0] ? CM_MASK : 64'd0) | (int_uop.imm[1] ? IER_MASK : 64'd0);
+	  end
+	else if((int_uop.imm[7:0] == IPR_EXC_ADDR) || (int_uop.imm[7:0] == IPR_EXC_SUM) ||
+		(int_uop.imm[7:0] == IPR_MM_STAT))
+	  begin
+	     t_ipr_wmask = 64'd0;   /* hardware-written */
+	  end
+	else if(int_uop.imm[7:0] == IPR_SIRR)
+	  begin
+	     t_ipr_wval = t_srcA & 64'h1fffc000;   /* SIR[28:14] */
+	  end
+	else if((int_uop.imm[7:0] == IPR_I_STAT) || (int_uop.imm[7:0] == IPR_DC_STAT))
+	  begin
+	     t_ipr_wval = r_ipr[int_uop.imm[7:0]] & ~t_srcA;   /* W1C */
+	  end
+     end
+
+`ifdef VERILATOR
+   always_ff@(negedge clk)
+     begin
+	if(r_start_int && (int_uop.op == HW_MFPR) && t_ipr_unimpl)
+	  begin
+	     $display("exec: hw_mfpr of unimplemented IPR %x at pc %x", int_uop.imm[7:0], r_int_pc);
+	  end
+	if(t_wr_ipr)
+	  begin
+	     case(int_uop.imm[7:0])
+	       /* TB fills / invalidates, Icache flushes, cycle counter :
+		* later phase 2 steps (alpha_interp.cc ipr_write) */
+	       8'h00, 8'h01, 8'h02, 8'h03, 8'h04, 8'h12, 8'h13,
+	       8'h20, 8'h21, 8'h24, 8'ha0, 8'ha1, 8'ha2, 8'ha3, 8'ha4,
+	       8'hc0, 8'hc1:
+		 begin
+		    $display("exec: hw_mtpr to IPR %x with unmodelled side effects at pc %x", int_uop.imm[7:0], r_int_pc);
+		 end
+	       default:
+		 begin
+		 end
+	     endcase
+	  end
+     end
+`endif
+
+   always_ff@(posedge clk)
+     begin
+	if(reset)
+	  begin
+	     for(integer i = 0; i < 256; i = i + 1)
+	       begin
+		  r_ipr[i] <= 64'd0;
+	       end
+`ifdef VERILATOR
+	     r_pal_en <= (load_pal_en() != 0);
+	     r_ipr[IPR_PAL_BASE] <= load_pal_base();
+	     r_ipr[IPR_I_CTL] <= load_i_ctl();
+`else
+	     r_pal_en <= 1'b0;
+`endif
+	  end
+	else if(update_csr_exc & r_pal_en)
+	  begin
+	     /* exception entry (HRM 6.8.2) : EXC_ADDR <- pc | old palmode */
+	     r_ipr[IPR_EXC_ADDR] <= {epc[63:2], 1'b0, r_palmode};
+	  end
+	else if(t_wr_ipr)
+	  begin
+	     r_ipr[t_ipr_widx] <= (r_ipr[t_ipr_widx] & ~t_ipr_wmask) | (t_ipr_wval & t_ipr_wmask);
+	  end
+     end // always_ff@ (posedge clk)
+
+   always_comb
+     begin
+	n_palmode = r_palmode;
+	if(update_csr_exc & r_pal_en)
+	  begin
+	     n_palmode = 1'b1;
+	  end
+	else if(t_hw_ret)
+	  begin
+	     n_palmode = t_srcA[0];
+	  end
+	else if(t_call_pal)
+	  begin
+	     n_palmode = 1'b1;
+	  end
+     end
+
+   always_ff@(posedge clk)
+     begin
+	r_palmode <= reset ? 1'b0 : n_palmode;
      end
 
    logic r_priv_update0, r_priv_update;
@@ -3657,8 +3892,13 @@ module exec(clk,
      end // always_ff@ (posedge clk)
    
 
-   wire [`M_WIDTH-1:0] w_agu_addr;
-   mwidth_add agu (.A(t_mem_srcA), .B(mem_uop.rvimm), .Y(w_agu_addr));
+   wire [`M_WIDTH-1:0] w_agu_addr_raw;
+   mwidth_add agu (.A(t_mem_srcA), .B(mem_uop.rvimm), .Y(w_agu_addr_raw));
+   /* hw_ld / hw_st (decode imm[15], quad = imm[14]) take no alignment
+    * trap : the address is forced aligned (HRM 6.4.1) */
+   wire [`M_WIDTH-1:0] w_agu_addr = mem_uop.imm[15] ?
+			{w_agu_addr_raw[`M_WIDTH-1:3], mem_uop.imm[14] ? 1'b0 : w_agu_addr_raw[2], 2'd0} :
+			w_agu_addr_raw;
    
    wire w_bad_16b_addr = &w_agu_addr[3:0];
    wire w_bad_32b_addr = (&w_agu_addr[3:2]) & (|w_agu_addr[1:0]);

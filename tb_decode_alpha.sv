@@ -37,6 +37,11 @@ module tb_decode_alpha(
       .fetch_cycle('d0),
 `endif
       .syscall_emu(1'b1),
+      .pal_en(1'b0),
+      .palmode(1'b0),
+      .shadow_en(1'b0),
+      .hw_ok(1'b0),
+      .cm_kernel(1'b1),
       .uop(uop)
       );
 

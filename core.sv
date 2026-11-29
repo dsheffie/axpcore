@@ -237,11 +237,11 @@ module core(clk,
    input logic 	 core_mem_rsp_valid;
 
    		
-   output logic [5:0] 			  retire_reg_ptr;
+   output logic [6:0] 			  retire_reg_ptr;
    output logic [`M_WIDTH-1:0] 		  retire_reg_data;
    output logic 			  retire_reg_valid;
 
-   output logic [5:0] 			  retire_reg_two_ptr;
+   output logic [6:0] 			  retire_reg_two_ptr;
    output logic [`M_WIDTH-1:0] 		  retire_reg_two_data;
    output logic 			  retire_reg_two_valid;
 
@@ -295,6 +295,9 @@ module core(clk,
    
    
    localparam N_PRF_ENTRIES = (1<<`LG_PRF_ENTRIES);
+   /* architectural registers : r0-r31, f0-f31 (32-63), and the eight
+    * 21264 PALshadow registers (64-71, decode_alpha int_reg) */
+   localparam N_ARCH_REGS = 72;
    localparam N_ROB_ENTRIES = (1<<`LG_ROB_ENTRIES);
    localparam N_UQ_ENTRIES = (1<<`LG_UQ_ENTRIES);
    
@@ -318,6 +321,8 @@ module core(clk,
    logic 				  r_got_restart_ack, n_got_restart_ack;
 
    wire [63:0]				  w_exc_pc;
+   /* 21264 PAL substrate state from exec, to decode */
+   wire				  w_pal_en, w_palmode, w_shadow_en, w_hw_ok, w_cm_kernel;
    wire					  w_exec_clear_tlb;
 
    mrob_entry_t r_rob_even[(N_ROB_ENTRIES/2)-1:0];
@@ -373,8 +378,8 @@ module core(clk,
    logic [63:0]			   r_rsb [(1<<`LG_RET_STACK_ENTRIES)-1:0];
    
    /* arch registers: 0-31 integer r0-r31, 32-63 floating f0-f31 */
-   logic [`LG_PRF_ENTRIES-1:0] r_alloc_rat[63:0];
-   logic [`LG_PRF_ENTRIES-1:0] r_retire_rat[63:0];
+   logic [`LG_PRF_ENTRIES-1:0] r_alloc_rat[N_ARCH_REGS-1:0];
+   logic [`LG_PRF_ENTRIES-1:0] r_retire_rat[N_ARCH_REGS-1:0];
 
    logic [N_ROB_ENTRIES-1:0] 	    uq_wait, mq_wait;
    
@@ -902,7 +907,7 @@ module core(clk,
    			       t_rob_head.complete_cycle,
    			       r_cycle,
 			       t_mrob_head.valid_dst ? 32'd1 : 32'd0,
-			       {26'd0, t_mrob_head.ldst},
+			       {25'd0, t_mrob_head.ldst},
 			       {{(64-`M_WIDTH){1'b0}},t_rob_head.data},
 			       t_rob_head.faulted ? 32'd1 : 32'd0,
 			       t_rob_head.faulted ? 32'd1 : 32'd0,
@@ -924,7 +929,7 @@ module core(clk,
    			       t_rob_next_head.complete_cycle,
    			       r_cycle,
 			       t_mrob_next_head.valid_dst ? 32'd1 : 32'd0,
-			       {26'd0, t_mrob_next_head.ldst},
+			       {25'd0, t_mrob_next_head.ldst},
 			       {{(64-`M_WIDTH){1'b0}},t_rob_next_head.data},		   
 			       t_rob_next_head.faulted ? 32'd1 : 32'd0,			       
 			       32'd0,
@@ -1400,7 +1405,13 @@ module core(clk,
 
 	       
 	       t_bump_rob_head = 1'b1;
-	       if(syscall_emu)
+	       if(w_pal_en && (t_rob_head.cause == ILLEGAL_INSTRUCTION))
+		 begin
+		    /* a PAL image is loaded : the architected OPCDEC fault
+		     * (exec forms PAL_BASE + 0x400 and writes EXC_ADDR) */
+		    n_state = WRITE_CSRS;
+		 end
+	       else if(syscall_emu)
 		 begin
 		    n_flush_req_l1i = 1'b1;
 		    n_flush_req_l1d = 1'b1;
@@ -1481,12 +1492,12 @@ module core(clk,
      end // always_ff@ (posedge clk)
 
 
-   wire [`LG_PRF_ENTRIES-1:0] w_rn_srcA_1 = r_alloc_rat[t_uop.srcA[5:0]];
-   wire [`LG_PRF_ENTRIES-1:0] w_rn_srcB_1 = r_alloc_rat[t_uop.srcB[5:0]];
-   wire [`LG_PRF_ENTRIES-1:0] w_rn_srcA_2_ = r_alloc_rat[t_uop2.srcA[5:0]];
-   wire [`LG_PRF_ENTRIES-1:0] w_rn_srcB_2_ = r_alloc_rat[t_uop2.srcB[5:0]];
-   wire 		      w_srcA_match = t_uop.dst_valid & (t_uop2.srcA[5:0] == t_uop.dst[5:0]);
-   wire 		      w_srcB_match = t_uop.dst_valid & (t_uop2.srcB[5:0] == t_uop.dst[5:0]);
+   wire [`LG_PRF_ENTRIES-1:0] w_rn_srcA_1 = r_alloc_rat[t_uop.srcA[6:0]];
+   wire [`LG_PRF_ENTRIES-1:0] w_rn_srcB_1 = r_alloc_rat[t_uop.srcB[6:0]];
+   wire [`LG_PRF_ENTRIES-1:0] w_rn_srcA_2_ = r_alloc_rat[t_uop2.srcA[6:0]];
+   wire [`LG_PRF_ENTRIES-1:0] w_rn_srcB_2_ = r_alloc_rat[t_uop2.srcB[6:0]];
+   wire 		      w_srcA_match = t_uop.dst_valid & (t_uop2.srcA[6:0] == t_uop.dst[6:0]);
+   wire 		      w_srcB_match = t_uop.dst_valid & (t_uop2.srcB[6:0] == t_uop.dst[6:0]);
    wire [`LG_PRF_ENTRIES-1:0] w_rn_srcA_2 = w_srcA_match ? n_prf_entry : w_rn_srcA_2_;
    wire [`LG_PRF_ENTRIES-1:0] w_rn_srcB_2 = w_srcB_match ? n_prf_entry : w_rn_srcB_2_;
    
@@ -1496,7 +1507,7 @@ module core(clk,
      begin
 	if(reset)
 	  begin
-	     for(logic [`LG_PRF_ENTRIES-1:0] i_rat = 'd0; i_rat < 'd64; i_rat = i_rat + 'd1)
+	     for(logic [`LG_PRF_ENTRIES-1:0] i_rat = 'd0; i_rat < N_ARCH_REGS; i_rat = i_rat + 'd1)
 	       begin
 		  /* the register file hardwires reads of phys 0 to
 		   * zero.  alpha's zero registers are r31 and f31
@@ -1505,7 +1516,7 @@ module core(clk,
 		   * without this swap phys 0 eventually gets freed,
 		   * reallocated, and reads back 0 - found by csmith.
 		   * phys 63 starts free. */
-		  r_alloc_rat[i_rat[5:0]] <= ((i_rat == 'd31) | (i_rat == 'd63)) ? 'd0 :
+		  r_alloc_rat[i_rat[6:0]] <= ((i_rat == 'd31) | (i_rat == 'd63)) ? 'd0 :
 					     (i_rat == 'd0) ? 'd31 : i_rat;
 	       end
 	  end
@@ -1517,12 +1528,12 @@ module core(clk,
 	  begin
 	     if(t_alloc && t_uop.dst_valid)
 	       begin
-		  r_alloc_rat[t_uop.dst[5:0]] <= n_prf_entry;
+		  r_alloc_rat[t_uop.dst[6:0]] <= n_prf_entry;
 		  //$display("dest reg %x for pc %x", t_uop.pc, n_prf_entry);
 	       end
 	     if(t_alloc_two &&t_uop2.dst_valid)
 	       begin
-		  r_alloc_rat[t_uop2.dst[5:0]] <= n_prf_entry2;
+		  r_alloc_rat[t_uop2.dst[6:0]] <= n_prf_entry2;
 		  //$display("dest reg %x for pc %x", t_uop2.pc, n_prf_entry2);
 	       end	     
 	  end
@@ -1533,9 +1544,9 @@ module core(clk,
      begin
 	if(reset)
 	  begin
-	     for(logic [`LG_PRF_ENTRIES-1:0] i_rat = 'd0; i_rat < 'd64; i_rat = i_rat + 'd1)
+	     for(logic [`LG_PRF_ENTRIES-1:0] i_rat = 'd0; i_rat < N_ARCH_REGS; i_rat = i_rat + 'd1)
 	       begin
-		  r_retire_rat[i_rat[5:0]] <= ((i_rat == 'd31) | (i_rat == 'd63)) ? 'd0 :
+		  r_retire_rat[i_rat[6:0]] <= ((i_rat == 'd31) | (i_rat == 'd63)) ? 'd0 :
 					      (i_rat == 'd0) ? 'd31 : i_rat;
 	       end
 	  end
@@ -1909,9 +1920,9 @@ module core(clk,
 	t_mrob_tail.bpu_idx = t_alloc_uop.bpu_idx;
 	
 	t_mrob_tail.valid_dst = t_uop.dst_valid & t_alloc;
-	t_mrob_tail.ldst = t_uop.dst_valid ? t_uop.dst[5:0] : 'd0;
+	t_mrob_tail.ldst = t_uop.dst_valid ? t_uop.dst[6:0] : 'd0;
 	t_mrob_tail.pdst = t_uop.dst_valid ? n_prf_entry : 'd0;
-	t_mrob_tail.old_pdst = t_uop.dst_valid ? r_alloc_rat[t_uop.dst[5:0]] : 'd0;
+	t_mrob_tail.old_pdst = t_uop.dst_valid ? r_alloc_rat[t_uop.dst[6:0]] : 'd0;
 
 	
 	t_mrob_next_tail.pc = t_alloc_uop2.pc;
@@ -1923,9 +1934,9 @@ module core(clk,
 	t_mrob_next_tail.is_crack_lo = (t_alloc_uop2.op == CMOV_LO);
 	t_mrob_next_tail.bpu_idx = t_alloc_uop2.bpu_idx;
 	t_mrob_next_tail.valid_dst = t_uop2.dst_valid;
-	t_mrob_next_tail.ldst = t_uop2.dst[5:0];
+	t_mrob_next_tail.ldst = t_uop2.dst[6:0];
 	t_mrob_next_tail.pdst = n_prf_entry2;
-	t_mrob_next_tail.old_pdst = (t_uop.dst_valid & (t_uop.dst == t_uop2.dst)) ? t_mrob_tail.pdst : r_alloc_rat[t_uop2.dst[5:0]];
+	t_mrob_next_tail.old_pdst = (t_uop.dst_valid & (t_uop.dst == t_uop2.dst)) ? t_mrob_tail.pdst : r_alloc_rat[t_uop2.dst[6:0]];
      end
 
    
@@ -2234,8 +2245,10 @@ module core(clk,
 	  begin
 	     for(integer i = 0; i < N_PRF_ENTRIES; i = i + 1)
 	       begin
-		  r_prf_free[i] <= (i < 63) ? 1'b0 : 1'b1;
-		  r_retire_prf_free[i] <= (i < 63) ? 1'b0 : 1'b1;
+		  /* phys 0-62 and 64-71 back the reset mapping (arch i ->
+		   * phys i, r31/f31 -> 0, r0 -> 31); 63 and 72+ start free */
+		  r_prf_free[i] <= ((i == 63) || (i >= N_ARCH_REGS)) ? 1'b1 : 1'b0;
+		  r_retire_prf_free[i] <= ((i == 63) || (i >= N_ARCH_REGS)) ? 1'b1 : 1'b0;
 	       end
 	  end
 	else
@@ -2365,6 +2378,11 @@ module core(clk,
       .fetch_cycle(insn.fetch_cycle),
 `endif
       .syscall_emu(syscall_emu),
+      .pal_en(w_pal_en),
+      .palmode(w_palmode),
+      .shadow_en(w_shadow_en),
+      .hw_ok(w_hw_ok),
+      .cm_kernel(w_cm_kernel),
       .uop(t_dec_uop)
       );
 
@@ -2382,6 +2400,11 @@ module core(clk,
       .fetch_cycle(insn_two.fetch_cycle),
 `endif
       .syscall_emu(syscall_emu),
+      .pal_en(w_pal_en),
+      .palmode(w_palmode),
+      .shadow_en(w_shadow_en),
+      .hw_ok(w_hw_ok),
+      .cm_kernel(w_cm_kernel),
       .uop(t_dec_uop2)
       );
 
@@ -2424,6 +2447,11 @@ module core(clk,
 	   .priv(w_priv),
 	   .priv_update(w_priv_update),
 	   .paging_active(paging_active),
+	   .pal_en(w_pal_en),
+	   .palmode(w_palmode),
+	   .shadow_en(w_shadow_en),
+	   .hw_ok(w_hw_ok),
+	   .cm_kernel(w_cm_kernel),
 	   .page_table_root(page_table_root),
 	   .update_csr_exc(r_update_csr_exc),
 	   .cause(r_cause),

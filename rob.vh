@@ -58,7 +58,7 @@ typedef struct packed {
    logic	is_crack_lo;
    logic [`LG_BPU_TBL_SZ-1:0] bpu_idx;
    
-   logic [5:0] ldst;
+   logic [6:0] ldst;   /* arch 0-71 (PALshadow 64-71) */
    logic [(`LG_PRF_ENTRIES-1):0] pdst;
    logic [(`LG_PRF_ENTRIES-1):0] old_pdst;
 

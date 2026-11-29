@@ -196,6 +196,10 @@ typedef enum logic [7:0]
    FBGE,
    FBLE,
    FBGT,
+   HW_MFPR, //Ra <- IPR[imm[7:0]] (21264 HRM 6.4.4), serializing
+   HW_MTPR, //IPR[imm[7:0]] <- Rb, serializing + restart
+   HW_RET, //pc <- Rb & ~3, palmode <- Rb[0] (HRM 6.4.3)
+   CALL_PAL, //enter PAL at PAL_BASE + imm offset, link -> PALshadow r23 (HRM 6.8.1)
    II //illegal instruction
    } opcode_t;
 

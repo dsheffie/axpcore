@@ -453,6 +453,8 @@ static void golden_pre_hook(alpha_state_t *s) {
  * scratch, TB), so comparison skips it : until the ISS's hw_ret reaches the
  * faulting pc again, or the golden's records do. */
 
+void tb_dump(uint64_t va);
+
 static bool is_tb_miss_vector(const alpha_state_t *s, uint64_t pc_pal) {
   uint64_t base = (s->ipr[EV6_PAL_BASE] & EV6_PAL_BASE_MASK) | 1;
   return (pc_pal == (base | PAL_DTBM_SINGLE)) || (pc_pal == (base | PAL_ITB_MISS)) ||
@@ -493,6 +495,16 @@ static void golden_fetch_hook(alpha_state_t *s, uint32_t ins) {
       g_excursion_replay = mypc != ((s->ipr[EV6_PAL_BASE] & EV6_PAL_BASE_MASK) | PAL_ITB_MISS | 1);
       g_excursion_len = 0;
       g_excursions_iss++;
+      fprintf(stderr, "alpha_iss[golden]: ISS TB-miss excursion %lu : vector %lx, EXC_ADDR %lx, VA %lx, MM_STAT %lx, golden next pc %lx, icnt %lu\n",
+	      g_excursions_iss, mypc, s->ipr[EV6_EXC_ADDR], s->ipr[EV6_VA], s->ipr[EV6_MM_STAT], g_q[0].pc, s->icnt);
+      tb_dump(s->ipr[EV6_VA]);
+      for(int i = 0; i < s->dtb[0].N; i++) {
+	const ev6_tbe_t &x = s->dtb[0].e[i];
+	if(x.tag == ev6_tb_t::vpn(s->ipr[EV6_VA])) {
+	  fprintf(stderr, "  dtb[%d] valid %d asm %d asn %u gh %u re %x we %x fo %x (cur asn %lu)\n", i, x.valid, x.asm_, x.asn,
+		  x.gh, x.re, x.we, x.fo, (s->ipr[EV6_DTB_ASN0] >> 56) & 0xff);
+	}
+      }
       return;
     }
     if(is_tb_miss_vector(s, g_q[0].pc)) {
@@ -557,7 +569,9 @@ int main(int argc, char *argv[]) {
   std::string binary, palimage, kernel, initrd, srm, golden;
   uint32_t mem_bits = 28;
   bool es40_tb = false;
-  std::string flash_img, toy_img, dpr_img, disk0, console_in;
+  bool es40_prefetch = false;
+  bool es40_fpcr = false;
+  std::string flash_img, toy_img, dpr_img, disk0, console_in, console_prompt;
   uint64_t maxicnt = ~0UL;
   bool dump_icnt = false;
   try {
@@ -572,10 +586,13 @@ int main(int argc, char *argv[]) {
       ("membits", po::value<uint32_t>(&mem_bits)->default_value(28), "board RAM = 2^membits bytes")
       ("golden", po::value<std::string>(&golden), "ES40-Emu golden trace (file or fifo) to lockstep against")
       ("console-input", po::value<std::string>(&console_in), "typed into COM1 at the first P00>>> prompt (\\r appended)")
+      ("console-prompt", po::value<std::string>(&console_prompt), "COM1 output that triggers --console-input (default P00>>>)")
       ("dqa0", po::value<std::string>(&disk0), "disk image (read-only) for the primary IDE master")
       ("flash", po::value<std::string>(&flash_img), "ES40 boot flash image (2MB raw) : SRM environment")
       ("toy", po::value<std::string>(&toy_img), "ES40 CMOS image (256 bytes)")
       ("dpr", po::value<std::string>(&dpr_img), "ES40 DPR image (ES40-Emu dpr.rom)")
+      ("es40-prefetch", po::bool_switch(&es40_prefetch), "loads to R31/F31 as ES40-Emu models them (no translation, no fault) instead of the 21264's faulting prefetch (HRM 2.6) : keeps lockstep")
+      ("es40-fpcr", po::bool_switch(&es40_fpcr), "FP exceptions set the FPCR status bits in hardware, as ES40-Emu does, instead of leaving them to the ARITH PALcode (HRM 6.7.1) : keeps lockstep")
       ("es40-tb", po::bool_switch(&es40_tb), "TBs as ES40-Emu models them (1024 entries, replace on match, one DTB) instead of the 21264's 128-entry round-robin : keeps TB misses in lockstep")
       ("maxicnt,m", po::value<uint64_t>(&maxicnt)->default_value(~0UL), "maximum icnt")
       ("icnt,i", po::value<bool>(&dump_icnt)->default_value(false), "report icnt at exit");
@@ -618,6 +635,9 @@ int main(int argc, char *argv[]) {
     if(!console_in.empty()) {
       g_board->console_input = console_in + "\r";
     }
+    if(!console_prompt.empty()) {
+      g_board->console_prompt = console_prompt;
+    }
     if(es40_tb) {
       for(ev6_tb_t *t : {&s->itb, &s->dtb[0], &s->dtb[1]}) {
 	t->N = ev6_tb_t::N_MAX;
@@ -625,6 +645,8 @@ int main(int argc, char *argv[]) {
       }
       s->dtb_unified = true;
     }
+    s->prefetch_nop = es40_prefetch;
+    s->fpcr_hw_sticky = es40_fpcr;
     if(!golden.empty()) {
       g_golden = fopen(golden.c_str(), "rb");
       if(g_golden == nullptr) {

@@ -297,6 +297,49 @@ static uint64_t ev6_isum(const alpha_state_t *s) {
   return v;
 }
 
+/* DTB event ring for lockstep triage (TBDBG=1) : fills (and the entry each
+ * one evicts), IS, IA, IAP */
+struct tb_ev_t {
+  uint64_t icnt, vpn, old_vpn;
+  int op, slot, asn, old_asn, old_valid;
+};
+static const int TB_RING = 1 << 16;
+static tb_ev_t g_tb_ring[TB_RING];
+static uint64_t g_tb_ring_n = 0;
+static const bool g_tbdbg = getenv("TBDBG") != nullptr;
+static void tb_note(const alpha_state_t *s, int op, uint64_t va, int asn, const ev6_tb_t *t) {
+  tb_ev_t &e = g_tb_ring[g_tb_ring_n++ % TB_RING];
+  e.icnt = s->icnt;
+  e.op = op;
+  e.vpn = ev6_tb_t::vpn(va);
+  e.asn = asn;
+  e.slot = -1;
+  e.old_valid = 0;
+  if(t != nullptr) {
+    int slot = t->replace_match ? t->lookup(va, asn) : -1;
+    if(slot < 0) {
+      slot = t->rr;
+    }
+    e.slot = slot;
+    e.old_valid = t->e[slot].valid;
+    e.old_vpn = t->e[slot].tag;
+    e.old_asn = t->e[slot].asn;
+  }
+}
+void tb_dump(uint64_t va) {
+  uint64_t vpn = ev6_tb_t::vpn(va);
+  uint64_t n = (g_tb_ring_n < TB_RING) ? g_tb_ring_n : TB_RING;
+  static const char *nm[] = {"fill0", "fill1", "is0", "is1", "ia", "iap"};
+  for(uint64_t k = g_tb_ring_n - n; k < g_tb_ring_n; k++) {
+    const tb_ev_t &e = g_tb_ring[k % TB_RING];
+    bool hit = (e.vpn == vpn) || (e.old_valid && (e.old_vpn == vpn)) || (e.op >= 4);
+    if(hit) {
+      fprintf(stderr, "  tb icnt %lu %s vpn %lx asn %d slot %d (evicts valid %d vpn %lx asn %d)\n",
+	      e.icnt, nm[e.op], e.vpn, e.asn, e.slot, e.old_valid, e.old_vpn, e.old_asn);
+    }
+  }
+}
+
 /* hw_mfpr (HRM Table 5-1) */
 static uint64_t ipr_read(const alpha_state_t *s, uint32_t idx) {
   if((idx & 0xc0) == 0x40) {
@@ -388,22 +431,41 @@ static void ipr_write(alpha_state_t *s, uint32_t idx, uint64_t v) {
       s->dtb_tag[1] = v;
       return;
     case EV6_DTB_PTE0:
+      if(g_tbdbg) {
+	tb_note(s, 0, s->dtb_tag[0], (s->ipr[EV6_DTB_ASN0] >> 56) & 0xff, &s->dtb[0]);
+      }
       s->dtb[0].fill(s->dtb_tag[0], v, (s->ipr[EV6_DTB_ASN0] >> 56) & 0xff, false);
       return;
     case EV6_DTB_PTE1:
+      if(g_tbdbg) {
+	tb_note(s, 1, s->dtb_tag[1], (s->ipr[EV6_DTB_ASN1] >> 56) & 0xff, &s->dtb[s->dtb_unified ? 0 : 1]);
+      }
       s->dtb[s->dtb_unified ? 0 : 1].fill(s->dtb_tag[1], v, (s->ipr[EV6_DTB_ASN1] >> 56) & 0xff, false);
       return;
     case EV6_DTB_IS0:
+      if(g_tbdbg) {
+	tb_note(s, 2, v, (s->ipr[EV6_DTB_ASN0] >> 56) & 0xff, nullptr);
+      }
       s->dtb[0].is(v, (s->ipr[EV6_DTB_ASN0] >> 56) & 0xff);
       return;
     case EV6_DTB_IS1:
-      s->dtb[1].is(v, (s->ipr[EV6_DTB_ASN1] >> 56) & 0xff);
+      if(g_tbdbg) {
+	tb_note(s, 3, v, (s->ipr[EV6_DTB_ASN1] >> 56) & 0xff, nullptr);
+      }
+      /* --es40-tb keeps one DTB : IS1 then acts on that copy */
+      s->dtb[s->dtb_unified ? 0 : 1].is(v, (s->ipr[EV6_DTB_ASN1] >> 56) & 0xff);
       return;
     case EV6_DTB_IAP:
+      if(g_tbdbg) {
+	tb_note(s, 5, 0, 0, nullptr);
+      }
       s->dtb[0].iap();
       s->dtb[1].iap();
       return;
     case EV6_DTB_IA:
+      if(g_tbdbg) {
+	tb_note(s, 4, 0, 0, nullptr);
+      }
       s->dtb[0].ia(true);
       s->dtb[1].ia(true);
       return;
@@ -440,6 +502,13 @@ static void ipr_write(alpha_state_t *s, uint32_t idx, uint64_t v) {
 /* exception entry (HRM 6.8.2) : EXC_ADDR <- faulting pc | old palmode,
  * enter palmode at PAL_BASE + off.  returns the new pc. */
 static uint64_t enter_pal(alpha_state_t *s, uint64_t pc, uint64_t off) {
+  /* a delivered trap or interrupt force-fails a pending STx_C (the
+   * force-fail lock state of HRM D.23, Restriction 27); the transparent
+   * TB-miss flows leave the lock alone, as the reference does */
+  if((off != PAL_DTBM_SINGLE) && (off != PAL_DTBM_DOUBLE_3) &&
+     (off != PAL_DTBM_DOUBLE_4) && (off != PAL_ITB_MISS)) {
+    s->lock_valid = false;
+  }
   s->ipr[EV6_EXC_ADDR] = (pc & ~3UL) | (s->palmode ? 1 : 0);
   s->palmode = true;
   sync_shadow(s);
@@ -686,6 +755,9 @@ void ev6_store(alpha_state_t *s, uint64_t va, uint64_t v, int bytes) {
  * PAL dismisses those), never touches I/O (the prefetch is converted to
  * memory space) and has no result */
 static void ev6_prefetch(alpha_state_t *s, uint64_t va, int bytes) {
+  if(s->prefetch_nop) {
+    return;
+  }
   if(va & (bytes - 1)) {
     ev6_dfault(s, va, 0, 0, PAL_UNALIGN);
   }
@@ -721,6 +793,136 @@ static bool ev6_is_fp(uint32_t raw) {
     return true;
   }
   return (op == 0x1c) && ((((raw >> 5) & 0x7f) == 0x70) || (((raw >> 5) & 0x7f) == 0x78));
+}
+
+/* ---------------------------------------------------------------
+ * board mode : IEEE exceptions as the 21264 reports them (HRM 6.7.1,
+ * 5.2.13, A.11).  the FPCR status bits are set with PALcode assistance :
+ * an exception whose FPCR status bit is clear, or whose trap the
+ * instruction enables (and /S + FPCR disable do not suppress), takes the
+ * precise ARITH trap with the result written and EXC_ADDR at the
+ * instruction.  EXC_SUM gets SET_x <47:42> for the newly seen exceptions,
+ * the trap bits <6:1>, SWC <0> for /S and the destination in REG.
+ * ------------------------------------------------------------- */
+enum {
+  FX_INV = 0x02, FX_DZE = 0x04, FX_OVF = 0x08, FX_UNF = 0x10, FX_INE = 0x20, FX_IOV = 0x40,
+};
+static const uint64_t FPCR_DNZ  = 1UL << 48;
+static const uint64_t FPCR_INVD = 1UL << 49;
+static const uint64_t FPCR_DZED = 1UL << 50;
+static const uint64_t FPCR_OVFD = 1UL << 51;
+static const uint64_t FPCR_UNFD = 1UL << 61;
+static const uint64_t FPCR_INED = 1UL << 62;
+
+/* FPCR as the 21264 holds it (HRM Table 2-14) : <47:0> reserved, SUM <63>
+ * is the OR of the exception bits <57:52> and not directly writable */
+static uint64_t ev6_fpcr(const alpha_state_t *s, uint64_t v) {
+  /* --es40-fpcr : the reference also keeps <47> (DNOD, not on the 21264) */
+  v &= s->fpcr_hw_sticky ? 0x7fff800000000000UL : 0x7fff000000000000UL;
+  if(v & 0x03f0000000000000UL) {
+    v |= 1UL << 63;
+  }
+  return v;
+}
+
+static uint32_t sf_to_fx(uint_fast8_t f) {
+  uint32_t x = 0;
+  if(f & softfloat_flag_invalid) {
+    x |= FX_INV;
+  }
+  if(f & softfloat_flag_infinite) {
+    x |= FX_DZE;
+  }
+  if(f & softfloat_flag_overflow) {
+    x |= FX_OVF;
+  }
+  if(f & softfloat_flag_underflow) {
+    x |= FX_UNF;
+  }
+  if(f & softfloat_flag_inexact) {
+    x |= FX_INE;
+  }
+  return x;
+}
+
+static bool fp_is_denorm(uint64_t b) {
+  return (((b >> 52) & 0x7ff) == 0) && ((b & 0x000fffffffffffffUL) != 0);
+}
+
+/* operand check (A.11) : a denormal input traps INV, unmaskably, unless
+ * FPCR[DNZ] reads it as a signed zero */
+static uint64_t ev6_fp_input(const alpha_state_t *s, uint64_t b, uint32_t *unmasked) {
+  if(fp_is_denorm(b)) {
+    if(s->fpcr & FPCR_DNZ) {
+      return b & (1UL << 63);
+    }
+    *unmasked |= FX_INV;
+  }
+  return b;
+}
+
+/* a T result the 21264 does not produce : no denormals, underflow gives
+ * a signed zero (A.11; UNDZ does not change it) */
+static uint64_t ev6_fp_tiny_t(uint64_t r, uint32_t *exc) {
+  if(fp_is_denorm(r) || (*exc & FX_UNF)) {
+    *exc |= FX_UNF;
+    return r & (1UL << 63);
+  }
+  return r;
+}
+static float32_t ev6_fp_tiny_s(float32_t r, uint32_t *exc) {
+  if((((r.v >> 23) & 0xff) == 0) && ((r.v & 0x7fffff) != 0)) {
+    *exc |= FX_UNF;
+  }
+  if(*exc & FX_UNF) {
+    r.v &= 0x80000000U;
+  }
+  return r;
+}
+
+/* the trap decision, after the result is written */
+static void ev6_fp_check(alpha_state_t *s, uint32_t func, uint32_t rc, uint32_t exc, uint32_t unmasked) {
+  exc |= unmasked;
+  if(exc == 0) {
+    return;
+  }
+  bool sw = (func & 0x400) != 0;
+  uint32_t en = FX_INV | FX_DZE | FX_OVF;
+  if(func & 0x100) {
+    en |= FX_UNF | FX_IOV;   /* /U, or /V on a convert to integer */
+  }
+  if(func & 0x200) {
+    en |= FX_INE;            /* /SUI */
+  }
+  uint32_t trap = exc & en;
+  if(sw) {
+    uint64_t f = s->fpcr;
+    uint32_t dis = ((f & FPCR_INVD) ? FX_INV : 0) | ((f & FPCR_DZED) ? FX_DZE : 0) |
+      ((f & FPCR_OVFD) ? FX_OVF : 0) | ((f & FPCR_UNFD) ? FX_UNF : 0) | ((f & FPCR_INED) ? FX_INE : 0);
+    trap &= ~dis;
+  }
+  trap |= unmasked;
+  uint32_t fresh = exc & ~static_cast<uint32_t>((s->fpcr >> 51) & 0x7e);
+  if(s->fpcr_hw_sticky) {
+    s->fpcr = ev6_fpcr(s, s->fpcr | (static_cast<uint64_t>(exc) << 51));   /* HRM 6.7.1 : on the 21264 PAL sets these */
+  }
+  uint64_t sum = (static_cast<uint64_t>(fresh) << 41) | trap;
+  if(sum == 0) {
+    return;
+  }
+  if(sum & (1UL << 47)) {
+    sum |= 0xffff000000000000UL;   /* <63:48> sign-extend SET_IOV */
+  }
+  s->ipr[EV6_EXC_SUM] = sum | (sw ? 1 : 0) | (static_cast<uint64_t>(rc & 31) << 8);
+  throw ev6_trap_t{PAL_ARITH};
+}
+
+/* CVTTQ out of range : the low 64 bits of the integer (ARM 4.10) */
+static uint64_t cvttq_wrap(uint64_t b) {
+  int32_t e = static_cast<int32_t>((b >> 52) & 0x7ff) - 1075;   /* value = mant * 2^e */
+  uint64_t mant = (b & 0x000fffffffffffffUL) | (1UL << 52);
+  uint64_t v = (e >= 64) ? 0 : (mant << e);
+  return (b >> 63) ? (0 - v) : v;
 }
 
 static void exec_body(alpha_state_t *s, alpha_t m, uint64_t pc, uint64_t &npc);
@@ -766,8 +968,15 @@ void execAlpha(alpha_state_t *s) {
 
   if(s->board_mode) {
     try {
-      if(((s->ipr[EV6_PCTX] & 4) == 0) && ev6_is_fp(m.raw)) {
-	throw ev6_trap_t{PAL_FEN};
+      if(ev6_is_fp(m.raw)) {
+	if((s->ipr[EV6_PCTX] & 4) == 0) {
+	  throw ev6_trap_t{PAL_FEN};
+	}
+	/* EXC_SUM is defined only in the handler's first fetch block (HRM
+	 * 5.2.13); elsewhere we follow the reference, which zeroes it as
+	 * each enabled FP instruction starts.  the 21264 OSF PAL reads it
+	 * outside a handler. */
+	s->ipr[EV6_EXC_SUM] = 0;
       }
       exec_body(s, m, pc, npc);
     }
@@ -969,6 +1178,9 @@ static void exec_body(alpha_state_t *s, alpha_t m, uint64_t pc, uint64_t &npc) {
       s->gpr[m.m.ra] = s->load8(s->gpr[m.m.rb] + sext16(m.m.disp));
       break;
     case 0x0b: /* ldq_u */
+      if(s->board_mode && (m.m.ra == 31)) {
+	break;   /* UNOP : retired without execution, no access (HRM Table 2-6) */
+      }
       s->gpr[m.m.ra] = s->load64((s->gpr[m.m.rb] + sext16(m.m.disp)) & ~7UL);
       break;
     case 0x0c: /* ldwu (BWX) */
@@ -1301,6 +1513,8 @@ static void exec_body(alpha_state_t *s, alpha_t m, uint64_t pc, uint64_t &npc) {
       uint32_t fn = m.f.func & 0x3f;
       uint64_t rc = 0;
       bool ok = true;
+      uint32_t exc = 0;
+      uint32_t unmasked = 0;
       switch(fn)
 	{
 	case 0x04: /* itofs : int reg<31:0> as S memory single -> fp reg */
@@ -1310,11 +1524,28 @@ static void exec_body(alpha_state_t *s, alpha_t m, uint64_t pc, uint64_t &npc) {
 	  rc = s->gpr[m.f.ra];
 	  break;
 	case 0x0b: /* sqrts */
-	  rc = sf_s_to_reg(f32_sqrt(sf_reg_to_s(s->fpr[m.f.rb])));
+	case 0x2b: { /* sqrtt */
+	  uint64_t b = s->fpr[m.f.rb];
+	  if(s->board_mode) {
+	    b = ev6_fp_input(s, b, &unmasked);
+	  }
+	  softfloat_exceptionFlags = 0;
+	  if(fn == 0x0b) {
+	    float32_t r = f32_sqrt(sf_reg_to_s(b));
+	    if(s->board_mode) {
+	      exc = sf_to_fx(softfloat_exceptionFlags);
+	      r = ev6_fp_tiny_s(r, &exc);
+	    }
+	    rc = sf_s_to_reg(r);
+	  }
+	  else {
+	    rc = sf_bits64(f64_sqrt(sf_f64(b)));
+	    if(s->board_mode) {
+	      exc = sf_to_fx(softfloat_exceptionFlags);
+	    }
+	  }
 	  break;
-	case 0x2b: /* sqrtt */
-	  rc = sf_bits64(f64_sqrt(sf_f64(s->fpr[m.f.rb])));
-	  break;
+	}
 	default:
 	  ok = false;
 	  break;
@@ -1324,6 +1555,9 @@ static void exec_body(alpha_state_t *s, alpha_t m, uint64_t pc, uint64_t &npc) {
       }
       s->fpr[m.f.rc] = rc;
       s->fpr[31] = 0;
+      if(s->board_mode) {
+	ev6_fp_check(s, m.f.func, m.f.rc, exc, unmasked);
+      }
       break;
     }
 
@@ -1335,41 +1569,56 @@ static void exec_body(alpha_state_t *s, alpha_t m, uint64_t pc, uint64_t &npc) {
       goto report_unimplemented;
 
     case 0x16: { /* FLTI : IEEE S/T arithmetic, compares, converts */
-      softfloat_exceptionFlags = 0;
       softfloat_roundingMode = alpha_sf_round(m.f.func, s->fpcr);
-      float64_t fa = sf_f64(s->fpr[m.f.ra]);
-      float64_t fb = sf_f64(s->fpr[m.f.rb]);
-      float32_t sa = sf_reg_to_s(s->fpr[m.f.ra]);
-      float32_t sb = sf_reg_to_s(s->fpr[m.f.rb]);
-      int64_t vb = static_cast<int64_t>(s->fpr[m.f.rb]);
       uint32_t fn = m.f.func & 0x3f;
+      uint32_t unmasked = 0;
+      uint64_t ra_bits = s->fpr[m.f.ra];
+      uint64_t rb_bits = s->fpr[m.f.rb];
+      if(s->board_mode && (fn != 0x3c) && (fn != 0x3e)) {   /* cvtq* take an integer */
+	bool unary = (fn == 0x2c) || (fn == 0x2f);
+	if(!unary) {
+	  ra_bits = ev6_fp_input(s, ra_bits, &unmasked);
+	}
+	rb_bits = ev6_fp_input(s, rb_bits, &unmasked);
+      }
+      float64_t fa = sf_f64(ra_bits);
+      float64_t fb = sf_f64(rb_bits);
+      /* narrowing an S operand only raises a flag for a signalling NaN
+       * (it quiets it); keep those for the S ops alone */
+      softfloat_exceptionFlags = 0;
+      float32_t sa = sf_reg_to_s(ra_bits);
+      float32_t sb = sf_reg_to_s(rb_bits);
+      uint_fast8_t s_in_flags = softfloat_exceptionFlags & softfloat_flag_invalid;
+      softfloat_exceptionFlags = (fn <= 0x03) ? s_in_flags : 0;
+      int64_t vb = static_cast<int64_t>(s->fpr[m.f.rb]);
+      uint32_t exc = 0;
       uint64_t rc = 0;
       bool ok = true;
       switch(fn)
 	{
 	case 0x00: /* adds */
-	  rc = sf_s_to_reg(f32_add(sa, sb));
-	  break;
 	case 0x01: /* subs */
-	  rc = sf_s_to_reg(f32_sub(sa, sb));
-	  break;
 	case 0x02: /* muls */
-	  rc = sf_s_to_reg(f32_mul(sa, sb));
+	case 0x03: { /* divs */
+	  float32_t r = (fn == 0x00) ? f32_add(sa, sb) : (fn == 0x01) ? f32_sub(sa, sb) :
+	    (fn == 0x02) ? f32_mul(sa, sb) : f32_div(sa, sb);
+	  if(s->board_mode) {
+	    exc = sf_to_fx(softfloat_exceptionFlags);
+	    r = ev6_fp_tiny_s(r, &exc);
+	  }
+	  rc = sf_s_to_reg(r);
 	  break;
-	case 0x03: /* divs */
-	  rc = sf_s_to_reg(f32_div(sa, sb));
-	  break;
+	}
 	case 0x20: /* addt */
-	  rc = sf_bits64(f64_add(fa, fb));
-	  break;
 	case 0x21: /* subt */
-	  rc = sf_bits64(f64_sub(fa, fb));
-	  break;
 	case 0x22: /* mult */
-	  rc = sf_bits64(f64_mul(fa, fb));
-	  break;
 	case 0x23: /* divt */
-	  rc = sf_bits64(f64_div(fa, fb));
+	  rc = sf_bits64((fn == 0x20) ? f64_add(fa, fb) : (fn == 0x21) ? f64_sub(fa, fb) :
+			 (fn == 0x22) ? f64_mul(fa, fb) : f64_div(fa, fb));
+	  if(s->board_mode) {
+	    exc = sf_to_fx(softfloat_exceptionFlags);
+	    rc = ev6_fp_tiny_t(rc, &exc);
+	  }
 	  break;
 	case 0x24: /* cmptun : true if either is NaN */
 	  rc = (f64_eq(fa, fa) && f64_eq(fb, fb)) ? 0 : 0x4000000000000000UL;
@@ -1383,17 +1632,43 @@ static void exec_body(alpha_state_t *s, alpha_t m, uint64_t pc, uint64_t &npc) {
 	case 0x27: /* cmptle */
 	  rc = f64_le(fa, fb) ? 0x4000000000000000UL : 0;
 	  break;
-	case 0x2c: /* cvtts : T -> S */
-	  rc = sf_s_to_reg(f64_to_f32(fb));
+	case 0x2c: { /* cvtts : T -> S */
+	  float32_t r = f64_to_f32(fb);
+	  if(s->board_mode) {
+	    exc = sf_to_fx(softfloat_exceptionFlags);
+	    r = ev6_fp_tiny_s(r, &exc);
+	  }
+	  rc = sf_s_to_reg(r);
 	  break;
+	}
 	case 0x2f: /* cvttq : T -> quadword integer */
 	  rc = static_cast<uint64_t>(f64_to_i64(fb, softfloat_roundingMode, true));
+	  if(s->board_mode) {
+	    uint64_t ex = (rb_bits >> 52) & 0x7ff;
+	    if(ex == 0x7ff) {
+	      rc = 0;                  /* NaN / infinity : INV, result 0 */
+	      exc = FX_INV;
+	    }
+	    else if(softfloat_exceptionFlags & softfloat_flag_invalid) {
+	      rc = cvttq_wrap(rb_bits); /* out of range : IOV and INE, wrapped */
+	      exc = FX_IOV | FX_INE;
+	    }
+	    else {
+	      exc = sf_to_fx(softfloat_exceptionFlags);
+	    }
+	  }
 	  break;
 	case 0x3c: /* cvtqs : quadword integer -> S */
 	  rc = sf_s_to_reg(i64_to_f32(vb));
+	  if(s->board_mode) {
+	    exc = sf_to_fx(softfloat_exceptionFlags);
+	  }
 	  break;
 	case 0x3e: /* cvtqt : quadword integer -> T */
 	  rc = sf_bits64(i64_to_f64(vb));
+	  if(s->board_mode) {
+	    exc = sf_to_fx(softfloat_exceptionFlags);
+	  }
 	  break;
 	default:
 	  ok = false;
@@ -1402,8 +1677,14 @@ static void exec_body(alpha_state_t *s, alpha_t m, uint64_t pc, uint64_t &npc) {
       if(!ok) {
 	goto report_unimplemented;
       }
+      if(s->board_mode && ((fn >= 0x24) && (fn <= 0x27))) {
+	exc = sf_to_fx(softfloat_exceptionFlags) & FX_INV;   /* compares : INV only */
+      }
       s->fpr[m.f.rc] = rc;
       s->fpr[31] = 0;
+      if(s->board_mode) {
+	ev6_fp_check(s, m.f.func, m.f.rc, exc, unmasked);
+      }
       break;
     }
 
@@ -1433,7 +1714,7 @@ static void exec_body(alpha_state_t *s, alpha_t m, uint64_t pc, uint64_t &npc) {
 	  s->fpr[m.f.rc] = (va & 0xfff0000000000000UL) | (vb & 0x000fffffffffffffUL);
 	  break;
 	case 0x024: /* mt_fpcr */
-	  s->fpcr = va;
+	  s->fpcr = s->board_mode ? ev6_fpcr(s, va) : va;
 	  break;
 	case 0x025: /* mf_fpcr */
 	  s->fpr[m.f.ra] = s->fpcr;

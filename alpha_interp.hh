@@ -159,6 +159,8 @@ struct alpha_state_t {
   ev6_tb_t itb;
   ev6_tb_t dtb[2];        /* one copy per load pipe; lookups use copy 0 */
   bool dtb_unified;       /* lockstep compat : DTB_PTE1 also fills copy 0 (ES40-Emu has one DTB) */
+  bool prefetch_nop;      /* lockstep compat : loads to R31/F31 neither translate nor fault (ES40-Emu) */
+  bool fpcr_hw_sticky;    /* lockstep compat : FP exceptions set the FPCR status bits in hardware (ES40-Emu) */
   ev6_icache_t icache;    /* not coherent with stores : IC_FLUSH / IMB */
   uint64_t itb_tag;       /* ITB_TAG latch */
   uint64_t dtb_tag[2];    /* DTB_TAG0/1 latches */

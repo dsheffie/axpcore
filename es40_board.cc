@@ -283,6 +283,9 @@ void es40_board_t::sio_reset() {
   sio.index = 0;
   memset(sio.chip, 0, sizeof(sio.chip));
   memset(sio.ldn, 0, sizeof(sio.ldn));
+  fdc_dor = 0;      /* FDC H/W reset state (Table 4-4-6) */
+  fdc_tdr = 0;
+  fdc_dsr = 0x02;
   sio.chip[0x20] = 0x43;  /* ALi device identification (RO) */
   sio.chip[0x21] = 0x15;
   sio.chip[0x2d] = 0x20;
@@ -315,6 +318,10 @@ uint8_t es40_board_t::sio_read(uint32_t port) {
 }
 
 void es40_board_t::sio_write(uint32_t port, uint8_t v) {
+  static const bool g_sio_dbg = getenv("SIO_DBG") != nullptr;
+  if(g_sio_dbg) {
+    fprintf(stderr, "SIO %x <- %02x (cfg %d ldn %d idx %02x) icnt %lu\n", port, v, sio.config_mode, sio.chip[0x07] & 7, sio.index, s->icnt);
+  }
   if(port == 0x370) {
     if(!sio.config_mode) {
       /* <0x51, 0x23> */
@@ -389,6 +396,19 @@ bool es40_board_t::uart_irq_pending(uart_t &u) {
   return lvl;
 }
 
+/* move queued console input into the COM1 RX ring as it has room (the
+ * ring holds 63 : a full ring would read as empty) */
+void es40_board_t::console_feed(uart_t &u) {
+  while(console_fed < console_input.size()) {
+    int nx = (u.rx_wr + 1) % 64;
+    if(nx == u.rx_rd) {
+      break;
+    }
+    u.rx[u.rx_wr] = console_input[console_fed++];
+    u.rx_wr = nx;
+  }
+}
+
 uint8_t es40_board_t::uart_read(int n, uint32_t off) {
   uart_t &u = uart[n];
   uint8_t v;
@@ -402,6 +422,9 @@ uint8_t es40_board_t::uart_read(int n, uint32_t off) {
       if(u.rx_rd != u.rx_wr) {
 	u.rbr = u.rx[u.rx_rd];
 	u.rx_rd = (u.rx_rd + 1) % 64;
+      }
+      if((n == 0) && console_input_sent) {
+	console_feed(u);
       }
       v = u.rbr;
       break;
@@ -447,15 +470,12 @@ void es40_board_t::uart_write(int n, uint32_t off, uint8_t v) {
 	fflush(stdout);
 	if(!console_input_sent && !console_input.empty()) {
 	  tx_tail += static_cast<char>(v);
-	  if(tx_tail.size() > 6) {
-	    tx_tail.erase(0, tx_tail.size() - 6);
+	  if(tx_tail.size() > console_prompt.size()) {
+	    tx_tail.erase(0, tx_tail.size() - console_prompt.size());
 	  }
-	  if(tx_tail == "P00>>>") {
+	  if(tx_tail == console_prompt) {
 	    console_input_sent = true;
-	    for(char ch : console_input) {
-	      u.rx[u.rx_wr] = ch;
-	      u.rx_wr = (u.rx_wr + 1) % 64;
-	    }
+	    console_feed(u);
 	  }
 	}
       }
@@ -1334,13 +1354,17 @@ bool es40_board_t::attach_disk(int ch, int unit, const char *fn) {
   ide_drive_t &d = ide[ch].drv[unit];
   d.present = true;
   d.img = static_cast<const uint8_t *>(p);
+  const char *base = strrchr(fn, '/');
+  snprintf(d.model, sizeof(d.model), "%s", base ? base + 1 : fn);
   d.sectors = st.st_size / 512;
   /* CHS : 16 heads x 32 sectors (what ES40-Emu's layout search picks for
    * power-of-two images, e.g. 16MB = 64/16/32) */
   d.heads = 16;
   d.spt = 32;
   d.cyl = d.sectors / (d.heads * d.spt);
-  d.multiple = 0;
+  /* power-on multiple setting is vendor specific (ATA-4 8.38); the
+   * reference powers up at 1 sector, which shows in IDENTIFY word 59 */
+  d.multiple = 1;
   ide_reset_chan(ch);
   return true;
 }
@@ -1405,7 +1429,7 @@ void es40_board_t::ide_identify(int ch) {
   w[6] = d.spt;
   str(10, 10, "ES40EM00000");
   str(23, 4, "0.0");
-  str(27, 20, "linux.img");
+  str(27, 20, d.model);
   w[47] = 0x8000 | 128;      /* READ/WRITE MULTIPLE up to 128 */
   w[49] = 0x0300;            /* LBA, DMA */
   w[50] = 0x4000;
@@ -1419,7 +1443,9 @@ void es40_board_t::ide_identify(int ch) {
   w[59] = d.multiple ? (0x0100 | d.multiple) : 0;
   w[60] = d.sectors & 0xffff;
   w[61] = d.sectors >> 16;
-  w[63] = 0x0000;            /* no multiword DMA */
+  w[63] = (c.mdma << 8) | 1; /* MDMA 0 supported; the selected mode as the
+			      * reference reports it (a mode number, not ATA's
+			      * one-hot select bits) */
   w[64] = 0x0002;            /* PIO 4 */
   w[65] = 480;
   w[66] = 480;
@@ -1428,6 +1454,11 @@ void es40_board_t::ide_identify(int ch) {
   w[80] = 0x001e;            /* ATA-1..4 */
   w[81] = 0x0017;
   w[82] = 0x4000;
+  w[83] = 0x4000;
+  w[84] = 0x4000;
+  w[85] = 0x4000;
+  w[86] = 0x4000;
+  w[87] = 0x4000;
   c.ptr = 0;
   c.size = 256;
 }
@@ -1474,6 +1505,11 @@ bool es40_board_t::ide_load_block(int ch) {
 void es40_board_t::ide_command(int ch, uint8_t cmd) {
   ide_chan_t &c = ide[ch];
   ide_drive_t &d = c.drv[c.selected];
+  static const bool g_ide_dbg = getenv("IDE_DBG") != nullptr;
+  if(g_ide_dbg) {
+    fprintf(stderr, "IDE ch%d drv%d cmd %02x count %02x sec %02x cyl %02x%02x head %02x icnt %lu\n",
+	    ch, c.selected, cmd, c.count, c.sector, c.cyl_hi, c.cyl_lo, c.head, s->icnt);
+  }
   ide_irq(ch, false);
   if(!d.present) {
     return;   /* nothing answers a command to an absent device */
@@ -1522,10 +1558,25 @@ void es40_board_t::ide_command(int ch, uint8_t cmd) {
       d.multiple = c.count;
       done();
       return;
+    case 0xef: /* SET FEATURES : only 03h set transfer mode, as the reference */
+      if(c.feature != 0x03) {
+	abort_cmd();
+      }
+      else if(c.count < 0x10) {
+	done();      /* any PIO mode */
+      }
+      else if((c.count >= 0x20) && (c.count <= 0x22)) {
+	c.mdma = c.count & 3;
+	done();
+      }
+      else if((c.count >= 0x40) && (c.count <= 0x42)) {
+	abort_cmd(); /* no Ultra DMA */
+      }
+      /* other mode values : the reference neither completes nor aborts */
+      return;
     case 0x91: /* INITIALIZE DEVICE PARAMETERS */
     case 0x10: /* RECALIBRATE */
     case 0x70: /* SEEK */
-    case 0xef: /* SET FEATURES */
     case 0x40: /* READ VERIFY */
     case 0x41:
     case 0xe0: case 0xe1: case 0xe2: case 0xe3: case 0xe6: case 0xe7:   /* power / flush */
@@ -1660,6 +1711,40 @@ uint64_t es40_board_t::isa_empty(uint32_t port, int bytes, bool wr) {
   return (bytes == 8) ? ~0UL : ((1UL << (8*bytes)) - 1);
 }
 
+/* FDC : decoded at LDN 0's base while LDN 0 is active (index 30h, 0 at
+ * reset).  base+6/+7 are the IDE channel's (DIR bit 7 is not modelled) */
+bool es40_board_t::fdc_claims(uint32_t port) const {
+  const uint8_t *f = sio.ldn[0];
+  uint32_t base = (static_cast<uint32_t>(f[0x60]) << 8) | f[0x61];
+  return (f[0x30] & 1) && (port >= base) && (port < base + 6);
+}
+
+uint8_t es40_board_t::fdc_read(uint32_t port) {
+  const uint8_t *f = sio.ldn[0];
+  uint32_t off = port - ((static_cast<uint32_t>(f[0x60]) << 8) | f[0x61]);
+  switch(off)
+    {
+    case 2: return fdc_dor;
+    case 3: return fdc_tdr & 3;   /* <7:2> undriven; the reference reads them 0 */
+    case 4: return (fdc_dor & 4) ? 0x80 : 0x00;  /* MSR : RQM once out of reset (DOR nRESET) */
+    default:
+      unmodelled("FDC register read", 0x801fc000000UL | port, 1, false, 0);
+    }
+}
+
+void es40_board_t::fdc_write(uint32_t port, uint8_t v) {
+  const uint8_t *f = sio.ldn[0];
+  uint32_t off = port - ((static_cast<uint32_t>(f[0x60]) << 8) | f[0x61]);
+  switch(off)
+    {
+    case 2: fdc_dor = v; return;
+    case 3: fdc_tdr = v & 3; return;
+    case 4: fdc_dsr = v; return;
+    default:
+      unmodelled("FDC register write", 0x801fc000000UL | port, 1, true, v);
+    }
+}
+
 static bool is_dma_port(uint32_t port) {
   return (port <= 0x0f) || ((port >= 0x80) && (port <= 0x8f)) || ((port >= 0xc0) && (port <= 0xdf));
 }
@@ -1676,6 +1761,9 @@ uint64_t es40_board_t::isa_read(uint32_t port, int bytes) {
   }
   if((port == 0x3f6) || (port == 0x3f7)) {
     return ide_read(0, port - 0x3f6, bytes, true);
+  }
+  if(fdc_claims(port)) {
+    return fdc_read(port);
   }
   if((port == 0x376) || (port == 0x377)) {
     return ide_read(1, port - 0x376, bytes, true);
@@ -1739,6 +1827,10 @@ void es40_board_t::isa_write(uint32_t port, uint64_t v, int bytes) {
   }
   if((port == 0x3f6) || (port == 0x3f7)) {
     ide_write(0, port - 0x3f6, v, bytes, true);
+    return;
+  }
+  if(fdc_claims(port)) {
+    fdc_write(port, v);
     return;
   }
   if((port == 0x376) || (port == 0x377)) {

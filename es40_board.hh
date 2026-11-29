@@ -147,6 +147,9 @@ struct es40_board_t : public board_t {
     uint8_t lsb_tmp;
   } pit[3];
   uint8_t port61;
+  /* 82077-style FDC in the Super-I/O (M1543C 4.4.2.2) : no drives; only
+   * the registers with documented reset state */
+  uint8_t fdc_dor, fdc_tdr, fdc_dsr;
   uint8_t port80;
   uint8_t pic_cfg_index;   /* M1543C PIC control index (port 0x22) */
 
@@ -177,6 +180,7 @@ struct es40_board_t : public board_t {
   struct ide_drive_t {
     bool present;
     const uint8_t *img;    /* read-only image (mmap) */
+    char model[41];        /* IDENTIFY model : the image's file name, as the reference reports it */
     uint64_t sectors;      /* 512-byte blocks */
     uint32_t cyl, heads, spt;
     uint32_t multiple;     /* SET MULTIPLE block size (0 = off) */
@@ -187,6 +191,7 @@ struct es40_board_t : public board_t {
     uint8_t head;          /* device/head low nibble, 0xff after reset with no drive */
     bool lba;
     uint8_t feature, error, count, sector, cyl_lo, cyl_hi;
+    uint8_t mdma;          /* multiword DMA mode chosen by SET FEATURES 03h */
     uint8_t status;
     bool srst;
     bool nien;
@@ -198,10 +203,13 @@ struct es40_board_t : public board_t {
   } ide[2];
 
   /* standalone console input : typed into COM1 once SRM first prints
-   * its P00>>> prompt (a lockstep run gets its input from the trace) */
+   * its P00>>> prompt, or console_prompt (a lockstep run gets its input
+   * from the trace) */
   std::string console_input;
+  std::string console_prompt = "P00>>>";
   std::string tx_tail;
   bool console_input_sent = false;
+  size_t console_fed = 0;
 
   es40_board_t(alpha_state_t *s, uint32_t mem_bits);
   /* nonvolatile images, in ES40-Emu's formats (rom/flash.rom raw 2MB,
@@ -250,6 +258,7 @@ struct es40_board_t : public board_t {
   void uart_reset(uart_t &u, int irq);
   bool uart_irq_pending(uart_t &u);
   uint8_t uart_read(int n, uint32_t off);
+  void console_feed(uart_t &u);
   void uart_write(int n, uint32_t off, uint8_t v);
   void isa_irq(int irq, bool level);
   void sio_reset();
@@ -269,6 +278,9 @@ struct es40_board_t : public board_t {
   uint64_t io_read(uint64_t pa, int bytes) override;
   void io_write(uint64_t pa, uint64_t v, int bytes) override;
 
+  bool fdc_claims(uint32_t port) const;
+  uint8_t fdc_read(uint32_t port);
+  void fdc_write(uint32_t port, uint8_t v);
   [[noreturn]] void unmodelled(const char *what, uint64_t pa, int bytes, bool wr, uint64_t v);
   uint64_t cchip_read(uint32_t a);
   void cchip_write(uint32_t a, uint64_t v);

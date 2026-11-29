@@ -74,6 +74,12 @@ itb_miss:
 reset:
 	br	$31, reset		/* not exercised : the loader plays reset */
 
+	.org	PAL_CALLPAL_UNPRIV + (0x06 << 6)
+pal_imb:
+	/* imb : the Icache is not coherent with stores - flush it */
+	hw_mtpr	31, EV6_IC_FLUSH
+	hw_ret	23
+
 	.org	PAL_CALLPAL_UNPRIV + (0x11 << 6)
 pal_add:
 	bis	$16, $16, $4		/* shadow r4 <- a0 (guest r4 untouched) */

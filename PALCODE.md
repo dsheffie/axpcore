@@ -205,9 +205,17 @@ on r9999's software-refilled TLB path, so the D side is built once.
 - gate : pal/itb_test (ITB fills from the first fetch, a call through a
   translated alias, ITB_IA refetch, IACV) and pal/phase1_pal pass on the
   RTL with the checker; mutation-checked (pa = va, no IACV : both caught).
-- open : mmu.sv / tlb.sv remain for nu_l1d until the D side; IC_FLUSH and
-  the Icache's non-coherence (the SRM decompressor relies on it) are
-  still to do.
+- IC_FLUSH / IC_FLUSH_ASM (hw_mtpr 0x13 / 0x12) take the FENCEI flush
+  path (L1D write-back, L1I flush, then the op); the L1I has no ASM bit,
+  so IC_FLUSH_ASM flushes everything.  toy PAL imb (call_pal 0x86) uses
+  it; itb_test runs rewritten code after imb (mutation : no flush -> the
+  RTL runs stale bytes, caught).
+- open : mmu.sv / tlb.sv remain for nu_l1d until the D side.  the
+  Icache's non-coherence is only approximated : the RTL L1I is not
+  snooped either, but its contents follow speculative fetch, so code
+  modified without an imb can run old or new bytes where the ISS's
+  architectural Icache is exact (the SRM decompressor relies on running
+  its old copy loop) - revisit for 2f.
 
 ### phase 3 - FPGA platform + Linux on silicon
 - SoC shell for the ES40 devices (as henry : PL device models where

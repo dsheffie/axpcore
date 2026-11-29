@@ -1184,7 +1184,11 @@ module core(clk,
 		 begin
 		    if(t_uop.serializing_op & t_rob_empty)
 		      begin
-			 if(t_uop.op == MONITOR | t_uop.op == FENCEI | t_uop.op == WB_CACHES )
+			 /* hw_mtpr IC_FLUSH (0x13) / IC_FLUSH_ASM (0x12) : the L1I has
+			  * no ASM bit, so both flush everything; the L1D writes back
+			  * first so the refetch sees new code */
+			 if(t_uop.op == MONITOR | t_uop.op == FENCEI | t_uop.op == WB_CACHES |
+			    ((t_uop.op == HW_MTPR) & (t_uop.imm[7:1] == 7'h09)))
 			   begin
 			      n_flush_req_l1i = 1'b1;
 			      n_flush_req_l1d = 1'b1;

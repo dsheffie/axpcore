@@ -63,6 +63,8 @@
 .equ	EV6_SIRR,      0x0c
 .equ	EV6_EXC_SUM,   0x0f
 .equ	EV6_PAL_BASE,  0x10
+.equ	EV6_IC_FLUSH_ASM, 0x12
+.equ	EV6_IC_FLUSH,  0x13
 .equ	EV6_I_CTL,     0x11
 .equ	EV6_PCTX,      0x40	/* | field select : 1 ASN, 2 ASTER, 4 ASTRR, 8 PPCE, 0x10 FPE */
 

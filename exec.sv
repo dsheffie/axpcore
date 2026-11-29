@@ -3090,9 +3090,8 @@ module exec(clk,
 	if(t_wr_ipr)
 	  begin
 	     case(int_uop.imm[7:0])
-	       /* DTB fills / invalidates, Icache flushes, cycle counter :
+	       /* DTB fills / invalidates, cycle counter :
 		* later phase 2 steps (alpha_interp.cc ipr_write) */
-	       8'h12, 8'h13,
 	       8'h20, 8'h21, 8'h24, 8'ha0, 8'ha1, 8'ha2, 8'ha3, 8'ha4,
 	       8'hc0, 8'hc1:
 		 begin

@@ -9,6 +9,7 @@
  *  - ITB_IA : after an invalidate, fetch misses again
  *  - IACV : the 0x4xxxxxxx alias maps without read enables; calling
  *    through it takes exactly one IACV, which returns to the caller
+ *  - IMB (IC_FLUSH) : rewritten code runs after an imb
  *
  * the RTL may take extra ITB misses (speculative fetch, no Icache in
  * front of the ITB) and the checker takes them with it, so only
@@ -85,6 +86,7 @@ __attribute__((noinline, noclone, aligned(8192))) uint64_t mix(uint64_t x) {
   return x;
 }
 static volatile uint64_t g_sink;
+static volatile uint32_t smc_code[2048] __attribute__((aligned(8192)));
 
 int main(void) {
   uint64_t m0 = itb_misses();
@@ -107,6 +109,19 @@ int main(void) {
   (void)noread(5);
   uint64_t a1 = iacv_faults();
   print_hex("iacv_taken", a1 - a0);
+
+  /* self-modifying code : the Icache is not coherent with stores, IMB
+   * (toy_pal : IC_FLUSH) makes new code visible.  the buffer is on its
+   * own page in .data, reached through the identity ITB map */
+  smc_code[0] = 0x201f002a;   /* lda v0, 42(zero) */
+  smc_code[1] = 0x6bfa8001;   /* ret (ra) */
+  asm volatile("call_pal 0x86" ::: "memory");
+  fn_t smc = (fn_t)(uint64_t)smc_code;
+  uint64_t s0 = smc(0);
+  smc_code[0] = 0x201f002b;   /* lda v0, 43(zero) */
+  asm volatile("call_pal 0x86" ::: "memory");
+  uint64_t s1 = smc(0);
+  print_hex("smc", (s0 << 8) | s1);
 
   htif_write("itb test done\n", 14);
   terminate(0);

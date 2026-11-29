@@ -5,6 +5,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 es40_board_t::es40_board_t(alpha_state_t *s_, uint32_t mem_bits_) : s(s_), mem_bits(mem_bits_) {
   /* Tsunami::reset_chipset */
@@ -50,12 +54,9 @@ es40_board_t::es40_board_t(alpha_state_t *s_, uint32_t mem_bits_) : s(s_), mem_b
   pit_reset();
   dma_reset();
   kbc_reset();
-  for(int i = 0; i < 2; i++) {
-    ide[i].selected = 0;
-    ide[i].head = 0xff;
-    ide[i].srst = false;
-    ide[i].nien = false;
-  }
+  memset(ide, 0, sizeof(ide));
+  ide_reset_chan(0);
+  ide_reset_chan(1);
 }
 
 /* SPD image for one registered-ECC PC100 SDRAM DIMM : the contents
@@ -109,6 +110,12 @@ static uint8_t to_bcd(int v) {
  * lays them out : total/4 per DIMM (<= 1GB), one array per 8 DIMMs */
 void es40_board_t::dpr_init() {
   memset(dpr, 0, sizeof(dpr));
+  dpr_volatile();
+}
+
+/* the fields CDPR::init sets on every power-up (after restoring a saved
+ * image) */
+void es40_board_t::dpr_volatile() {
   uint32_t total_mb = 1u << (mem_bits - 20);
   uint32_t dimm_mb = (total_mb / 4 > 1024) ? 1024 : total_mb / 4;
   uint32_t n_dimms = total_mb / dimm_mb;
@@ -182,6 +189,43 @@ void es40_board_t::dpr_init() {
       dpr[0x34a0 + a*8 + j] = (status << 5) | (a << 3) | j;
     }
   }
+}
+
+static bool read_file(const char *fn, uint8_t *buf, size_t n, size_t off) {
+  FILE *f = fopen(fn, "rb");
+  if(f == nullptr) {
+    fprintf(stderr, "alpha_iss[es40]: cannot open %s\n", fn);
+    return false;
+  }
+  bool ok = (fseek(f, off, SEEK_SET) == 0) && (fread(buf, 1, n, f) == n);
+  fclose(f);
+  if(!ok) {
+    fprintf(stderr, "alpha_iss[es40]: %s is too short\n", fn);
+  }
+  return ok;
+}
+
+bool es40_board_t::load_flash(const char *fn) {
+  return read_file(fn, flash.mem, sizeof(flash.mem), 0);
+}
+
+/* CMOS : register A keeps the 1024 Hz rate (battery backed); 0x17 is
+ * ES40-Emu's vga_console flag, false here */
+bool es40_board_t::load_toy(const char *fn) {
+  if(!read_file(fn, rtc.ram, 256, 0)) {
+    return false;
+  }
+  rtc.ram[0x0a] = 0x26;
+  rtc.ram[0x17] = 0;
+  return true;
+}
+
+bool es40_board_t::load_dpr(const char *fn) {
+  if(!read_file(fn, dpr, sizeof(dpr), 12)) {   /* skip u32 magic + 8-byte length */
+    return false;
+  }
+  dpr_volatile();
+  return true;
 }
 
 /* RMC mailbox (ES40-Emu CDPR::WriteMem) */
@@ -401,6 +445,19 @@ void es40_board_t::uart_write(int n, uint32_t off, uint8_t v) {
       else if(n == 0) {
 	fputc(v, stdout);
 	fflush(stdout);
+	if(!console_input_sent && !console_input.empty()) {
+	  tx_tail += static_cast<char>(v);
+	  if(tx_tail.size() > 6) {
+	    tx_tail.erase(0, tx_tail.size() - 6);
+	  }
+	  if(tx_tail == "P00>>>") {
+	    console_input_sent = true;
+	    for(char ch : console_input) {
+	      u.rx[u.rx_wr] = ch;
+	      u.rx_wr = (u.rx_wr + 1) % 64;
+	    }
+	  }
+	}
       }
       break;
     case 1:
@@ -1255,38 +1312,352 @@ void es40_board_t::rtc_write(uint32_t port, uint8_t v) {
 }
 
 /* ---- ISA I/O space, PCI hose 0 I/O at 801.fc00.0000 ---- */
-/* ---- M5229 IDE (no drives) ---- */
+/* ---- M5229 IDE : ATA disks (ATA/ATAPI-4, T13/1153D) ---- */
+enum {
+  ATA_BSY = 0x80, ATA_DRDY = 0x40, ATA_DF = 0x20, ATA_DSC = 0x10, ATA_DRQ = 0x08, ATA_ERR = 0x01,
+  ATA_ABRT = 0x04,
+};
+
+bool es40_board_t::attach_disk(int ch, int unit, const char *fn) {
+  int fd = open(fn, O_RDONLY);
+  if(fd < 0) {
+    fprintf(stderr, "alpha_iss[es40]: cannot open disk image %s\n", fn);
+    return false;
+  }
+  struct stat st;
+  fstat(fd, &st);
+  void *p = mmap(nullptr, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+  close(fd);
+  if(p == MAP_FAILED) {
+    return false;
+  }
+  ide_drive_t &d = ide[ch].drv[unit];
+  d.present = true;
+  d.img = static_cast<const uint8_t *>(p);
+  d.sectors = st.st_size / 512;
+  /* CHS : 16 heads x 32 sectors (what ES40-Emu's layout search picks for
+   * power-of-two images, e.g. 16MB = 64/16/32) */
+  d.heads = 16;
+  d.spt = 32;
+  d.cyl = d.sectors / (d.heads * d.spt);
+  d.multiple = 0;
+  ide_reset_chan(ch);
+  return true;
+}
+
+/* power-on / SRST : drive 0 selected, task file holds the device
+ * signature (count 1, sector 1, cylinder 0 for a disk; all ones and head
+ * 0xff for an empty slot) */
+void es40_board_t::ide_reset_chan(int ch) {
+  ide_chan_t &c = ide[ch];
+  c.selected = 0;
+  bool any = c.drv[0].present;
+  c.head = any ? 0 : 0xff;
+  c.lba = false;
+  c.count = 1;
+  c.sector = 1;
+  c.cyl_lo = any ? 0 : 0xff;
+  c.cyl_hi = any ? 0 : 0xff;
+  c.error = 0x01;   /* diagnostic passed */
+  c.status = ATA_DRDY | ATA_DSC;
+  c.cmd = 0;
+  c.remaining = 0;
+  c.ptr = c.size = 0;
+  ide_irq(ch, false);
+}
+
+/* INTRQ -> IRQ14 / IRQ15 (M1543C 44h / 75h defaults), masked by nIEN */
+void es40_board_t::ide_irq(int ch, bool level) {
+  ide[ch].intrq = level;
+  isa_irq(ch ? 15 : 14, level && !ide[ch].nien);
+}
+
+uint64_t es40_board_t::ide_lba(int ch) const {
+  const ide_chan_t &c = ide[ch];
+  const ide_drive_t &d = c.drv[c.selected];
+  if(c.lba) {
+    return (static_cast<uint64_t>(c.head & 0x0f) << 24) | (c.cyl_hi << 16) | (c.cyl_lo << 8) | c.sector;
+  }
+  uint32_t cyl = (c.cyl_hi << 8) | c.cyl_lo;
+  return (static_cast<uint64_t>(cyl) * d.heads + (c.head & 0x0f)) * d.spt + c.sector - 1;
+}
+
+/* the IDENTIFY DEVICE block as the reference presents it */
+void es40_board_t::ide_identify(int ch) {
+  ide_chan_t &c = ide[ch];
+  const ide_drive_t &d = c.drv[c.selected];
+  uint16_t *w = c.buf;
+  memset(w, 0, 512);
+  auto str = [&](int word, int nwords, const char *txt) {
+    char b[48];
+    memset(b, ' ', sizeof(b));
+    size_t n = strlen(txt);
+    memcpy(b, txt, (n > static_cast<size_t>(2*nwords)) ? 2*nwords : n);
+    for(int i = 0; i < nwords; i++) {
+      w[word + i] = (static_cast<uint8_t>(b[2*i]) << 8) | static_cast<uint8_t>(b[2*i + 1]);
+    }
+  };
+  uint32_t cyl = (d.cyl > 16383) ? 16383 : d.cyl;
+  uint64_t chs = static_cast<uint64_t>(d.cyl) * d.heads * d.spt;
+  w[0] = 0x0040;             /* fixed */
+  w[1] = cyl;
+  w[3] = d.heads;
+  w[6] = d.spt;
+  str(10, 10, "ES40EM00000");
+  str(23, 4, "0.0");
+  str(27, 20, "linux.img");
+  w[47] = 0x8000 | 128;      /* READ/WRITE MULTIPLE up to 128 */
+  w[49] = 0x0300;            /* LBA, DMA */
+  w[50] = 0x4000;
+  w[51] = 0x0300;            /* PIO timing mode */
+  w[53] = 7;                 /* words 54-58, 64-70, 88 valid */
+  w[54] = cyl;
+  w[55] = d.heads;
+  w[56] = d.spt;
+  w[57] = chs & 0xffff;
+  w[58] = chs >> 16;
+  w[59] = d.multiple ? (0x0100 | d.multiple) : 0;
+  w[60] = d.sectors & 0xffff;
+  w[61] = d.sectors >> 16;
+  w[63] = 0x0000;            /* no multiword DMA */
+  w[64] = 0x0002;            /* PIO 4 */
+  w[65] = 480;
+  w[66] = 480;
+  w[67] = 120;
+  w[68] = 120;
+  w[80] = 0x001e;            /* ATA-1..4 */
+  w[81] = 0x0017;
+  w[82] = 0x4000;
+  c.ptr = 0;
+  c.size = 256;
+}
+
+/* next data-in block of a read : one sector, or the multiple block */
+bool es40_board_t::ide_load_block(int ch) {
+  ide_chan_t &c = ide[ch];
+  const ide_drive_t &d = c.drv[c.selected];
+  uint32_t n = (c.cmd == 0xc4) ? ((c.remaining < d.multiple) ? c.remaining : d.multiple) : 1;
+  uint64_t lba = ide_lba(ch);
+  if(lba + n > d.sectors) {
+    c.status = ATA_DRDY | ATA_DSC | ATA_ERR;
+    c.error = 0x10;   /* IDNF */
+    c.cmd = 0;
+    ide_irq(ch, true);
+    return false;
+  }
+  memcpy(c.buf, d.img + lba * 512, n * 512);
+  c.ptr = 0;
+  c.size = n * 256;
+  c.remaining -= n;
+  /* advance the task file past this block */
+  uint64_t nx = lba + n;
+  if(c.lba) {
+    c.sector = nx & 0xff;
+    c.cyl_lo = (nx >> 8) & 0xff;
+    c.cyl_hi = (nx >> 16) & 0xff;
+    c.head = (c.head & 0xf0) | ((nx >> 24) & 0x0f);
+  }
+  else {
+    uint32_t cyl = nx / (d.heads * d.spt);
+    uint32_t rem = nx % (d.heads * d.spt);
+    c.cyl_lo = cyl & 0xff;
+    c.cyl_hi = cyl >> 8;
+    c.head = (c.head & 0xf0) | (rem / d.spt);
+    c.sector = (rem % d.spt) + 1;
+  }
+  c.count = c.remaining & 0xff;
+  c.status = ATA_DRDY | ATA_DSC | ATA_DRQ;
+  ide_irq(ch, true);
+  return true;
+}
+
+void es40_board_t::ide_command(int ch, uint8_t cmd) {
+  ide_chan_t &c = ide[ch];
+  ide_drive_t &d = c.drv[c.selected];
+  ide_irq(ch, false);
+  if(!d.present) {
+    return;   /* nothing answers a command to an absent device */
+  }
+  auto done = [&]() {
+    c.status = ATA_DRDY | ATA_DSC;
+    c.error = 0;
+    ide_irq(ch, true);
+  };
+  auto abort_cmd = [&]() {
+    c.status = ATA_DRDY | ATA_DSC | ATA_ERR;
+    c.error = ATA_ABRT;
+    ide_irq(ch, true);
+  };
+  c.cmd = 0;
+  switch(cmd)
+    {
+    case 0xec: /* IDENTIFY DEVICE */
+      ide_identify(ch);
+      c.status = ATA_DRDY | ATA_DSC | ATA_DRQ;
+      c.error = 0;
+      ide_irq(ch, true);
+      return;
+    case 0x20: /* READ SECTORS (with / without retries) */
+    case 0x21:
+      c.cmd = 0x20;
+      c.remaining = c.count ? c.count : 256;
+      c.error = 0;
+      ide_load_block(ch);
+      return;
+    case 0xc4: /* READ MULTIPLE */
+      if(d.multiple == 0) {
+	abort_cmd();
+	return;
+      }
+      c.cmd = 0xc4;
+      c.remaining = c.count ? c.count : 256;
+      c.error = 0;
+      ide_load_block(ch);
+      return;
+    case 0xc6: /* SET MULTIPLE MODE : power of two up to 128, 0 disables */
+      if((c.count > 128) || (c.count & (c.count - 1))) {
+	abort_cmd();
+	return;
+      }
+      d.multiple = c.count;
+      done();
+      return;
+    case 0x91: /* INITIALIZE DEVICE PARAMETERS */
+    case 0x10: /* RECALIBRATE */
+    case 0x70: /* SEEK */
+    case 0xef: /* SET FEATURES */
+    case 0x40: /* READ VERIFY */
+    case 0x41:
+    case 0xe0: case 0xe1: case 0xe2: case 0xe3: case 0xe6: case 0xe7:   /* power / flush */
+      done();
+      return;
+    case 0x08: /* DEVICE RESET.  ATA-4 says a non-packet device aborts it; the
+		* reference accepts it (for Tru64) with no interrupt, and we
+		* follow the reference so lockstep holds : diagnostic code 01,
+		* disk signature, DRDY */
+      c.error = 0x01;
+      c.count = 1;
+      c.sector = 1;
+      c.cyl_lo = 0;
+      c.cyl_hi = 0;
+      c.head = 0;
+      c.status = ATA_DRDY | ATA_DSC;
+      return;
+    case 0xe5: /* CHECK POWER MODE : active */
+      c.count = 0xff;
+      done();
+      return;
+    default:
+      unmodelled("ATA command", ch ? 0x801fc000177UL : 0x801fc0001f7UL, 1, true, cmd);
+    }
+}
+
 uint64_t es40_board_t::ide_read(int ch, uint32_t off, int bytes, bool ctl) {
   ide_chan_t &c = ide[ch];
-  if(!ctl) {
-    return (bytes == 8) ? ~0UL : ((1UL << (8*bytes)) - 1);   /* nothing drives the bus */
+  bool any = c.drv[0].present || c.drv[1].present;
+  bool sel = c.drv[c.selected].present;
+  if(ctl) {
+    if(off == 1) {
+      uint8_t v = ((c.selected == 0) ? 1 : 2) | (c.head << 2);
+      return static_cast<uint8_t>(~v);   /* drive address register */
+    }
+    uint8_t st = sel ? c.status : 0;     /* alternate status : no INTRQ side effect */
+    if(s->from_trace) {
+      st = s->trace_result & 0xff;       /* golden busy timing is a host thread */
+    }
+    return st;
   }
-  if(off == 0) {
-    return 0;   /* alternate status, no device selected */
+  if(!any) {
+    return (bytes == 8) ? ~0UL : ((1UL << (8*bytes)) - 1);   /* empty channel floats high */
   }
-  uint8_t v = ((c.selected == 0) ? 1 : 2) | (c.head << 2);
-  return static_cast<uint8_t>(~v);   /* drive address register */
+  switch(off)
+    {
+    case 0: { /* data */
+      uint64_t v = 0;
+      for(int i = 0; i < bytes; i += 2) {
+	uint16_t wd = 0;
+	if((c.status & ATA_DRQ) && (c.ptr < c.size)) {
+	  wd = c.buf[c.ptr++];
+	}
+	v |= static_cast<uint64_t>(wd) << (8*i);
+	if((c.status & ATA_DRQ) && (c.ptr >= c.size)) {
+	  if((c.cmd != 0) && (c.remaining > 0)) {
+	    ide_load_block(ch);
+	  }
+	  else {
+	    c.status = ATA_DRDY | ATA_DSC;
+	    c.cmd = 0;
+	  }
+	}
+      }
+      return v;
+    }
+    case 1: return c.error;
+    case 2: return c.count;
+    case 3: return c.sector;
+    case 4: return c.cyl_lo;
+    case 5: return c.cyl_hi;
+    case 6: return 0xa0 | (c.lba ? 0x40 : 0) | (c.selected << 4) | (c.head & 0x0f);
+    default: { /* status : reading it acknowledges INTRQ */
+      uint8_t st = sel ? c.status : 0;
+      ide_irq(ch, false);
+      if(s->from_trace) {
+	st = s->trace_result & 0xff;
+      }
+      return st;
+    }
+    }
 }
 
 void es40_board_t::ide_write(int ch, uint32_t off, uint64_t v, int bytes, bool ctl) {
   (void)bytes;
   ide_chan_t &c = ide[ch];
-  if(!ctl) {
-    if(off == 6) {   /* device / head */
+  if(ctl) {
+    if(off == 0) {   /* device control : SRST <2>, nIEN <1> */
+      bool was = c.srst;
+      c.srst = (v >> 2) & 1;
+      c.nien = (v >> 1) & 1;
+      if(was && !c.srst) {
+	ide_reset_chan(ch);
+      }
+      else if(c.srst) {
+	c.status = ATA_BSY;
+      }
+      ide_irq(ch, c.intrq);
+    }
+    return;
+  }
+  switch(off)
+    {
+    case 0: /* data out : no write commands yet */
+      return;
+    case 1: c.feature = v; return;
+    case 2: c.count = v; return;
+    case 3: c.sector = v; return;
+    case 4: c.cyl_lo = v; return;
+    case 5: c.cyl_hi = v; return;
+    case 6:
       c.selected = (v >> 4) & 1;
       c.head = v & 0x0f;
+      c.lba = (v >> 6) & 1;
+      return;
+    default:
+      ide_command(ch, v);
+      return;
     }
-    return;          /* no device to take the rest */
+}
+
+/* an ISA port no device claims : the M1543C forwards it to an empty ISA
+ * bus, reads float high, writes go nowhere.  the first access to each
+ * port is logged so a missing device stays visible */
+uint64_t es40_board_t::isa_empty(uint32_t port, int bytes, bool wr) {
+  static bool seen[0x10000];
+  if(!seen[port]) {
+    seen[port] = true;
+    fprintf(stderr, "alpha_iss[es40]: empty ISA port %s%d 0x%x at pc %lx, icnt %lu\n",
+	    wr ? "write" : "read", bytes * 8, port, s->pc, s->icnt);
   }
-  if(off == 0) {     /* device control : SRST <2>, nIEN <1> */
-    bool was = c.srst;
-    c.srst = (v >> 2) & 1;
-    c.nien = (v >> 1) & 1;
-    if(was && !c.srst) {
-      c.selected = 0;   /* reset done : drive 0, empty-slot signature */
-      c.head = 0xff;
-    }
-  }
+  return (bytes == 8) ? ~0UL : ((1UL << (8*bytes)) - 1);
 }
 
 static bool is_dma_port(uint32_t port) {
@@ -1349,7 +1720,7 @@ uint64_t es40_board_t::isa_read(uint32_t port, int bytes) {
     case 0x2f8: case 0x2f9: case 0x2fa: case 0x2fb: case 0x2fc: case 0x2fd: case 0x2fe: case 0x2ff:
       return uart_read(1, port - 0x2f8);
     default:
-      unmodelled("isa port", 0x801fc000000UL | port, bytes, false, 0);
+      return isa_empty(port, bytes, false);
     }
 }
 
@@ -1427,7 +1798,8 @@ void es40_board_t::isa_write(uint32_t port, uint64_t v, int bytes) {
       uart_write(1, port - 0x2f8, v);
       return;
     default:
-      unmodelled("isa port", 0x801fc000000UL | port, bytes, true, v);
+      isa_empty(port, bytes, true);
+      return;
     }
 }
 
@@ -1442,6 +1814,8 @@ void es40_board_t::unmodelled(const char *what, uint64_t pa, int bytes, bool wr,
   }
   exit(3);
 }
+
+static uint64_t rtc_periodic_hz(uint8_t rega);
 
 /* PERROR (Tsunami HRM Table 10-42) : flags CRE<11> UECC<10> NDS<8>..LOST<0>
  * are W1C, INFO <63:16> RO */
@@ -1501,9 +1875,15 @@ void es40_board_t::cchip_write(uint32_t a, uint64_t v) {
       if((v & 0x00000000000f0000UL) && !(cchip.misc & 0x00000000000f0000UL)) {
 	cchip.misc |= v & 0x00000000000f0000UL;  /* arbitration won */
       }
-      if(v & 0xff00UL) {
-	unmodelled("cchip MISC IPI", 0x801a0000080UL, 8, true, v);
+      /* IPREQ <15:12> sets the target's IPINTR <11:8>; cpu 0 only */
+      if(v & 0xe000UL) {
+	unmodelled("cchip MISC IPI to cpu 1-3", 0x801a0000080UL, 8, true, v);
       }
+      if(v & 0x1000UL) {
+	cchip.misc |= 0x100;
+      }
+      cpu_irq(2, (cchip.misc & 0x10) != 0);    /* ITINTR <4> -> irq_h[2] */
+      cpu_irq(3, (cchip.misc & 0x100) != 0);   /* IPINTR <8> -> irq_h[3] */
       return;
     case 0x200:
     case 0x240:
@@ -1515,6 +1895,16 @@ void es40_board_t::cchip_write(uint32_t a, uint64_t v) {
     default:
       unmodelled("cchip", 0x801a0000000UL | a, 8, true, v);
     }
+}
+
+void es40_board_t::board_tick() {
+  uint64_t ns = now_ns();
+  if(ns < next_tick_ns) {
+    return;
+  }
+  uint64_t hz = rtc_periodic_hz(rtc.ram[0x0a]);
+  next_tick_ns = ns + (hz ? (1000000000UL / hz) : 1000000000UL);
+  interval_timer_tick();
 }
 
 /* ---- Dchip (Tsunami HRM 10.2.3) : byte registers replicated across the quad ---- */
@@ -1703,7 +2093,15 @@ void es40_board_t::tig_write(uint32_t a, uint8_t v) {
 }
 
 /* ---- physical address decode (Tsunami::read_unmapped order) ---- */
+/* PIO (bit 43 set) : bits <42:35> are don't cares (Tsunami HRM 10.1).
+ * Linux reaches the chipset through kseg, where SPE[1] sign-extends
+ * VA<40> into PA<43:41> */
+static uint64_t pio_addr(uint64_t pa) {
+  return (pa & (1UL << 43)) ? (pa & 0x807ffffffffUL) : pa;
+}
+
 uint64_t es40_board_t::io_read(uint64_t pa, int bytes) {
+  pa = pio_addr(pa);
   if((pa >= 0x801a0000000UL) && (pa <= 0x801afffffffUL)) {
     return cchip_read(pa & 0xfffffff);
   }
@@ -1746,6 +2144,7 @@ uint64_t es40_board_t::io_read(uint64_t pa, int bytes) {
 }
 
 void es40_board_t::io_write(uint64_t pa, uint64_t v, int bytes) {
+  pa = pio_addr(pa);
   if((pa >= 0x801a0000000UL) && (pa <= 0x801afffffffUL)) {
     cchip_write(pa & 0xfffffff, v);
     return;

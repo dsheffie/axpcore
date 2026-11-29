@@ -340,6 +340,12 @@ static_assert(sizeof(golden_rec_t) == 32, "golden_rec_t is the es40-trace record
 
 static FILE *g_golden = nullptr;
 static es40_board_t *g_board = nullptr;
+
+/* standalone : the board's own clocked events between instructions */
+static void board_pre_hook(alpha_state_t *s) {
+  (void)s;
+  g_board->board_tick();
+}
 static golden_rec_t g_cur;
 static golden_rec_t g_q[64];   /* look-ahead : events + the next instruction record */
 static int g_qn = 0;
@@ -551,6 +557,7 @@ int main(int argc, char *argv[]) {
   std::string binary, palimage, kernel, initrd, srm, golden;
   uint32_t mem_bits = 28;
   bool es40_tb = false;
+  std::string flash_img, toy_img, dpr_img, disk0, console_in;
   uint64_t maxicnt = ~0UL;
   bool dump_icnt = false;
   try {
@@ -564,6 +571,11 @@ int main(int argc, char *argv[]) {
       ("srm", po::value<std::string>(&srm), "ES40 SRM ROM (cl67srmrom.exe) : board-mode boot")
       ("membits", po::value<uint32_t>(&mem_bits)->default_value(28), "board RAM = 2^membits bytes")
       ("golden", po::value<std::string>(&golden), "ES40-Emu golden trace (file or fifo) to lockstep against")
+      ("console-input", po::value<std::string>(&console_in), "typed into COM1 at the first P00>>> prompt (\\r appended)")
+      ("dqa0", po::value<std::string>(&disk0), "disk image (read-only) for the primary IDE master")
+      ("flash", po::value<std::string>(&flash_img), "ES40 boot flash image (2MB raw) : SRM environment")
+      ("toy", po::value<std::string>(&toy_img), "ES40 CMOS image (256 bytes)")
+      ("dpr", po::value<std::string>(&dpr_img), "ES40 DPR image (ES40-Emu dpr.rom)")
       ("es40-tb", po::bool_switch(&es40_tb), "TBs as ES40-Emu models them (1024 entries, replace on match, one DTB) instead of the 21264's 128-entry round-robin : keeps TB misses in lockstep")
       ("maxicnt,m", po::value<uint64_t>(&maxicnt)->default_value(~0UL), "maximum icnt")
       ("icnt,i", po::value<bool>(&dump_icnt)->default_value(false), "report icnt at exit");
@@ -595,6 +607,16 @@ int main(int argc, char *argv[]) {
     s->board = g_board;
     if(!boot_srm(s, srm.c_str(), mem_bits)) {
       return -1;
+    }
+    if((!flash_img.empty() && !g_board->load_flash(flash_img.c_str())) ||
+       (!toy_img.empty() && !g_board->load_toy(toy_img.c_str())) ||
+       (!dpr_img.empty() && !g_board->load_dpr(dpr_img.c_str())) ||
+       (!disk0.empty() && !g_board->attach_disk(0, 0, disk0.c_str()))) {
+      return -1;
+    }
+    s->pre_hook = board_pre_hook;   /* golden mode replaces it */
+    if(!console_in.empty()) {
+      g_board->console_input = console_in + "\r";
     }
     if(es40_tb) {
       for(ev6_tb_t *t : {&s->itb, &s->dtb[0], &s->dtb[1]}) {

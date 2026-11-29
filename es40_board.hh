@@ -2,6 +2,7 @@
 #define __ES40_BOARD_HH__
 
 #include <cstdint>
+#include <string>
 #include "alpha_interp.hh"
 
 /* AlphaServer ES40 (Clipper) platform behind the 21264 : 21272 Tsunami
@@ -173,16 +174,51 @@ struct es40_board_t : public board_t {
    * alternate status and the 3x7 drive-address port read as the reference
    * presents an empty channel (0, and the inverted select/head bits with
    * head 0xff after reset) */
+  struct ide_drive_t {
+    bool present;
+    const uint8_t *img;    /* read-only image (mmap) */
+    uint64_t sectors;      /* 512-byte blocks */
+    uint32_t cyl, heads, spt;
+    uint32_t multiple;     /* SET MULTIPLE block size (0 = off) */
+  };
   struct ide_chan_t {
+    ide_drive_t drv[2];
     uint8_t selected;
-    uint8_t head;
+    uint8_t head;          /* device/head low nibble, 0xff after reset with no drive */
+    bool lba;
+    uint8_t feature, error, count, sector, cyl_lo, cyl_hi;
+    uint8_t status;
     bool srst;
     bool nien;
+    bool intrq;
+    uint8_t cmd;           /* data-in command in progress */
+    uint32_t remaining;    /* sectors still to transfer */
+    uint16_t buf[256 * 128];
+    uint32_t ptr, size;    /* words */
   } ide[2];
 
+  /* standalone console input : typed into COM1 once SRM first prints
+   * its P00>>> prompt (a lockstep run gets its input from the trace) */
+  std::string console_input;
+  std::string tx_tail;
+  bool console_input_sent = false;
+
   es40_board_t(alpha_state_t *s, uint32_t mem_bits);
+  /* nonvolatile images, in ES40-Emu's formats (rom/flash.rom raw 2MB,
+   * rom/toy.rom raw 256-byte CMOS, rom/dpr.rom = magic, length, 16KB,
+   * magic) : so both sides can start from the same saved SRM environment */
+  bool load_flash(const char *fn);
+  bool load_toy(const char *fn);
+  bool load_dpr(const char *fn);
   uint64_t ide_read(int ch, uint32_t off, int bytes, bool ctl);
   void ide_write(int ch, uint32_t off, uint64_t v, int bytes, bool ctl);
+  bool attach_disk(int ch, int unit, const char *fn);
+  void ide_reset_chan(int ch);
+  void ide_irq(int ch, bool level);
+  void ide_command(int ch, uint8_t cmd);
+  void ide_identify(int ch);
+  bool ide_load_block(int ch);
+  uint64_t ide_lba(int ch) const;
   void pic_reset();
   void pic_update();
   int pic_highest(int n) const;
@@ -220,8 +256,10 @@ struct es40_board_t : public board_t {
   uint8_t sio_read(uint32_t port);
   void sio_write(uint32_t port, uint8_t v);
   uint64_t isa_read(uint32_t port, int bytes);
+  uint64_t isa_empty(uint32_t port, int bytes, bool wr);
   void isa_write(uint32_t port, uint64_t v, int bytes);
   void dpr_init();
+  void dpr_volatile();
   void dpr_write(uint32_t a, uint8_t v);
   void cpu_irq(int line, bool level);
   void recompute_irqs();
@@ -241,7 +279,12 @@ struct es40_board_t : public board_t {
    * four CPU slots; the CPU's irq_h[2] follows */
   void interval_timer_tick() {
     cchip.misc |= 0xf0;
+    cpu_irq(2, true);
   }
+  /* standalone interval timer : the RTC's periodic rate drives the
+   * Cchip's i_intim_l (ES40-Emu ticks once a second while it is unset) */
+  uint64_t next_tick_ns = 0;
+  void board_tick();
   uint8_t tig_read(uint32_t a);
   void tig_write(uint32_t a, uint8_t v);
 };

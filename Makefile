@@ -2,7 +2,7 @@ UNAME_S = $(shell uname -s)
 
 OBJ = top.o verilated.o verilated_fst_c.o loadelf.o interpret.o alpha_interp.o disassemble.o helper.o saveState.o syscall.o temu_code.o
 
-SV_SRC = core_l1d_l1i.sv core.sv exec.sv decode_alpha.sv alpha_zapper.sv shiftregbit.sv shift_right.sv mul.sv find_first_set.sv l1d.sv machine.vh predecode.sv rob.vh uop.vh ram1r1w.sv ram2r1w.sv popcount.sv count_leading_zeros.sv fair_sched.sv csa.sv rf6r3w.sv reg_ram1rw.sv perfect_l1d.sv perfect_l1i.sv l2.sv l2_2way.sv mwidth_add.sv addsub.sv tlb.sv l1i_2way.sv nu_l1d.sv compute_pht_idx.sv clz64.sv ctz64.sv alpha_fp.sv alpha_fp.vh ev6.vh ev6_ixlate.sv ev6_tb.sv
+SV_SRC = tlb.sv core_l1d_l1i.sv core.sv exec.sv decode_alpha.sv alpha_zapper.sv shiftregbit.sv shift_right.sv mul.sv find_first_set.sv l1d.sv machine.vh predecode.sv rob.vh uop.vh ram1r1w.sv ram2r1w.sv popcount.sv count_leading_zeros.sv fair_sched.sv csa.sv rf6r3w.sv reg_ram1rw.sv perfect_l1i.sv l2.sv mwidth_add.sv addsub.sv l1i_2way.sv compute_pht_idx.sv clz64.sv ctz64.sv alpha_fp.sv alpha_fp.vh ev6.vh ev6_ixlate.sv ev6_tb.sv
 
 ifeq ($(UNAME_S),Linux)
 	CXX = clang++-14 -flto
@@ -43,8 +43,8 @@ LIBS =  $(EXTRA_LD) -lpthread
 DEP = $(OBJ:.o=.d)
 
 EXE = rv64_core
-# extra Verilator flags, e.g. the r9999 memory system (PALCODE.md 2e) :
-#   rm -rf obj_dir && make VFLAGS=+define+R9999_MEM rv64_core
+# extra Verilator flags (e.g. VFLAGS=+define+LSU_TRACE); delete obj_dir
+# whenever they change
 VFLAGS ?=
 
 .PHONY : all clean

@@ -75,12 +75,10 @@
 `define LG_MEM_UQ_ENTRIES 3
 
 /* mem data queue */
-`define LG_MEM_DQ_ENTRIES 3
 
 /* mem uop queue */
 `define LG_MQ_ENTRIES 2
 
-`define LG_MDQ_ENTRIES 3
 
 `define LG_EB_ENTRIES 1
 
@@ -124,13 +122,10 @@
 
 `define MTIMECMP_ADDR (64'h40004000)
 
-/* R9999_MEM: r9999's memory system (l1d.sv, l2.sv: store buffer, LSU block/wake,
- * inclusive colour-tracking L2 with L1D probes).  Stage S1 only makes the two
- * modules elaborate standalone; nothing instantiates them yet, and the existing
- * nu_l1d / l2_2way build is untouched while this stays undefined. */
-//`define R9999_MEM 1
+/* the memory system is r9999's (PALCODE.md 2e) : l1d.sv (store buffer at the
+ * exec LSU's slots, LSU block / wake / st_done) and l2.sv (inclusive,
+ * colour-tracking, L1D back-invalidate probes) */
 
-`ifdef R9999_MEM
 /* the L1D -> core response is registered (rv64core and r9999 both do this:
  * the response feeds the PRF write port and the load-data forward, which must
  * agree; a combinational path here is a timing hazard) */
@@ -198,22 +193,5 @@ function automatic logic alpha_pa_cached(input logic [`PA_WIDTH-1:0] pa);
    t_pa = 64'(pa);
    return !t_pa[43];
 endfunction
-`else
-typedef enum logic [4:0] {
-   MEM_LBU = 'd1,
-   MEM_LDS = 'd2,   /* alpha lds : 32-bit load, S memory format expanded to fp register format */
-   MEM_LHU = 'd3,
-   MEM_LW  = 'd4,
-   MEM_SB  = 'd5,
-   MEM_SH  = 'd6,
-   MEM_SW  = 'd7,
-   MEM_SCW  = 'd8,
-   MEM_SCD  = 'd9,
-   MEM_NOP = 'd10,
-   MEM_LD  = 'd12,
-   MEM_SD  = 'd13,
-   MEM_PREFETCH = 'd16			  			  
-} mem_op_t;
-`endif // R9999_MEM
 
 `endif

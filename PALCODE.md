@@ -292,6 +292,17 @@ build the knob-on variant with `rm -rf obj_dir && make VFLAGS=+define+R9999_MEM 
   alpha_ret_test 0.697 vs 0.873 - the mispredict-heavy test pays for the
   conservative mem-quiet restart (S4's color restart is the fix).
 
+**status 2026-11-29 : step 2e S3 done - r9999's memory system is the only one.**
+the R9999_MEM conditionals are resolved to the new design (exec, core,
+core_l1d_l1i, rob.vh, machine.vh) and the old path is deleted : nu_l1d.sv,
+l2_2way.sv, perfect_l1d.sv (the PERFECT_L1_CACHES L1D, old interface), the old
+mem scheduler / data queue / mdq, the store-data channel ports, the old flush
+sequencer, l1d_req_t / dq_t / mem_data_t and LG_MEM_DQ / LG_MDQ.  build : plain
+`make rv64_core` (VFLAGS still takes extra defines, e.g. +define+LSU_TRACE).
+tlb.sv stays (perfect_l1i still instantiates it); l1i_2way keeps its unused
+page-walk ports, tied off.  regression unchanged from S2 knob-on (directed,
+PAL, PRESCHK clean, csmith 1-100 90 / 1 / 2 / 7).
+
 ### phase 3 - FPGA platform + Linux on silicon
 - SoC shell for the ES40 devices (as henry : PL device models where
   timing needs them, ARM-side otherwise), console over the ARM, disk

@@ -237,14 +237,10 @@ module
    
    mem_req_t core_mem_req;
    mem_rsp_t core_mem_rsp;
-   mem_data_t core_store_data;
    
    logic 				  core_mem_req_valid;
    logic 				  core_mem_req_ack;
    logic 				  core_mem_rsp_valid;
-   logic 				  core_store_data_valid;
-   logic 				  core_store_data_ack;
-`ifdef R9999_MEM
    /* r9999 l1d <-> core (exec LSU) */
    wire 				  w_core_mem_blk_valid, w_core_mem_wake_valid;
    wire 				  w_core_mem_st_done_valid;
@@ -254,14 +250,12 @@ module
    wire [1:0] 				  w_mem_color_busy;
    wire 				  w_mem_quiet;
    wire 				  w_clr_link_reg;
-`endif
    
 
    wire [63:0]				  w_mtimecmp;
    wire					  w_mtimecmp_val;
    
    
-`ifdef R9999_MEM
    /* r9999's flush sequencer : flush_req_l1i/l1d and l1i/l1d_flush_complete
     * are SINGLE-CYCLE pulses, latched here so none is lost whatever state the
     * sequencer is in.  an L1I-only flush (GOT_L1D) is done once the L1I is
@@ -401,127 +395,12 @@ module
 	    end
 	endcase // case (r_flush_state)
      end // always_comb
-`else
-   typedef enum logic [2:0] {
-			     FLUSH_IDLE = 'd0,
-			     WAIT_FOR_L1D_L1I = 'd1,
-			     GOT_L1D = 'd2,
-			     GOT_L1I = 'd3,
-			     FLUSH_L2 = 'd4
-   } flush_state_t;
-   flush_state_t n_flush_state, r_flush_state;
-   logic 	r_flush, n_flush;
-   logic 	r_flush_l2, n_flush_l2;
-   wire 	w_l2_flush_complete;
-   assign in_flush_mode = r_flush;
-
-
- 
-   always_ff@(posedge clk)
-     begin
-	if(reset)
-	  begin
-	     r_flush_state <= FLUSH_IDLE;
-	     r_flush <= 1'b0;
-	     r_flush_l2 <= 1'b0;
-	  end
-	else
-	  begin
-	     r_flush_state <= n_flush_state;
-	     r_flush <= n_flush;
-	     r_flush_l2 <= n_flush_l2;
-	  end
-     end // always_ff@ (posedge clk)
-
-   always_comb
-     begin
-	n_flush_state = r_flush_state;
-	n_flush = r_flush;
-	n_flush_l2 = 1'b0;
-	
-	case(r_flush_state)
-	  FLUSH_IDLE:
-	    begin
-	       if(flush_req_l1i && flush_req_l1d)
-		 begin
-		    n_flush_state = WAIT_FOR_L1D_L1I;
-		    n_flush = 1'b1;
-		 end
-	       else if(flush_req_l1i && !flush_req_l1d)
-		 begin
-		    n_flush_state = GOT_L1D;
-		    n_flush = 1'b1;
-		 end
-	       else if(!flush_req_l1i && flush_req_l1d)
-		 begin
-		    n_flush_state = GOT_L1I;
-		    n_flush = 1'b1;
-		 end
-	    end
-	  WAIT_FOR_L1D_L1I:
-	    begin
-	       if(l1d_flush_complete && !l1i_flush_complete)
-		 begin
-		    n_flush_state = GOT_L1D;		    
-		 end
-	       else if(!l1d_flush_complete && l1i_flush_complete)
-		 begin
-		    n_flush_state = GOT_L1I;
-		 end
-	       else if(l1d_flush_complete && l1i_flush_complete)
-		 begin
-		    $display("flush l2");
-		    n_flush_state = FLUSH_L2;
-		    n_flush_l2 = 1'b1;
-		 end
-	    end
-	  GOT_L1D:
-	    begin
-	       if(l1i_flush_complete)
-		 begin
-		    $display("flush l2");
-		    n_flush_state = FLUSH_L2;
-		    n_flush_l2 = 1'b1;
-		 end
-	    end
-	  GOT_L1I:
-	    begin
-	       if(l1d_flush_complete)
-		 begin
-		    $display("flush l2");
-		    n_flush_state = FLUSH_L2;
-		    n_flush_l2 = 1'b1;
-		 end
-	    end
-	  FLUSH_L2:
-	    begin
-	       if(w_l2_flush_complete)
-		 begin
-		    $display("L2 FLUSH COMPLETE");
-		    n_flush = 1'b0;
-		    n_flush_state = FLUSH_IDLE;
-		 end
-	    end
-	  default:
-	    begin
-	    end
-	endcase // case (r_flush_state)
-     end // always_comb
-`endif // R9999_MEM
    
 
    wire 	l1d_mem_rsp_valid, l1i_mem_rsp_valid;
    
    
-   logic 				  l1d_mem_req_ack;
    logic 				  l1d_mem_req_valid;
-   logic				  l1d_mem_req_uc;
-
-   l1d_req_t l1d_mem_req;
-
-   wire [`LG_MRQ_ENTRIES:0] 		  w_l1d_mem_rsp_tag;
-   wire					  w_l1d_mem_rsp_writeback;
-   wire [`PA_WIDTH-1:0] 		  w_l1d_mem_rsp_addr;
    
    logic 				  l1i_mem_req_valid;
    logic [(`PA_WIDTH-1):0] 		  l1i_mem_req_addr;
@@ -566,7 +445,6 @@ module
    page_walk_rsp_t page_walk_rsp;
    
    wire	       w_restart_complete;
-   wire	       w_l2_l1d_rdy;
    
    logic	drain_ds_complete;
    logic [(1<<`LG_ROB_ENTRIES)-1:0] dead_rob_mask;
@@ -577,8 +455,6 @@ module
    wire		w_clear_tlb;
    ev6_itb_ctl_t w_itb_ctl;   /* core (exec) -> l1i ev6_ixlate */
 
-   wire 	w_l2_probe_val, w_l2_probe_ack;
-   wire [(`PA_WIDTH-1):0] w_l2_probe_addr;
    
    wire [63:0]		 w_l1i_tlb_accesses,
 			 w_l1i_tlb_hits, 
@@ -707,7 +583,6 @@ module
    wire w_l2_empty;
    
       
-`ifdef R9999_MEM
    /* ---- r9999 memory system (PALCODE.md 2e) : L1D / L1I -> L2 arbiter ----
     * IDLE / GNT_L1D / GNT_L1I round robin; requests latched sticky; the L1D
     * passes straight through in the grant cycle (r9999 core_l1d_l1i.sv) */
@@ -911,77 +786,11 @@ module
 	       .probe_dirty(w_probe_dirty),
 	       .probe_data(w_probe_data)
 	       );
-`else
-   assign w_mem_req_mask = 16'hffff;
-   l2_2way l2cache (
-	       .clk(clk),
-	       .reset(reset),
-	       .paging_active(w_paging_active),		    
-	       .l2_state(l2_state),
-	       .l2_probe_val(w_l2_probe_val),
-	       .l2_probe_addr(w_l2_probe_addr),
-	       .l2_probe_ack(w_l2_probe_ack),
-	       .ext_probe_addr(32'h0),
-	       .ext_probe_val(1'b0),
-	       .ext_probe_ack(),
-	       .l1d_rdy(w_l2_l1d_rdy),
-	       .l1d_req_valid(l1d_mem_req_valid),
-	       .l1d_req(l1d_mem_req),
-	       .l1i_req(l1i_mem_req_valid),
-	       .l1i_addr(l1i_mem_req_addr),
-
-	       .l1d_rsp_valid(l1d_mem_rsp_valid),
-	       .l1d_rsp_tag(w_l1d_mem_rsp_tag),
-	       .l1d_rsp_writeback(w_l1d_mem_rsp_writeback),	       		    
-	       .l1d_rsp_addr(w_l1d_mem_rsp_addr),
-	       .l1i_rsp_valid(l1i_mem_rsp_valid),
-
-	       .l1i_flush_req(flush_req_l1i),
-	       .l1d_flush_req(flush_req_l1d),
-	       .wb_no_inv(wb_no_inv),
-	       .l1i_flush_complete(l1i_flush_complete),
-	       .l1d_flush_complete(l1d_flush_complete),
-	       
-	       .flush_complete(w_l2_flush_complete),
-	       
-	       .l1_mem_req_ack(w_l1_mem_req_ack),
-	       .l1_mem_load_data(w_l1_mem_load_data),
-	       
-	       .mem_req_valid(w_mem_req_valid),
-	       .mem_req_addr(w_mem_req_addr),
-	       .mem_req_tag(w_mem_req_tag),
-	       .mem_req_store_data(w_mem_req_store_data),
-	       .mem_req_opcode(w_mem_req_opcode),
-
-	       .mem_rsp_valid(mem_rsp_valid),
-	       .mem_rsp_tag(mem_rsp_tag),
-	       .mem_rsp_load_data(mem_rsp_load_data),
-		    
-	       .mmu_req_valid(w_mmu_req_valid),
-	       .mmu_req_addr(w_mmu_req_addr),
-	       .mmu_req_data(w_mmu_req_data),
-	       .mmu_req_store(w_mmu_req_store),
-	       .mmu_rsp_valid(w_mmu_rsp_valid),
-	       .mmu_rsp_data(w_mmu_rsp_data),
-	       .mmu_rsp_cacheline(w_mmu_rsp_cacheline),
-		    
-	       .mem_mark_valid(w_mem_mark_valid),
-	       .mem_mark_accessed(w_mem_mark_accessed),
-	       .mem_mark_dirty(w_mem_mark_dirty),
-	       .mem_mark_addr(w_mem_mark_addr),
-	       .mem_mark_rsp_valid(w_mem_mark_rsp_valid),
-	       
-	       .cache_accesses(l2_cache_accesses),
-	       .cache_hits(l2_cache_hits),
-	       .l2_empty(w_l2_empty)
-	       );
-`endif // R9999_MEM
    
 
 
 
    
-`ifdef R9999_MEM
    /* r9999 L1D (PALCODE.md 2e) : store buffer at the exec LSU's slots, block /
     * wake / st_done back to the LSU, back-invalidate probes from the L2 */
    l1d dcache (
@@ -1033,7 +842,6 @@ module
 	       .cache_accesses(l1d_cache_accesses),
 	       .cache_hits(l1d_cache_hits)
 	       );
-   assign core_store_data_ack = 1'b0;
    assign w_l1d_tlb_hits = 64'd0;
    assign w_l1d_tlb_accesses = 64'd0;
 `ifdef VERILATOR
@@ -1149,74 +957,6 @@ module
 		 r_preschk_lines, r_preschk_bad, r_preschk_incl, r_preschk_infl, r_preschk_dup);
      end
 `endif
-`else
-`ifdef PERFECT_L1_CACHES
-   perfect_l1d dcache (
-`else
-   nu_l1d dcache (
- `endif
-	       .clk(clk),
-	       .reset(reset),
-	       .priv(w_priv),
-	       .l2_empty(w_l2_empty),
-	       .page_table_root(w_page_table_root),
-	       .l2_probe_val(w_l2_probe_val),
-	       .l2_probe_addr(w_l2_probe_addr),
-	       .l2_probe_ack(w_l2_probe_ack),		 
-	       .l1d_state(l1d_state),
-	       .restart_complete(w_restart_complete),
-	       .restart_valid(restart_valid),
-	       .paging_active(w_paging_active),
-	       .clear_tlb(w_clear_tlb),
-	       .page_walk_req_va(w_l1d_page_walk_req_va),
-	       .page_walk_req_valid(w_l1d_page_walk_req_valid),
-	       .page_walk_rsp_gnt(w_mmu_gnt_l1d),
-	       .page_walk_rsp_valid(w_l1d_rsp_valid),
-	       .page_walk_rsp(page_walk_rsp),
-		 
-	       
-	       .head_of_rob_ptr_valid(head_of_rob_ptr_valid),
-	       .head_of_rob_ptr(w_head_of_rob_ptr),
-	       .retired_rob_ptr_valid(retired_rob_ptr_valid),
-	       .retired_rob_ptr_two_valid(retired_rob_ptr_two_valid),
-	       .retired_rob_ptr(retired_rob_ptr),
-	       .retired_rob_ptr_two(retired_rob_ptr_two),
-	       .memq_empty(memq_empty),
-	       .drain_ds_complete(drain_ds_complete),
-	       .dead_rob_mask(dead_rob_mask),
-	       .flush_req(flush_req_l1d),
-	       .wb_no_inv(wb_no_inv),		  
-	       .flush_cl_req(flush_cl_req),
-	       .flush_cl_addr(flush_cl_addr),
-	       .flush_complete(l1d_flush_complete),
-	       .core_mem_va_req_valid(core_mem_req_valid),
-	       .core_mem_va_req(core_mem_req),
-	       .core_mem_va_req_ack(core_mem_req_ack),
-
-	       .core_store_data_valid(core_store_data_valid),
-	       .core_store_data(core_store_data),
-	       .core_store_data_ack(core_store_data_ack),
-	       
-	       .core_mem_rsp_valid(core_mem_rsp_valid),
-	       .core_mem_rsp(core_mem_rsp),
-	       .mem_rdy(w_l2_l1d_rdy),
-	       .mem_req_valid(l1d_mem_req_valid),
-	       .mem_req(l1d_mem_req),
-	       .l2_rsp_valid(l1d_mem_rsp_valid),
-	       .l2_rsp_load_data(w_l1_mem_load_data),
-	       .l2_rsp_tag(w_l1d_mem_rsp_tag),
-	       .l2_rsp_addr(w_l1d_mem_rsp_addr),
-	       .l2_rsp_writeback(w_l1d_mem_rsp_writeback),
-		  
-	        .mtimecmp(w_mtimecmp),
-		.mtimecmp_val(w_mtimecmp_val),
-		 
-	       .cache_accesses(l1d_cache_accesses),
-	       .cache_hits(l1d_cache_hits),
-	       .tlb_hits(w_l1d_tlb_hits),
-	       .tlb_accesses(w_l1d_tlb_accesses)
-	       );
-`endif // R9999_MEM
 
 // `ifdef VERILATOR
 //    logic [63:0] r_cycle;
@@ -1408,13 +1148,9 @@ module
 	     .core_mem_req_valid(core_mem_req_valid),
 	     .core_mem_req(core_mem_req),
 	     
-	     .core_store_data_valid(core_store_data_valid),
-	     .core_store_data(core_store_data),
-	     .core_store_data_ack(core_store_data_ack),
 	     
 	     .core_mem_rsp_valid(core_mem_rsp_valid),
 	     .core_mem_rsp(core_mem_rsp),
-`ifdef R9999_MEM
 	     .core_mem_blk_valid(w_core_mem_blk_valid),
 	     .core_mem_wake_valid(w_core_mem_wake_valid),
 	     .core_mem_st_done_valid(w_core_mem_st_done_valid),
@@ -1424,7 +1160,6 @@ module
 	     .mem_color_busy(w_mem_color_busy),
 	     .mem_quiet(w_mem_quiet),
 	     .clr_link_reg(w_clr_link_reg),
-`endif
 	     .alloc_valid(alloc_valid),
 	     .alloc_two_valid(alloc_two_valid),
 	     .iq_one_valid(iq_one_valid),

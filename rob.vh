@@ -91,76 +91,7 @@ typedef struct packed {
 `endif
 } insn_fetch_t;
 
-`ifndef R9999_MEM
-typedef struct packed {
-   logic [`M_WIDTH-1:0] addr;
-   logic 	is_store;
-   logic 	is_load;
-   logic	is_atomic;
-   logic	is_ll;
-   mem_op_t op;
-   logic 	spans_cacheline;
-   logic 	unaligned;
-   logic	has_cause;
-   cause_t 	cause;
-   logic	uncachable;
-   logic [`LG_ROB_ENTRIES-1:0] rob_ptr;
-   logic [`LG_PRF_ENTRIES-1:0] dst_ptr;
-   logic 		       dst_valid;
-   logic [`M_WIDTH-1:0]        data;
-   logic [`M_WIDTH-1:0]        pc;
-`ifdef ENABLE_CYCLE_ACCOUNTING
-   logic [63:0] 	    fetch_cycle;
-   logic [63:0]		    uuid;   
-`endif
-
-`ifdef VERILATOR
-   logic [63:0]		    vaddr;
-`endif
-   logic [3:0] 		    restart_id;   
-} mem_req_t;
-`endif // !R9999_MEM
-
-typedef struct packed {
-   logic       uncachable;
-   logic [`PA_WIDTH-1:0] addr;
-   logic [`LG_MRQ_ENTRIES:0] tag;
-   logic [(1 << (`LG_L1D_CL_LEN + 3))-1:0] data;
-   logic [4:0]				   opcode;
-} l1d_req_t;
-
-
-typedef struct packed {
-   logic [`LG_ROB_ENTRIES-1:0] rob_ptr;
-   logic [`LG_PRF_ENTRIES-1:0] src_ptr;
-   logic 		       is_sts; /* alpha sts : narrow the data to S memory format */
-`ifdef ENABLE_CYCLE_ACCOUNTING
-   logic [63:0] 	    fetch_cycle;
-   logic [63:0]		    pc;
-`endif
-} dq_t;
-
-typedef struct packed {
-   logic [`M_WIDTH-1:0]	    data;
-   logic [`LG_ROB_ENTRIES-1:0] rob_ptr;
-`ifdef ENABLE_CYCLE_ACCOUNTING
-   logic [63:0] 	    fetch_cycle;
-`endif      
-} mem_data_t;
-
-`ifndef R9999_MEM
-typedef struct packed {
-   logic [`M_WIDTH-1:0]	data;
-   logic [`M_WIDTH-1:0]	addr;
-   logic [`LG_ROB_ENTRIES-1:0] rob_ptr;
-   logic [`LG_PRF_ENTRIES-1:0] dst_ptr;
-   logic 		       dst_valid;
-   cause_t		       cause;
-   logic		       has_cause;
-   logic		       mark_page_dirty;
-} mem_rsp_t;
-`else
-/* ---- R9999_MEM: the l1d.sv / l2.sv (r9999 memory system) interface types ---- */
+/* ---- the l1d.sv / l2.sv (r9999 memory system) interface types ---- */
 
 /* LSU block codes: why a simple load could not complete on its port-2 pass.
  * It parks in its LSU entry until its wake condition, then re-issues.
@@ -249,7 +180,6 @@ typedef struct packed {
    logic [(1<<`LG_MEM_SCHED_ENTRIES)-1:0] blk_st;  /* BLK_SB_*: the overlapping store slots */
    logic 		       restart_id; /* echo of the request's color */
 } mem_rsp_t;
-`endif // R9999_MEM
 
 typedef struct packed {
    logic       valid;

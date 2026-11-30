@@ -40,6 +40,7 @@ module decode_alpha(
 		    shadow_en,
 		    hw_ok,
 		    cm_kernel,
+		    fen,
 		    uop);
 
    input logic [31:0] insn;
@@ -69,6 +70,8 @@ module decode_alpha(
    input logic			shadow_en;
    input logic			hw_ok;
    input logic			cm_kernel;
+   /* FP disabled : a PAL image is loaded and PCTX[FPE] is clear */
+   input logic			fen;
    output	uop_t uop;
 
    /* 6'h01 is an unallocated alpha opcode - park faulted/irq slots
@@ -91,6 +94,14 @@ module decode_alpha(
    /* CALL_PAL's linkage register is PALshadow r23 whatever SDE says */
    wire [`LG_PRF_ENTRIES-1:0] w_shadow_r23 = {{SP{1'b0}}, 1'b1, 3'd0, 3'd7};
    wire [7:0]	w_pal_func = insn[7:0];
+   /* the 21264 FP instructions (alpha_interp.cc ev6_is_fp) : FP operate
+    * 0x14-0x17, FP loads / stores 0x20-0x27, FP branches 0x31-0x37 except
+    * 0x34 (bsr), ftoit / ftois.  the fault / irq slot parks on opcode 0x01 */
+   wire w_is_fp = !(page_fault | irq | bad_page_permissions) &&
+		  ((insn[31:28] == 4'b0101) ||
+		   (insn[31:29] == 3'b100) ||
+		   ((insn[31:29] == 3'b110) && (insn[28:26] != 3'b000) && (insn[28:26] != 3'b100)) ||
+		   ((insn[31:26] == 6'h1c) && ((insn[11:5] == 7'h70) || (insn[11:5] == 7'h78))));
    /* HRM 6.8.1 : OPCDEC for 0x40-0x7f, > 0xbf, or privileged (< 0x40)
     * outside kernel mode.  the function field is insn[25:0]; only the
     * low 8 bits are architected, the rest must be zero */
@@ -161,6 +172,7 @@ module decode_alpha(
 	uop.is_mem = 1'b0;
 	uop.is_int = 1'b0;
 	uop.is_cheap_int = 1'b0;
+	uop.is_fp = w_is_fp;
 	uop.is_store = 1'b0;
 `ifdef ENABLE_CYCLE_ACCOUNTING
 	uop.fetch_cycle = fetch_cycle;
@@ -1467,6 +1479,18 @@ module decode_alpha(
 	if(uop.is_mem)
 	  begin
 	     uop.imm[10:0] = {insn[31:26], insn[25:21]};
+	  end
+	/* FEN (HRM 6.8.2) : the whole instruction becomes the trap */
+	if(w_is_fp && fen)
+	  begin
+	     uop.op = FEN;
+	     uop.dst_valid = 1'b0;
+	     uop.is_mem = 1'b0;
+	     uop.is_int = 1'b0;
+	     uop.is_store = 1'b0;
+	     uop.is_br = 1'b0;
+	     uop.serializing_op = 1'b0;
+	     uop.must_restart = 1'b0;
 	  end
      end // always_comb
 

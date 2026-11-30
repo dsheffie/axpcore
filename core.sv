@@ -346,6 +346,7 @@ module core(clk,
    wire [63:0]				  w_exc_pc;
    /* 21264 PAL substrate state from exec, to decode */
    wire				  w_pal_en, w_palmode, w_shadow_en, w_hw_ok, w_cm_kernel;
+   wire				  w_fen, w_alpha_irq;
    wire					  w_exec_clear_tlb;
 
    mrob_entry_t r_rob_even[(N_ROB_ENTRIES/2)-1:0];
@@ -380,6 +381,16 @@ module core(clk,
    logic [15:0] 			  r_rob_mminfo[N_ROB_ENTRIES-1:0];
    logic [2:0] 				  r_rob_mmbits[N_ROB_ENTRIES-1:0];
    logic [15:0] 			  r_exc_mminfo;
+   /* an FP instruction retired : EXC_SUM clears (alpha_interp clears it as
+    * each enabled FP instruction starts; nothing reads it in between) */
+   logic [N_ROB_ENTRIES-1:0] 		  r_rob_is_fp;
+   logic 				  r_fp_retired;
+   always_ff@(posedge clk)
+     begin
+	r_fp_retired <= reset ? 1'b0 :
+			((t_retire & r_rob_is_fp[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]]) |
+			 (t_retire_two & r_rob_is_fp[r_rob_next_head_ptr[`LG_ROB_ENTRIES-1:0]]));
+     end
    logic [2:0] 				  r_exc_mmbits;
    wire 				  w_rsp_dfault = core_mem_rsp.bad_addr | core_mem_rsp.dtb_miss |
 							 core_mem_rsp.acv | core_mem_rsp.fo_r | core_mem_rsp.fo_w;
@@ -590,7 +601,12 @@ module core(clk,
    logic	w_any_irq;
    always_comb
      begin
-	if(checker_irq_enabled()!=32'd0)
+	if(w_pal_en)
+	  begin
+	     /* 21264 : ISUM != 0 outside palmode (exec) */
+	     w_any_irq = w_alpha_irq;
+	  end
+	else if(checker_irq_enabled()!=32'd0)
 	  begin
 	     w_any_irq = (|w_enabled_irqs[31:0]) & (|w_pending_irq[31:0]);	     
 	  end
@@ -600,7 +616,7 @@ module core(clk,
 	  end
      end
 `else
-   wire 	w_any_irq = (|w_enabled_irqs[31:0]) & (|w_pending_irq[31:0]);
+   wire 	w_any_irq = w_pal_en ? w_alpha_irq : ((|w_enabled_irqs[31:0]) & (|w_pending_irq[31:0]));
 `endif
 
    
@@ -1098,8 +1114,8 @@ module core(clk,
 	t_enough_next_iprfs = !((t_uop2.dst_valid) && t_gpr_ffs2_full);
 
 	
-	t_fold_uop = (t_uop.op == NOP | t_uop.op == II | t_uop.op == FETCH_PF | t_uop.op == IRQ | t_uop.op == J | t_uop.op == FETCH_NOT_EXEC );
-	t_fold_uop2 = (t_uop2.op == NOP | t_uop2.op == II | t_uop2.op == FETCH_PF | t_uop2.op == IRQ | t_uop2.op == J | t_uop2.op == FETCH_NOT_EXEC);
+	t_fold_uop = (t_uop.op == NOP | t_uop.op == II | t_uop.op == FETCH_PF | t_uop.op == IRQ | t_uop.op == J | t_uop.op == FETCH_NOT_EXEC | t_uop.op == FEN);
+	t_fold_uop2 = (t_uop2.op == NOP | t_uop2.op == II | t_uop2.op == FETCH_PF | t_uop2.op == IRQ | t_uop2.op == J | t_uop2.op == FETCH_NOT_EXEC | t_uop2.op == FEN);
 
 	n_ds_done = r_ds_done;
 	n_flush_req_l1d = 1'b0;
@@ -1477,7 +1493,9 @@ module core(clk,
 			       (t_rob_head.cause == FAULT_FETCH) ||
 			       (t_rob_head.cause == ALPHA_UNALIGN) ||
 			       (t_rob_head.cause == ALPHA_DTBM) ||
-			       (t_rob_head.cause == ALPHA_DFAULT)))
+			       (t_rob_head.cause == ALPHA_DFAULT) ||
+			       (t_rob_head.cause == ALPHA_FEN) ||
+			       (t_rob_head.cause == ALPHA_INTERRUPT)))
 		 begin
 		    /* a PAL image is loaded : the architected OPCDEC /
 		     * ITB_MISS / IACV faults (exec forms PAL_BASE + vector
@@ -1813,11 +1831,17 @@ module core(clk,
                       t_rob_tail.has_cause = 1'b1;
                       t_rob_tail.cause = FAULT_FETCH;
 		    end
+		  else if(t_uop.op == FEN)
+		    begin
+		      t_rob_tail.faulted = 1'b1;
+		      t_rob_tail.has_cause = 1'b1;
+		      t_rob_tail.cause = ALPHA_FEN;
+		    end
 		  else if(t_uop.op == IRQ)
 		    begin
-                      t_rob_tail.faulted = 1'b1;
-                      t_rob_tail.has_cause = 1'b1;
-                      t_rob_tail.cause = w_irq_id[4:0];
+		      t_rob_tail.faulted = 1'b1;
+		      t_rob_tail.has_cause = 1'b1;
+		      t_rob_tail.cause = w_pal_en ? ALPHA_INTERRUPT : w_irq_id[4:0];
 		    end
 		  else if(t_uop.op == J)
 		    begin
@@ -1864,11 +1888,17 @@ module core(clk,
                        t_rob_next_tail.has_cause = 1'b1;
                        t_rob_next_tail.cause = FAULT_FETCH;
 		    end
+		  else if(t_uop2.op == FEN)
+		    begin
+		      t_rob_next_tail.faulted = 1'b1;
+		      t_rob_next_tail.has_cause = 1'b1;
+		      t_rob_next_tail.cause = ALPHA_FEN;
+		    end
 		  else if(t_uop2.op == IRQ)
 		    begin
-                      t_rob_next_tail.faulted = 1'b1;
-                      t_rob_next_tail.has_cause = 1'b1;
-                      t_rob_next_tail.cause = w_irq_id[4:0];
+		      t_rob_next_tail.faulted = 1'b1;
+		      t_rob_next_tail.has_cause = 1'b1;
+		      t_rob_next_tail.cause = w_pal_en ? ALPHA_INTERRUPT : w_irq_id[4:0];
 		    end
 		  else if(t_uop2.op == J)
 		    begin
@@ -1897,11 +1927,13 @@ module core(clk,
 	       begin
 		  r_rob_is_mem[r_rob_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= t_uop.is_mem;
 		  r_rob_mminfo[r_rob_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= t_uop.imm;
+		  r_rob_is_fp[r_rob_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= t_uop.is_fp & (t_uop.op != FEN);
 	       end
 	     if(t_alloc_two)
 	       begin
 		  r_rob_is_mem[r_rob_next_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= t_uop2.is_mem;
 		  r_rob_mminfo[r_rob_next_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= t_uop2.imm;
+		  r_rob_is_fp[r_rob_next_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= t_uop2.is_fp & (t_uop2.op != FEN);
 	       end
 	  end
      end // always_ff@ (posedge clk)
@@ -2481,6 +2513,7 @@ module core(clk,
       .shadow_en(w_shadow_en),
       .hw_ok(w_hw_ok),
       .cm_kernel(w_cm_kernel),
+      .fen(w_fen),
       .uop(t_dec_uop)
       );
 
@@ -2503,6 +2536,7 @@ module core(clk,
       .shadow_en(w_shadow_en),
       .hw_ok(w_hw_ok),
       .cm_kernel(w_cm_kernel),
+      .fen(w_fen),
       .uop(t_dec_uop2)
       );
 
@@ -2552,6 +2586,9 @@ module core(clk,
 	   .cm_kernel(w_cm_kernel),
 	   .itb_ctl(itb_ctl),
 	   .dtb_ctl(dtb_ctl),
+	   .fen(w_fen),
+	   .alpha_irq(w_alpha_irq),
+	   .fp_retired(r_fp_retired),
 	   .exc_mminfo(r_exc_mminfo),
 	   .exc_mmbits(r_exc_mmbits),
 	   .page_table_root(page_table_root),

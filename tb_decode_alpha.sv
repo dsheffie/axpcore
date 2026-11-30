@@ -42,6 +42,7 @@ module tb_decode_alpha(
       .shadow_en(1'b0),
       .hw_ok(1'b0),
       .cm_kernel(1'b1),
+      .fen(1'b0),
       .uop(uop)
       );
 

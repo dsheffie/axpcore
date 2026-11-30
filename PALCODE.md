@@ -337,6 +337,31 @@ PAL, PRESCHK clean, csmith 1-100 90 / 1 / 2 / 7).
   so it is golden wall-clock timing, not an ISS change.  excursions perturb
   the PALshadow registers - the skip needs to be made exact or avoided.
 
+**status 2026-11-29 : step 2d, part 1 (FEN, interrupts) done.**
+- FEN : decode marks the 21264 FP instructions (alpha_interp ev6_is_fp :
+  0x14-0x17, 0x20-0x27, 0x31-0x37 but bsr, ftoit / ftois); with a PAL image
+  and PCTX[FPE] clear the instruction becomes a folded FEN fault -> PAL 0x200.
+  an FP instruction retiring clears EXC_SUM (alpha_interp clears it as each
+  enabled FP instruction starts).
+- interrupts : exec computes ISUM as alpha_interp ev6_isum (SIRR & IER
+  <28:14>, ASTs for modes up to IER_CM gated by IER<13>, external EI<38:33>
+  = 0 until there is a board); outside palmode a non-zero ISUM makes decode
+  turn the next instruction into the IRQ uop -> PAL INTERRUPT 0x680 with
+  EXC_ADDR at it.  ISUM reads back.  every way ISUM can rise today (SIRR /
+  IER / PCTX / CM writes, hw_ret out of PAL) is a serializing hw_mtpr or
+  hw_ret, so the RTL takes the interrupt at the same instruction as the ISS;
+  board interrupts will need the checker to follow the RTL (as for ITB misses).
+- toy PAL : FEN (count, set FPE, re-run) and INTERRUPT (count, record ISUM /
+  EXC_ADDR, clear SIRR and ASTRR) handlers; call_pal 0x99 IER, 0x9a SIRR,
+  0x9b FPE, 0x9c ASTER / ASTRR.
+- gate : pal/intr_test (FEN taken once, FP result right; SIR[1] taken once
+  at the instruction after the CALL_PAL, ISUM 0x8000; kernel AST, ISUM 0x8);
+  mutation-checked (no interrupt, no FEN : both caught).
+- not yet : FP ARITH traps (needs IEEE exception flags, 21264 underflow-to-
+  zero, denormal-input traps / DNZ and the /S rules in alpha_fp.sv - the
+  formally checked FPU); integer /V overflow (alpha_interp does not model it
+  either); MCHK (with uncached accesses, 2e S5); HW_INT_CLR sources.
+
 ### phase 3 - FPGA platform + Linux on silicon
 - SoC shell for the ES40 devices (as henry : PL device models where
   timing needs them, ARM-side otherwise), console over the ARM, disk
@@ -415,9 +440,11 @@ alpha-linux-gnu-gcc-10 $AF -DPAL_MODE=1 alpha_start.S pal/phase1_test.c -o pal/p
 # RTL with the checker (phase 2) :
 alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/itb_test.c -o pal/itb_test
 alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/dtb_test.c -o pal/dtb_test
+alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/intr_test.c -o pal/intr_test
 ./rv64_core -f pal/phase1_pal --palcode pal/toy_pal
 ./rv64_core -f pal/itb_test --palcode pal/toy_pal
 ./rv64_core -f pal/dtb_test --palcode pal/toy_pal
+./rv64_core -f pal/intr_test --palcode pal/toy_pal
 ```
 
 

@@ -91,6 +91,9 @@ module exec(clk,
 	    cm_kernel,
 	    itb_ctl,
 	    dtb_ctl,
+	    fen,
+	    alpha_irq,
+	    fp_retired,
 	    exc_mminfo,
 	    exc_mmbits,
 	    clear_tlb,
@@ -182,6 +185,12 @@ module exec(clk,
    output logic	       cm_kernel;
    output ev6_itb_ctl_t itb_ctl;
    output ev6_dtb_ctl_t dtb_ctl;
+   /* PCTX[FPE] clear with a PAL image : FP instructions take FEN (decode) */
+   output logic       fen;
+   /* ISUM != 0 outside palmode : take an interrupt at the next instruction */
+   output logic       alpha_irq;
+   /* an FP instruction retired (core) : EXC_SUM clears */
+   input logic 	      fp_retired;
    /* the faulting memory op at exception entry (core.sv ROB) : decode's
     * {hw, quad, hw type[2:0], opcode[5:0], ra[4:0]} and the l1d's
     * {fo_w, fo_r, acv} - for VA / MM_STAT / EXC_SUM (HRM 5.3.12) */
@@ -2955,6 +2964,8 @@ module exec(clk,
 		       (cause == FETCH_PAGE_FAULT) ? 64'h580 :      /* ITB_MISS */
 		       (cause == FAULT_FETCH) ? 64'h480 :           /* IACV */
 		       (cause == ALPHA_UNALIGN) ? 64'h280 :         /* UNALIGN */
+		       (cause == ALPHA_FEN) ? 64'h200 :             /* FEN */
+		       (cause == ALPHA_INTERRUPT) ? 64'h680 :       /* INTERRUPT */
 		       (cause == ALPHA_DFAULT) ? 64'h380 :          /* DFAULT */
 		       ((cause == ALPHA_DTBM) & w_exc_vpte) ?
 		       (r_ipr[IPR_I_CTL][15] ? 64'h180 : 64'h100) : /* DTBM_DOUBLE_4 / _3 */
@@ -2967,6 +2978,28 @@ module exec(clk,
      begin
 	r_clear_tlb <= reset ? 1'b0 : t_clear_tlb;
      end
+
+   /* ISUM (HRM 5.2.11, alpha_interp.cc ev6_isum) : enabled external lines
+    * EI<38:33> (no board yet : 0), software interrupts SI<28:14>, and the
+    * AST requests for modes up to the current one (ASTER & ASTRR), placed at
+    * <4:3> (kernel / executive) and <10:9> (supervisor / user) */
+   logic [63:0] w_isum;
+   logic [3:0] t_ast;
+   always_comb
+     begin
+	logic [63:0] t_ier;
+	t_ier = r_ipr[IPR_IER_CM];
+	w_isum = r_ipr[IPR_SIRR] & t_ier & 64'h1fffc000;
+	t_ast = 4'd0;
+	if(t_ier[13])
+	  begin
+	     t_ast = ((4'd1 << ({2'd0, r_ipr[IPR_IER_CM][4:3]} + 4'd1)) - 4'd1) &
+		     r_ipr[IPR_PCTX][8:5] & r_ipr[IPR_PCTX][12:9];
+	  end
+	w_isum = w_isum | {53'd0, t_ast[3:2], 4'd0, t_ast[1:0], 3'd0};
+     end
+   assign alpha_irq = r_pal_en & !r_palmode & (w_isum != 64'd0);
+   assign fen = r_pal_en & !r_ipr[IPR_PCTX][2];
 
    /* VA_FORM / IVA_FORM (HRM 5.1.5, alpha_interp.cc ev6_va_form) */
    function automatic logic [63:0] ev6_va_form(input logic [63:0] vptb, input logic va48,
@@ -3096,7 +3129,11 @@ module exec(clk,
 	     /* from the last D-stream fault VA and VA_CTL VPTB / VA_48 / VA_FORM_32 */
 	     t_ipr_rd = ev6_va_form(r_ipr[IPR_VA_CTL], r_ipr[IPR_VA_CTL][1], r_ipr[IPR_VA_CTL][2], r_va_form_va);
 	  end
-	else if((int_uop.imm[7:0] == IPR_ISUM) || (int_uop.imm[7:0] == IPR_CC))
+	else if(int_uop.imm[7:0] == IPR_ISUM)
+	  begin
+	     t_ipr_rd = w_isum;
+	  end
+	else if(int_uop.imm[7:0] == IPR_CC)
 	  begin
 	     t_ipr_unimpl = 1'b1;   /* computed IPRs : later phase 2 steps */
 	  end
@@ -3204,6 +3241,10 @@ module exec(clk,
 	else if(t_wr_ipr)
 	  begin
 	     r_ipr[t_ipr_widx] <= (r_ipr[t_ipr_widx] & ~t_ipr_wmask) | (t_ipr_wval & t_ipr_wmask);
+	  end
+	else if(fp_retired & r_pal_en)
+	  begin
+	     r_ipr[IPR_EXC_SUM] <= 64'd0;
 	  end
      end // always_ff@ (posedge clk)
 

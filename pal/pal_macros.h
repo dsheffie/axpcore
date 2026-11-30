@@ -72,6 +72,7 @@
 .equ	EV6_DTB_IA,    0xa3
 .equ	EV6_MM_STAT,   0x27
 .equ	EV6_VA,        0xc2
+.equ	EV6_ISUM,      0x0d
 
 /* 21264 PAL entry offsets (HRM Table 6-8) - must match alpha_interp.hh */
 .equ	PAL_DTBM_DOUBLE_3,  0x0100

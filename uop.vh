@@ -200,6 +200,7 @@ typedef enum logic [7:0]
    HW_MTPR, //IPR[imm[7:0]] <- Rb, serializing + restart
    HW_RET, //pc <- Rb & ~3, palmode <- Rb[0] (HRM 6.4.3)
    CALL_PAL, //enter PAL at PAL_BASE + imm offset, link -> PALshadow r23 (HRM 6.8.1)
+   FEN, //FP instruction with PCTX[FPE] clear : FEN trap (HRM 6.8.2)
    II //illegal instruction
    } opcode_t;
 
@@ -252,6 +253,7 @@ typedef struct packed {
    logic 		       is_store;
    logic [`LG_BPU_TBL_SZ-1:0]  bpu_idx;   
    logic 		       is_cheap_int;
+   logic 		       is_fp;   /* a 21264 FP instruction (alpha_interp ev6_is_fp) */
 `ifdef ENABLE_CYCLE_ACCOUNTING
    logic [63:0] 	    fetch_cycle;
    logic [63:0]		    uuid;

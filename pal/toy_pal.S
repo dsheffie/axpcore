@@ -17,6 +17,10 @@
 
 	.text
 
+	.org	PAL_FEN
+fen:
+	br	$31, fen_body
+
 	.org	PAL_UNALIGN
 unalign:
 	br	$31, unalign_body
@@ -81,6 +85,10 @@ itb_miss:
 	addq	$7, 1, $7
 	hw_stq_p 7, 0, 6
 	hw_ret	4
+
+	.org	PAL_INTERRUPT
+interrupt:
+	br	$31, interrupt_body
 
 	.org	PAL_RESET
 reset:
@@ -151,6 +159,34 @@ record_skip:
 	lda	$4, 4($4)
 	hw_ret	4
 
+fen_body:
+	/* FP disabled : count, enable FP (PCTX[FPE]) and re-run the instruction */
+	ldah	$6, 1($31)
+	lda	$6, 0x7f00($6)
+	hw_ldq_p 7, 0x38, 6
+	addq	$7, 1, $7
+	hw_stq_p 7, 0x38, 6
+	lda	$5, -1($31)
+	hw_mtpr	5, EV6_PCTX | 0x10
+	hw_mfpr	4, EV6_EXC_ADDR
+	hw_ret	4
+
+interrupt_body:
+	/* count, record ISUM and EXC_ADDR, clear the sources this test uses :
+	 * the software interrupts (SIRR) and the AST requests (PCTX ASTRR) */
+	ldah	$6, 1($31)
+	lda	$6, 0x7f00($6)
+	hw_ldq_p 7, 0x40, 6
+	addq	$7, 1, $7
+	hw_stq_p 7, 0x40, 6
+	hw_mfpr	5, EV6_ISUM
+	hw_stq_p 5, 0x48, 6
+	hw_mfpr	4, EV6_EXC_ADDR
+	hw_stq_p 4, 0x50, 6
+	hw_mtpr	31, EV6_SIRR
+	hw_mtpr	31, EV6_PCTX | 0x04
+	hw_ret	4
+
 	.org	PAL_CALLPAL_UNPRIV + (0x06 << 6)
 pal_imb:
 	/* imb : the Icache is not coherent with stores - flush it */
@@ -214,4 +250,28 @@ pal_dtbinfo:
 pal_dtbia:
 	/* invalidate the whole DTB */
 	hw_mtpr	31, EV6_DTB_IA
+	hw_ret	23
+
+	.org	PAL_CALLPAL_UNPRIV + (0x19 << 6)
+pal_set_ier:
+	/* IER <- a0 (the IER field of IER_CM) */
+	hw_mtpr	16, EV6_IER_CM | 0x02
+	hw_ret	23
+
+	.org	PAL_CALLPAL_UNPRIV + (0x1a << 6)
+pal_set_sirr:
+	/* SIRR <- a0 */
+	hw_mtpr	16, EV6_SIRR
+	hw_ret	23
+
+	.org	PAL_CALLPAL_UNPRIV + (0x1b << 6)
+pal_set_fpe:
+	/* PCTX[FPE] <- a0 */
+	hw_mtpr	16, EV6_PCTX | 0x10
+	hw_ret	23
+
+	.org	PAL_CALLPAL_UNPRIV + (0x1c << 6)
+pal_set_ast:
+	/* ASTER and ASTRR <- a0 (both fields, PCTX index | 0x06) */
+	hw_mtpr	16, EV6_PCTX | 0x06
 	hw_ret	23

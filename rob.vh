@@ -25,7 +25,9 @@ typedef enum logic [4:0] {
     * acv-fo responses.  a VPTE (hw_ld 010) miss is the double miss */
    ALPHA_UNALIGN = 'd16,
    ALPHA_DTBM = 'd17,
-   ALPHA_DFAULT = 'd18
+   ALPHA_DFAULT = 'd18,
+   ALPHA_FEN = 'd19,        /* FP disabled (PCTX[FPE]) */
+   ALPHA_INTERRUPT = 'd20   /* ISUM != 0 outside palmode */
 } cause_t;
 
 

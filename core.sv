@@ -373,8 +373,16 @@ module core(clk,
    /* memory ops in the ROB : a restart does not wait for them (r9999) */
    logic [N_ROB_ENTRIES-1:0] 		  r_rob_is_mem;
    wire [1:0] 				  w_exec_color_pending;
-   /* the color the next restart flips TO must have nothing left in flight */
+   /* the color the next restart flips TO must have nothing left in flight
+    * (r9999) : dead ops of the current color may still be in the LSU / l1d
+    * after the restart - their answers are dropped as stale and a queued one
+    * is dropped at the l1d's MQ head before it can touch memory or a device */
+`ifdef RESTART_MEM_QUIET
+   /* debug knob : restart only once the memory system is empty (S2-S3) */
    wire 				  w_next_color_busy = !mem_quiet | (w_exec_color_pending != 2'd0);
+`else
+   wire 				  w_next_color_busy = mem_color_busy[!restart_color] | w_exec_color_pending[!restart_color];
+`endif
    /* 21264 D-stream trap info per ROB entry : decode's mem info (opcode, Ra,
     * hw type) at allocation, the l1d's {fo_w, fo_r, acv} at the answer;
     * latched for exec at ARCH_FAULT (the head moves on before WRITE_CSRS) */
@@ -712,6 +720,28 @@ module core(clk,
 
    assign ready_for_resume = r_ready_for_resume;
    assign in_branch_recovery = (r_state == DRAIN) || (r_state == RAT);
+`ifdef VERILATOR
+   /* debug only (r9999) : a restart that waits a long time names what it is
+    * waiting on */
+   logic [31:0] r_dbg_drain_cyc;
+   always_ff@(posedge clk)
+     begin
+	r_dbg_drain_cyc <= (reset || (r_state != DRAIN)) ? 32'd0 : (r_dbg_drain_cyc + 32'd1);
+	if(r_dbg_drain_cyc == 32'd100000)
+	  begin
+	     $display("[DRAINWAIT] cyc=%0d nonmem_inflight=%x color=%b mem_color_busy=%b exec_color_pending=%b div_ready=%b",
+		      r_cycle, (r_rob_inflight & ~r_rob_is_mem), restart_color,
+		      mem_color_busy, w_exec_color_pending, t_divide_ready);
+	     for(integer i = 0; i < N_ROB_ENTRIES; i = i + 1)
+	       begin
+		  if(r_rob_inflight[i] & !r_rob_is_mem[i])
+		    begin
+		       $display("[DRAINWAIT]   rob %0d pc %x", i, i[0] ? r_rob_odd[i >> 1].pc : r_rob_even[i >> 1].pc);
+		    end
+	       end
+	  end
+     end
+`endif
       
    assign head_of_rob_ptr_valid = (r_state == ACTIVE);
    assign head_of_rob_ptr = r_rob_head_ptr[`LG_ROB_ENTRIES-1:0];
@@ -1374,9 +1404,9 @@ module core(clk,
 	  DRAIN:	    
 	    begin
 	       /* r9999 : restart once the non-memory ops have drained and the
-		* memory system is quiet (RESTART_MEM_QUIET - the color-based
-		* restart that leaves dead memory ops in flight is a later step);
-		* dead memory ops are answered and dropped by color */
+		* color the restart flips to is idle (w_next_color_busy); dead
+		* memory ops of the current color stay in flight and are answered
+		* and dropped by color */
 	       if(((r_rob_inflight & ~r_rob_is_mem) == 'd0) & !w_next_color_busy & t_divide_ready)
 		 begin
 		    n_state = RAT;
@@ -2304,8 +2334,11 @@ module core(clk,
     
    always_ff@(posedge clk)
      begin
-	if(reset)
+	if(reset || t_clr_rob)
 	  begin
+	     /* at restart everything still in flight is dead (r9999 : memory ops
+	      * keep going and are dropped by restart color, so they never clear
+	      * their own bit) */
 	     r_rob_inflight <= 'd0;
 	  end
 	else

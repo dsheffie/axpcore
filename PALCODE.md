@@ -290,7 +290,8 @@ build the knob-on variant with `rm -rf obj_dir && make VFLAGS=+define+R9999_MEM 
 - performance (information only, knob-on vs off) : alpha_cosim_test IPC 0.106
   vs 0.108, alpha_fp_test 0.504 vs 0.513, alpha_stfwd_test 0.115 vs 0.118,
   alpha_ret_test 0.697 vs 0.873 - the mispredict-heavy test pays for the
-  conservative mem-quiet restart (S4's color restart is the fix).
+  conservative mem-quiet restart (S4's color restart is the fix - it was
+  not : see S4).
 
 **status 2026-11-29 : step 2e S3 done - r9999's memory system is the only one.**
 the R9999_MEM conditionals are resolved to the new design (exec, core,
@@ -461,6 +462,36 @@ PAL, PRESCHK clean, csmith 1-100 90 / 1 / 2 / 7).
   enables on an uncached store; the t_hit_cache cacheability gate
   removed : all caught).
 
+**status 2026-11-29 : step 2e S4, part 1 (color-based restart) done.**
+- DRAIN now waits only for the color the restart flips to
+  (mem_color_busy[!restart_color] | exec mem_color_pending[!restart_color]),
+  as r9999 main; RESTART_MEM_QUIET keeps the old wait as a debug knob.
+  dead memory ops of the current color stay in flight : their answers are
+  dropped as stale (l1d w_rsp_stale) and a queued one is dropped at the
+  MQ head.  the plumbing all came with the S1 port.
+- bug (axpcore only) : r_rob_inflight was cleared on reset alone, so a dead
+  load answered after the flip (stale, dropped) left its bit set while the
+  restart's ROB clear zeroed r_rob_is_mem - the next DRAIN waited on a
+  phantom non-memory op forever.  cleared on t_clr_rob now, as r9999.
+- debug : [DRAINWAIT] (r9999) names what a 100K-cycle DRAIN waits on;
+  [STALE] counts answers dropped as stale at the end of a run.
+- gate : pal/restart_test (both sides of a late-resolving unpredictable
+  branch load a random line of a 2 MB table, so wrong-path misses outlive
+  the restart; ~440 stale answers per run) and every existing test; the
+  directed tests also under random memory latency (MEM_SEED 1-3, 1-40).
+  mutation : the l1d stale filter removed -> restart_test hangs (a stale
+  answer clears a reused ROB slot); the default 4-cycle memory latency
+  hid it everywhere else.  removing the MQ-head stale drop survives : a
+  stale cached load executing is harmless (its answer is still dropped),
+  and dead uncached loads are held in the LSU, never queued.
+- performance : restart cost was not the gap to the old memory system.
+  alpha_ret_test 0.697 -> 0.708 IPC (old path 0.873); average fault to
+  restart 7.6 -> 6.6 cycles, median 4 either way.  the remaining gap is
+  elsewhere in the r9999 LSU / l1d path (to be found).
+- open (part 2) : an L1I-only IMB needs L1I fills to see dirty L1D lines
+  (L2_IFILL_PROBE), which is off by the 11-29 decision; with it off IMB
+  must keep writing back the L1D (the current FENCEI path).
+
 ### phase 3 - FPGA platform + Linux on silicon
 - SoC shell for the ES40 devices (as henry : PL device models where
   timing needs them, ARM-side otherwise), console over the ARM, disk
@@ -543,6 +574,7 @@ alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/intr_test.c -o pal/intr_test
 alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/arith_test.c -o pal/arith_test
 alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/iov_test.c -o pal/iov_test
 alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/uc_test.c -o pal/uc_test
+alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/restart_test.c -o pal/restart_test
 ./rv64_core -f pal/phase1_pal --palcode pal/toy_pal
 ./rv64_core -f pal/itb_test --palcode pal/toy_pal
 ./rv64_core -f pal/dtb_test --palcode pal/toy_pal
@@ -550,6 +582,7 @@ alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/uc_test.c -o pal/uc_test
 ./rv64_core -f pal/arith_test --palcode pal/toy_pal
 ./rv64_core -f pal/iov_test --palcode pal/toy_pal
 ./rv64_core -f pal/uc_test --palcode pal/toy_pal
+./rv64_core -f pal/restart_test --palcode pal/toy_pal
 ```
 
 

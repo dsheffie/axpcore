@@ -577,6 +577,19 @@ endfunction
 	core_mem_rsp = w_rsp;
 	core_mem_rsp.dst_valid = w_rsp.dst_valid & !w_rsp_stale;   /* no PRF write / forward */
      end
+`ifdef VERILATOR
+   /* coverage (sim only) : answers dropped as stale - a dead op of a flushed
+    * color answered after the restart (the color-based restart's own path) */
+   logic [63:0] r_dbg_stale;
+   always_ff@(posedge clk)
+     begin
+	r_dbg_stale <= reset ? 'd0 : (r_dbg_stale + (((w_rsp_v | w_blk_v | w_wake_v) & w_rsp_stale) ? 'd1 : 'd0));
+     end
+   final
+     begin
+	$display("[STALE] answers dropped as stale %0d", r_dbg_stale);
+     end
+`endif
    
    assign cache_accesses = r_cache_accesses;
    assign cache_hits = r_cache_hits;

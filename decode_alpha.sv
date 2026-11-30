@@ -173,6 +173,7 @@ module decode_alpha(
 	uop.is_int = 1'b0;
 	uop.is_cheap_int = 1'b0;
 	uop.is_fp = w_is_fp;
+	uop.fpq = {insn[15:13], insn[4:0]};
 	uop.is_store = 1'b0;
 `ifdef ENABLE_CYCLE_ACCOUNTING
 	uop.fetch_cycle = fetch_cycle;

@@ -94,6 +94,8 @@ module exec(clk,
 	    fen,
 	    alpha_irq,
 	    fp_retired,
+	    fpcr,
+	    exc_fpsum,
 	    exc_mminfo,
 	    exc_mmbits,
 	    clear_tlb,
@@ -191,6 +193,10 @@ module exec(clk,
    output logic       alpha_irq;
    /* an FP instruction retired (core) : EXC_SUM clears */
    input logic 	      fp_retired;
+   /* FPCR, for the FP trap decision at retire (core) */
+   output logic [63:0] fpcr;
+   /* EXC_SUM for an ARITH trap entry (core forms it at retire) */
+   input logic [63:0] exc_fpsum;
    /* the faulting memory op at exception entry (core.sv ROB) : decode's
     * {hw, quad, hw type[2:0], opcode[5:0], ra[4:0]} and the l1d's
     * {fo_w, fo_r, acv} - for VA / MM_STAT / EXC_SUM (HRM 5.3.12) */
@@ -481,6 +487,8 @@ module exec(clk,
     * starts the iterative divider; FPCR (only <59:58>, the dynamic rounding
     * mode, affects results) is written by the serializing mt_fpcr */
    logic	       t_is_fp, t_start_fdiv, t_wr_fpcr;
+   logic [6:0]	       t_alu_fx;
+   wire [6:0]	       w_mul_fx;   /* mul / FP unit exceptions with t_mul_result */
    logic [63:0]	       r_fpcr;
    /* 21264 PAL substrate (PALCODE.md phase 2a) : the IPR file
     * (21264/EV67 HRM Table 5-1), indexed like alpha_iss's ipr[] - a
@@ -2037,9 +2045,30 @@ module exec(clk,
 	  end
 	else if(t_wr_fpcr)
 	  begin
-	     r_fpcr <= t_srcA;
+	     /* 21264 (alpha_interp ev6_fpcr) : <47:0> reserved, SUM <63> is
+	      * the OR of the status bits <57:52> */
+	     r_fpcr <= r_pal_en ? {(|t_srcA[57:52]), t_srcA[62:48], 48'd0} : t_srcA;
 	  end
      end // always_ff
+   assign fpcr = r_fpcr;
+
+   /* FP compares in board mode (alpha_interp FLTI 0x24-0x27) : FPCR[DNZ]
+    * reads a denormal operand as zero, otherwise it traps INV unmaskably;
+    * INV for a signalling NaN (cmptun : Fa first, then Fb only if Fa is
+    * not a NaN - the short-circuit in the ISS) or, for lt / le, any NaN */
+   wire 	       w_fc_a_den = (t_srcA[62:52] == 11'd0) & (t_srcA[51:0] != 52'd0);
+   wire 	       w_fc_b_den = (t_srcB[62:52] == 11'd0) & (t_srcB[51:0] != 52'd0);
+   wire 	       w_fc_dnz = r_pal_en & r_fpcr[48];
+   wire [63:0] 	       w_fc_a = (w_fc_dnz & w_fc_a_den) ? {t_srcA[63], 63'd0} : t_srcA;
+   wire [63:0] 	       w_fc_b = (w_fc_dnz & w_fc_b_den) ? {t_srcB[63], 63'd0} : t_srcB;
+   wire 	       w_fc_a_nan = (t_srcA[62:52] == 11'h7ff) & (t_srcA[51:0] != 52'd0);
+   wire 	       w_fc_b_nan = (t_srcB[62:52] == 11'h7ff) & (t_srcB[51:0] != 52'd0);
+   wire 	       w_fc_a_snan = w_fc_a_nan & !t_srcA[51];
+   wire 	       w_fc_b_snan = w_fc_b_nan & !t_srcB[51];
+   wire 	       w_fc_inv = (int_uop.imm[1:0] == 2'd0) ? (w_fc_a_snan | (!w_fc_a_nan & w_fc_b_snan)) :
+			  (int_uop.imm[1:0] == 2'd1) ? (w_fc_a_snan | w_fc_b_snan) :
+			  (w_fc_a_nan | w_fc_b_nan);
+   wire [6:0] 	       w_fcmp_fx = r_pal_en ? {!r_fpcr[48] & (w_fc_a_den | w_fc_b_den), 5'd0, w_fc_inv} : 7'd0;
 
    mul m
      (
@@ -2052,6 +2081,8 @@ module exec(clk,
       .is_fp(t_is_fp),
       .fp_op(int_uop.imm[3:0]),
       .fp_rm(w_fp_rm),
+      .fp_ev6(r_pal_en),
+      .fp_dnz(r_fpcr[48]),
       .go_fdiv(t_start_fdiv&r_start_int),
       .fdiv_free(w_fdiv_free),
       .src_A(t_srcA),
@@ -2059,6 +2090,7 @@ module exec(clk,
       .rob_ptr_in(int_uop.rob_ptr),
       .prf_ptr_in(int_uop.dst),
       .y(t_mul_result),
+      .fx(w_mul_fx),
       .complete(t_mul_complete),
       .rob_ptr_out(t_rob_ptr_out),
       .prf_ptr_val_out(),
@@ -2279,6 +2311,7 @@ module exec(clk,
 	t_is_fp = 1'b0;
 	t_start_fdiv = 1'b0;
 	t_wr_fpcr = 1'b0;
+	t_alu_fx = 7'd0;
 	t_wr_ipr = 1'b0;
 	t_hw_ret = 1'b0;
 	t_call_pal = 1'b0;
@@ -2502,10 +2535,11 @@ module exec(clk,
 	    end
 	  FCMP:
 	    begin
-	       t_result = ((int_uop.imm[1:0] == 2'd0) ? fp_cmp_un(t_srcA, t_srcB) :
-			   (int_uop.imm[1:0] == 2'd1) ? fp_cmp_eq(t_srcA, t_srcB) :
-			   (int_uop.imm[1:0] == 2'd2) ? fp_cmp_lt(t_srcA, t_srcB) :
-			   fp_cmp_le(t_srcA, t_srcB)) ? 64'h4000000000000000 : 64'd0;
+	       t_result = ((int_uop.imm[1:0] == 2'd0) ? fp_cmp_un(w_fc_a, w_fc_b) :
+			   (int_uop.imm[1:0] == 2'd1) ? fp_cmp_eq(w_fc_a, w_fc_b) :
+			   (int_uop.imm[1:0] == 2'd2) ? fp_cmp_lt(w_fc_a, w_fc_b) :
+			   fp_cmp_le(w_fc_a, w_fc_b)) ? 64'h4000000000000000 : 64'd0;
+	       t_alu_fx = w_fcmp_fx;
 	       t_wr_int_prf = 1'b1;
 	       t_alu_valid = 1'b1;
 	    end
@@ -2966,6 +3000,7 @@ module exec(clk,
 		       (cause == ALPHA_UNALIGN) ? 64'h280 :         /* UNALIGN */
 		       (cause == ALPHA_FEN) ? 64'h200 :             /* FEN */
 		       (cause == ALPHA_INTERRUPT) ? 64'h680 :       /* INTERRUPT */
+		       (cause == ALPHA_ARITH) ? 64'h600 :           /* ARITH */
 		       (cause == ALPHA_DFAULT) ? 64'h380 :          /* DFAULT */
 		       ((cause == ALPHA_DTBM) & w_exc_vpte) ?
 		       (r_ipr[IPR_I_CTL][15] ? 64'h180 : 64'h100) : /* DTBM_DOUBLE_4 / _3 */
@@ -3224,6 +3259,10 @@ module exec(clk,
 	     if(cause == FAULT_FETCH)
 	       begin
 		  r_ipr[IPR_EXC_SUM] <= 64'd0;
+	       end
+	     if(cause == ALPHA_ARITH)
+	       begin
+		  r_ipr[IPR_EXC_SUM] <= exc_fpsum;
 	       end
 	     if(w_exc_dstream)
 	       begin
@@ -4590,6 +4629,7 @@ always_ff@(negedge clk)
 	complete_bundle_2.data <= t_result2;
 	complete_bundle_2.rsb_ptr <= int_uop2.rsb_ptr;
 	complete_bundle_2.rsb_ptr_valid <= t_call2;
+	complete_bundle_2.fx <= 7'd0;
      end
    
    always_ff@(posedge clk)
@@ -4606,6 +4646,7 @@ always_ff@(negedge clk)
 	     complete_bundle_1.take_br <= 1'b0;
 	     complete_bundle_1.data <= t_mul_result;
 	     complete_bundle_1.rsb_ptr_valid <= 1'b0;
+	     complete_bundle_1.fx <= w_mul_fx;
 	  end
 	else
 	  begin
@@ -4618,6 +4659,7 @@ always_ff@(negedge clk)
 	     complete_bundle_1.take_br <= t_take_br;
 	     complete_bundle_1.data <= t_result;
 	     complete_bundle_1.rsb_ptr_valid <= t_call;	     
+	     complete_bundle_1.fx <= t_alu_fx;
 	  end
      end // always_ff@ (posedge clk)
 `else
@@ -4639,6 +4681,7 @@ always_ff@(negedge clk)
 	complete_bundle_2.data = t_result2;
 	complete_bundle_2.rsb_ptr = int_uop2.rsb_ptr;
 	complete_bundle_2.rsb_ptr_valid = t_call2;	
+	complete_bundle_2.fx = 7'd0;
      end
    
    always_comb
@@ -4654,7 +4697,8 @@ always_ff@(negedge clk)
 	     complete_bundle_1.has_cause = 1'b0;	     
 	     complete_bundle_1.take_br = 1'b0;
 	     complete_bundle_1.data = t_mul_result;
-	     complete_bundle_1.rsb_ptr_valid = 1'b0;	     	     	     
+	     complete_bundle_1.rsb_ptr_valid = 1'b0;
+	     complete_bundle_1.fx = w_mul_fx;	     	     	     
 	  end
 	else
 	  begin
@@ -4667,6 +4711,7 @@ always_ff@(negedge clk)
 	     complete_bundle_1.take_br = t_take_br;
 	     complete_bundle_1.data = t_result;
 	     complete_bundle_1.rsb_ptr_valid = t_call;	     	     
+	     complete_bundle_1.fx = t_alu_fx;
 	  end
      end // always_ff@ (posedge clk)
 `endif // !`ifdef FLOP_EXEC_COMPLETE

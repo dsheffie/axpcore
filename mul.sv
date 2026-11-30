@@ -9,6 +9,8 @@ module mul(clk,
 	   is_fp,
 	   fp_op,
 	   fp_rm,
+	   fp_ev6,
+	   fp_dnz,
 	   go_fdiv,
 	   fdiv_free,
 	   src_A,
@@ -16,6 +18,7 @@ module mul(clk,
 	   rob_ptr_in,
 	   prf_ptr_in,
 	   y,
+	   fx,
 	   complete,
 	   rob_ptr_out,
 	   prf_ptr_val_out,
@@ -33,6 +36,9 @@ module mul(clk,
    input logic is_fp;
    input logic [3:0] fp_op;
    input logic [1:0] fp_rm;
+   /* the 21264 FP rules (alpha_fp.sv) : a PAL image is loaded, FPCR[DNZ] */
+   input logic fp_ev6;
+   input logic fp_dnz;
    input logic go_fdiv;
    output logic fdiv_free;
 
@@ -44,6 +50,8 @@ module mul(clk,
 
 
    output logic [`M_WIDTH-1:0] 	     y;
+   /* FP exceptions with y : {unmasked INV, IOV, INE, UNF, OVF, DZE, INV} */
+   output logic [6:0] 		     fx;
    output logic 			  complete;
    output logic [`LG_ROB_ENTRIES-1:0] 	  rob_ptr_out;
    output logic 			  prf_ptr_val_out;
@@ -54,6 +62,11 @@ module mul(clk,
    logic [`MUL_LAT:0] 		      r_complete;
    logic [`MUL_LAT:0] 		      r_is_fp;
    wire [63:0] 			      w_fpu_y, w_fdiv_y;
+   wire [5:0] 			      w_fpu_fx, w_fdiv_fx;
+   wire 			      w_fpu_unm, w_fdiv_unm;
+   assign fx = w_fdiv_done ? {w_fdiv_unm, w_fdiv_fx} :
+	       r_is_fp[`MUL_LAT] ? {w_fpu_unm, w_fpu_fx} :
+	       7'd0;
    wire 			      w_fdiv_done;
    logic 			      r_fdiv_active;
    logic [`LG_ROB_ENTRIES-1:0] 	      r_fdiv_rob_ptr;
@@ -78,9 +91,13 @@ module mul(clk,
       .go(go & is_fp),
       .op(fp_op),
       .rm(fp_rm),
-      .a(src_A),
-      .b(src_B),
-      .y(w_fpu_y)
+      .ev6(fp_ev6),
+      .dnz(fp_dnz),
+      .a_in(src_A),
+      .b_in(src_B),
+      .y(w_fpu_y),
+      .fx(w_fpu_fx),
+      .fx_unm(w_fpu_unm)
       );
 
    alpha_fdiv fdiv0
@@ -90,9 +107,13 @@ module mul(clk,
       .start(go_fdiv),
       .op(fp_op[1:0]),
       .rm(fp_rm),
+      .ev6(fp_ev6),
+      .dnz(fp_dnz),
       .a(src_A),
       .b(src_B),
       .y(w_fdiv_y),
+      .fx(w_fdiv_fx),
+      .fx_unm(w_fdiv_unm),
       .busy(),
       .done(w_fdiv_done)
       );

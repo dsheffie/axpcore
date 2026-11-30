@@ -357,10 +357,42 @@ PAL, PRESCHK clean, csmith 1-100 90 / 1 / 2 / 7).
 - gate : pal/intr_test (FEN taken once, FP result right; SIR[1] taken once
   at the instruction after the CALL_PAL, ISUM 0x8000; kernel AST, ISUM 0x8);
   mutation-checked (no interrupt, no FEN : both caught).
-- not yet : FP ARITH traps (needs IEEE exception flags, 21264 underflow-to-
-  zero, denormal-input traps / DNZ and the /S rules in alpha_fp.sv - the
-  formally checked FPU); integer /V overflow (alpha_interp does not model it
-  either); MCHK (with uncached accesses, 2e S5); HW_INT_CLR sources.
+- not yet : integer /V overflow (alpha_interp does not model it either);
+  MCHK (with uncached accesses, 2e S5); HW_INT_CLR sources.
+
+**status 2026-11-29 : step 2d, part 2 (FP arithmetic traps) done.**
+- alpha_fp.sv : alpha_fpu / alpha_fdiv report the exceptions (fx = {IOV,
+  INE, UNF, OVF, DZE, INV}, as softfloat raises them : underflow = tiny after
+  rounding, from a full-precision unbounded-exponent check in
+  alpha_fp_round) and take ev6 / dnz inputs for the 21264 rules of
+  alpha_interp's board mode : a denormal operand reads as zero under
+  FPCR[DNZ] or traps INV unmaskably (fx_unm), an underflowing or denormal
+  result is a signed zero, cvttq gives 0 for NaN / inf and wraps out of
+  range (IOV, INE).  ev6 = 0 leaves every result as before.
+- fpu_tb checks result + fx + fx_unm against the alpha_interp formulas
+  (transcribed) with ev6 / dnz random, plus a near-smallest-normal operand
+  generator for the tininess edge; the S golden now follows the STS bit map
+  (c4d2db1).  default sweep : 0 mismatches, 41.6M flag checks, every flag
+  seen; mutation-checked (tininess before rounding T and S, unbounded round
+  bit, DZE, the cvttq -2^63 exemption, DNZ).
+- FP compares (exec, FCMP) : DNZ and INV (signalling NaN; any NaN for lt /
+  le; cmptun's Fa-first short-circuit) in board mode.  mt_fpcr keeps <63:48>
+  with SUM = OR of <57:52>.
+- trap decision at retire (core, alpha_interp ev6_fp_check) : the flags
+  ride the completion into the ROB with the qualifiers {/S, /I, /U-/V} and
+  Fc from decode; trap = enabled exceptions (/S : less FPCR's disables), an
+  unmasked INV, or any exception whose FPCR status bit is clear.  the
+  instruction RETIRES (Fc written) and the core then takes the exception
+  path to PAL ARITH 0x600 with EXC_ADDR at it and EXC_SUM {SET_x <47:42>
+  sign-extended, trap bits <6:1>, REG, SWC}.  the checker does not step on
+  that entry (the ISS trapped inside the retired step).
+- toy PAL : ARITH handler (count, record EXC_SUM, set the FPCR status bits
+  it reports, return past the instruction; uses $f30).
+- gate : pal/arith_test (inexact once then not, overflow twice, DZE,
+  mult/su underflow suppressed by UNFD to a status-only trap and flushed,
+  denormal input INV until DNZ, cvttq/svc IOV, cmptlt NaN INV) with exact
+  EXC_SUMs under the checker; mutation-checked (no trap, no status trap,
+  FPU not in 21264 mode, /S ignoring the disables).
 
 ### phase 3 - FPGA platform + Linux on silicon
 - SoC shell for the ES40 devices (as henry : PL device models where
@@ -441,10 +473,12 @@ alpha-linux-gnu-gcc-10 $AF -DPAL_MODE=1 alpha_start.S pal/phase1_test.c -o pal/p
 alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/itb_test.c -o pal/itb_test
 alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/dtb_test.c -o pal/dtb_test
 alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/intr_test.c -o pal/intr_test
+alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/arith_test.c -o pal/arith_test
 ./rv64_core -f pal/phase1_pal --palcode pal/toy_pal
 ./rv64_core -f pal/itb_test --palcode pal/toy_pal
 ./rv64_core -f pal/dtb_test --palcode pal/toy_pal
 ./rv64_core -f pal/intr_test --palcode pal/toy_pal
+./rv64_core -f pal/arith_test --palcode pal/toy_pal
 ```
 
 

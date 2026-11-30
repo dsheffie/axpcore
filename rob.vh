@@ -27,7 +27,8 @@ typedef enum logic [4:0] {
    ALPHA_DTBM = 'd17,
    ALPHA_DFAULT = 'd18,
    ALPHA_FEN = 'd19,        /* FP disabled (PCTX[FPE]) */
-   ALPHA_INTERRUPT = 'd20   /* ISUM != 0 outside palmode */
+   ALPHA_INTERRUPT = 'd20,  /* ISUM != 0 outside palmode */
+   ALPHA_ARITH = 'd21       /* FP arithmetic trap : the instruction retires, then PAL ARITH */
 } cause_t;
 
 
@@ -83,6 +84,8 @@ typedef struct packed {
    logic [`M_WIDTH-1:0]        data;
    logic		       rsb_ptr_valid;
    logic [`LG_RET_STACK_ENTRIES-1:0] rsb_ptr;   
+   /* FP exceptions {unmasked INV, IOV, INE, UNF, OVF, DZE, INV} (alpha_fp.sv fx) */
+   logic [6:0]		       fx;
 } complete_t;
 
 typedef struct packed {

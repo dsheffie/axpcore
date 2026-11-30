@@ -385,6 +385,66 @@ module core(clk,
     * each enabled FP instruction starts; nothing reads it in between) */
    logic [N_ROB_ENTRIES-1:0] 		  r_rob_is_fp;
    logic 				  r_fp_retired;
+   /* FP arithmetic traps (alpha_interp ev6_fp_check), decided at retire :
+    * the exceptions each entry completed with, its qualifiers and Fc */
+   logic [6:0] 				  r_rob_fx[N_ROB_ENTRIES-1:0];
+   logic [7:0] 				  r_rob_fpq[N_ROB_ENTRIES-1:0];
+   logic [63:0] 			  r_exc_fpsum;
+   logic [63:0] 			  w_fpcr;
+   logic 				  t_arith_trap;
+   logic 				  t_take_arith;
+   logic [63:0] 			  t_arith_sum;
+   always_ff@(posedge clk)
+     begin
+	if(t_alloc)
+	  begin
+	     r_rob_fx[r_rob_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= 7'd0;
+	  end
+	if(t_alloc_two)
+	  begin
+	     r_rob_fx[r_rob_next_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= 7'd0;
+	  end
+	if(t_complete_valid_1)
+	  begin
+	     r_rob_fx[t_complete_bundle_1.rob_ptr[`LG_ROB_ENTRIES-1:0]] <= t_complete_bundle_1.fx;
+	  end
+	if(t_complete_valid_2)
+	  begin
+	     r_rob_fx[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:0]] <= t_complete_bundle_2.fx;
+	  end
+	if(t_take_arith)
+	  begin
+	     r_exc_fpsum <= t_arith_sum;
+	  end
+     end // always_ff
+
+   /* ev6_fp_check : exc = the exceptions (an unmasked INV folded in); the
+    * enables are INV / DZE / OVF, + UNF / IOV for /U (/V), + INE for /I;
+    * /S lets FPCR's disables suppress them; an unmasked INV always traps.
+    * any exception whose FPCR status bit is clear also traps, so PAL can
+    * set it (HRM 6.7.1).  EXC_SUM = SET_x <47:42> (sign-extended), the
+    * trap bits <6:1>, SWC <0>, REG = Fc <12:8> */
+   always_comb
+     begin
+	logic [6:0] t_fx;
+	logic [7:0] t_q;
+	logic [5:0] t_exc;
+	logic [5:0] t_en;
+	logic [5:0] t_dis;
+	logic [5:0] t_trap;
+	logic [5:0] t_fresh;
+	t_fx = r_rob_fx[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]];
+	t_q = r_rob_fpq[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]];
+	/* bits {IOV, INE, UNF, OVF, DZE, INV} */
+	t_exc = t_fx[5:0] | {5'd0, t_fx[6]};
+	t_en = {t_q[5], t_q[6], t_q[5], 3'b111};
+	t_dis = {1'b0, w_fpcr[62], w_fpcr[61], w_fpcr[51], w_fpcr[50], w_fpcr[49]};
+	t_trap = t_exc & t_en & ~(t_q[7] ? t_dis : 6'd0);
+	t_trap = t_trap | {5'd0, t_fx[6]};
+	t_fresh = t_exc & ~w_fpcr[57:52];
+	t_arith_trap = w_pal_en & ((t_trap | t_fresh) != 6'd0);
+	t_arith_sum = {{16{t_fresh[5]}}, t_fresh, 29'd0, t_q[4:0], 1'b0, t_trap, t_q[7]};
+     end
    always_ff@(posedge clk)
      begin
 	r_fp_retired <= reset ? 1'b0 :
@@ -1158,6 +1218,7 @@ module core(clk,
 	  end
 	
 	t_arch_fault = (t_rob_head.faulted & t_rob_head.has_cause);
+	t_take_arith = 1'b0;
 	n_arch_fault = r_arch_fault;
 	
 	unique case (r_state)
@@ -1198,6 +1259,20 @@ module core(clk,
 			 n_restart_src_is_indirect = t_mrob_head.is_indirect;
 			 n_take_br = t_rob_head.take_br;
 		      end // if (t_rob_head.faulted)
+		    else if(t_arith_trap)
+		      begin
+			 /* the FP instruction retires (its result written), then
+			  * PAL ARITH with EXC_ADDR at it - the exception path,
+			  * as alpha_interp traps after writing Fc */
+			 t_take_arith = 1'b1;
+			 n_state = WRITE_CSRS;
+			 n_cause = ALPHA_ARITH;
+			 n_epc = t_mrob_head.pc;
+			 n_tval = 'd0;
+			 n_irq = 1'b0;
+			 n_ds_done = 1'b1;
+			 n_machine_clr = 1'b1;
+		      end
 		    else if(t_rob_head.mark_page_dirty)
 		      begin
 			 $display("retiring dirty page mark insn, pc %x, target %x, addr %x, entry %d", 
@@ -1229,6 +1304,7 @@ module core(clk,
 		    t_retire = t_rob_head_complete & !t_arch_fault;
 		    t_retire_two = !t_rob_next_empty &
 		    		   & t_retire
+				   & !t_arith_trap
 				   & !t_rob_head.faulted
 				   & !t_rob_head.mark_page_dirty
 		    		   & !t_rob_next_head.faulted 				    
@@ -1928,12 +2004,14 @@ module core(clk,
 		  r_rob_is_mem[r_rob_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= t_uop.is_mem;
 		  r_rob_mminfo[r_rob_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= t_uop.imm;
 		  r_rob_is_fp[r_rob_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= t_uop.is_fp & (t_uop.op != FEN);
+		  r_rob_fpq[r_rob_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= t_uop.fpq;
 	       end
 	     if(t_alloc_two)
 	       begin
 		  r_rob_is_mem[r_rob_next_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= t_uop2.is_mem;
 		  r_rob_mminfo[r_rob_next_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= t_uop2.imm;
 		  r_rob_is_fp[r_rob_next_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= t_uop2.is_fp & (t_uop2.op != FEN);
+		  r_rob_fpq[r_rob_next_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= t_uop2.fpq;
 	       end
 	  end
      end // always_ff@ (posedge clk)
@@ -2589,6 +2667,8 @@ module core(clk,
 	   .fen(w_fen),
 	   .alpha_irq(w_alpha_irq),
 	   .fp_retired(r_fp_retired),
+	   .fpcr(w_fpcr),
+	   .exc_fpsum(r_exc_fpsum),
 	   .exc_mminfo(r_exc_mminfo),
 	   .exc_mmbits(r_exc_mmbits),
 	   .page_table_root(page_table_root),

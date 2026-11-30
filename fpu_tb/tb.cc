@@ -49,8 +49,27 @@ static const char *div_names[4] = { "divt", "divs", "sqrtt", "sqrts" };
 static const char *rm_names[4] = { "chop", "minus", "near", "plus" };
 
 /* ---------------- golden model (ISS formulas) ---------------- */
+/* LDS / STS are bit maps (alpha_fpu.hh lds_map / sts_map); an S operand
+ * is the single its register STS-maps to, an S result is widened */
+static uint64_t lds_map(uint32_t m) {
+  uint64_t e = (m >> 23) & 0xff;
+  uint64_t x;
+  if(e == 0xff) {
+    x = 0x7ff;
+  }
+  else if(e == 0) {
+    x = 0;
+  }
+  else {
+    x = ((e >> 7) << 10) | (((e >> 7) ? 0ULL : 7ULL) << 7) | (e & 0x7f);
+  }
+  return (static_cast<uint64_t>(m >> 31) << 63) | (x << 52) | (static_cast<uint64_t>(m & 0x7fffff) << 29);
+}
+static uint32_t sts_map(uint64_t r) {
+  return static_cast<uint32_t>(((r >> 62) << 30) | ((r >> 29) & 0x3fffffff));
+}
 static uint64_t s2r(float32_t x) { return f32_to_f64(x).v; }
-static float32_t r2s(uint64_t r) { return f64_to_f32(F64(r)); }
+static float32_t r2s(uint64_t r) { return F32(sts_map(r)); }
 
 static uint64_t ref_fpu(int op, int rm, uint64_t a, uint64_t b) {
   softfloat_roundingMode = sf_rm[rm];
@@ -80,6 +99,162 @@ static uint64_t ref_div(int op, int rm, uint64_t a, uint64_t b) {
     case 3: return s2r(f32_sqrt(r2s(b)));
     default: abort();
     }
+}
+
+/* ---------------- 21264 (board mode) golden : alpha_interp.cc ----------------
+ * ev6_fp_input / ev6_fp_tiny_t / ev6_fp_tiny_s / cvttq_wrap / sf_to_fx and
+ * the FLTI / FLTI-sqrt cases, transcribed.  exc is FX_* (bits 1..6), the
+ * RTL fx is exc >> 1 */
+enum {
+  FX_INV = 0x02, FX_DZE = 0x04, FX_OVF = 0x08, FX_UNF = 0x10, FX_INE = 0x20, FX_IOV = 0x40,
+};
+struct gold_t {
+  uint64_t y;
+  uint32_t exc;
+  bool unm;
+};
+static uint32_t sf_to_fx(uint_fast8_t f) {
+  uint32_t x = 0;
+  if(f & softfloat_flag_invalid) { x |= FX_INV; }
+  if(f & softfloat_flag_infinite) { x |= FX_DZE; }
+  if(f & softfloat_flag_overflow) { x |= FX_OVF; }
+  if(f & softfloat_flag_underflow) { x |= FX_UNF; }
+  if(f & softfloat_flag_inexact) { x |= FX_INE; }
+  return x;
+}
+static bool fp_is_denorm(uint64_t b) {
+  return (((b >> 52) & 0x7ff) == 0) && ((b & 0x000fffffffffffffULL) != 0);
+}
+static uint64_t ev6_in(uint64_t b, bool dnz, bool *unm) {
+  if(fp_is_denorm(b)) {
+    if(dnz) {
+      return b & (1ULL << 63);
+    }
+    *unm = true;
+  }
+  return b;
+}
+static uint64_t tiny_t(uint64_t r, uint32_t *exc) {
+  if(fp_is_denorm(r) || (*exc & FX_UNF)) {
+    *exc |= FX_UNF;
+    return r & (1ULL << 63);
+  }
+  return r;
+}
+static float32_t tiny_s(float32_t r, uint32_t *exc) {
+  if((((r.v >> 23) & 0xff) == 0) && ((r.v & 0x7fffff) != 0)) {
+    *exc |= FX_UNF;
+  }
+  if(*exc & FX_UNF) {
+    r.v &= 0x80000000U;
+  }
+  return r;
+}
+static uint64_t cvttq_wrap(uint64_t b) {
+  int32_t e = static_cast<int32_t>((b >> 52) & 0x7ff) - 1075;
+  uint64_t mant = (b & 0x000fffffffffffffULL) | (1ULL << 52);
+  uint64_t v = (e >= 64) ? 0 : (mant << e);
+  return (b >> 63) ? (0 - v) : v;
+}
+
+static gold_t ref_fpu_ev6(int op, int rm, uint64_t a, uint64_t b, bool dnz) {
+  gold_t g = {0, 0, false};
+  softfloat_roundingMode = sf_rm[rm];
+  if((op != FOP_CVTQT) && (op != FOP_CVTQS)) {
+    if((op != FOP_CVTTS) && (op != FOP_CVTTQ)) {
+      a = ev6_in(a, dnz, &g.unm);
+    }
+    b = ev6_in(b, dnz, &g.unm);
+  }
+  softfloat_exceptionFlags = 0;
+  switch(op)
+    {
+    case FOP_ADDT: case FOP_SUBT: case FOP_MULT:
+      g.y = ((op == FOP_ADDT) ? f64_add(F64(a), F64(b)) : (op == FOP_SUBT) ? f64_sub(F64(a), F64(b)) :
+	     f64_mul(F64(a), F64(b))).v;
+      g.exc = sf_to_fx(softfloat_exceptionFlags);
+      g.y = tiny_t(g.y, &g.exc);
+      break;
+    case FOP_ADDS: case FOP_SUBS: case FOP_MULS: {
+      float32_t r = (op == FOP_ADDS) ? f32_add(r2s(a), r2s(b)) : (op == FOP_SUBS) ? f32_sub(r2s(a), r2s(b)) :
+	f32_mul(r2s(a), r2s(b));
+      g.exc = sf_to_fx(softfloat_exceptionFlags);
+      r = tiny_s(r, &g.exc);
+      g.y = s2r(r);
+      break;
+    }
+    case FOP_CVTTS: {
+      float32_t r = f64_to_f32(F64(b));
+      g.exc = sf_to_fx(softfloat_exceptionFlags);
+      r = tiny_s(r, &g.exc);
+      g.y = s2r(r);
+      break;
+    }
+    case FOP_CVTTQ: {
+      g.y = static_cast<uint64_t>(f64_to_i64(F64(b), softfloat_roundingMode, true));
+      uint64_t ex = (b >> 52) & 0x7ff;
+      if(ex == 0x7ff) {
+	g.y = 0;
+	g.exc = FX_INV;
+      }
+      else if(softfloat_exceptionFlags & softfloat_flag_invalid) {
+	g.y = cvttq_wrap(b);
+	g.exc = FX_IOV | FX_INE;
+      }
+      else {
+	g.exc = sf_to_fx(softfloat_exceptionFlags);
+      }
+      break;
+    }
+    case FOP_CVTQT:
+      g.y = i64_to_f64(static_cast<int64_t>(b)).v;
+      g.exc = sf_to_fx(softfloat_exceptionFlags);
+      break;
+    case FOP_CVTQS:
+      g.y = s2r(i64_to_f32(static_cast<int64_t>(b)));
+      g.exc = sf_to_fx(softfloat_exceptionFlags);
+      break;
+    default: abort();
+    }
+  return g;
+}
+
+static gold_t ref_div_ev6(int op, int rm, uint64_t a, uint64_t b, bool dnz) {
+  gold_t g = {0, 0, false};
+  softfloat_roundingMode = sf_rm[rm];
+  if(op < 2) {
+    a = ev6_in(a, dnz, &g.unm);
+  }
+  b = ev6_in(b, dnz, &g.unm);
+  softfloat_exceptionFlags = 0;
+  switch(op)
+    {
+    case 0:
+      g.y = f64_div(F64(a), F64(b)).v;
+      g.exc = sf_to_fx(softfloat_exceptionFlags);
+      g.y = tiny_t(g.y, &g.exc);
+      break;
+    case 1: {
+      float32_t r = f32_div(r2s(a), r2s(b));
+      g.exc = sf_to_fx(softfloat_exceptionFlags);
+      r = tiny_s(r, &g.exc);
+      g.y = s2r(r);
+      break;
+    }
+    case 2:
+      g.y = f64_sqrt(F64(b)).v;
+      g.exc = sf_to_fx(softfloat_exceptionFlags);
+      break;
+    case 3: {
+      float32_t r = f32_sqrt(r2s(b));
+      g.exc = sf_to_fx(softfloat_exceptionFlags);
+      r = tiny_s(r, &g.exc);
+      g.y = s2r(r);
+      break;
+    }
+    default: abort();
+    }
+  return g;
 }
 
 /* ---------------- operand generators ---------------- */
@@ -265,13 +440,10 @@ static uint64_t w32(uint64_t s) {
   return f32_to_f64(F32(static_cast<uint32_t>(s))).v;
 }
 
-/* a raw double NaN (any payload) is also fair game as an S operand :
- * the hardware matches the ISS for every NaN, not just widened ones */
+/* an S operand register is the LDS map of a single (S denormals stay
+ * exponent-0 registers) */
 static uint64_t s_operand(uint64_t s32) {
-  if(rndn(50) == 0) {
-    return gen_nan(FD);
-  }
-  return w32(s32);
+  return lds_map(static_cast<uint32_t>(s32));
 }
 
 static uint64_t gen_int64() {
@@ -351,6 +523,9 @@ struct pend_t {
   bool valid;
   int op, rm;
   uint64_t a, b, exp;
+  bool ev6, dnz;
+  uint32_t exc;
+  bool unm;
 };
 
 struct div_slot_t {
@@ -358,9 +533,93 @@ struct div_slot_t {
   uint64_t start_cycle;
   int op, rm;
   uint64_t a, b, exp;
+  bool ev6, dnz;
+  uint32_t exc;
+  bool unm;
 };
 
+/* operands whose exact result sits a few ulps either side of the
+ * smallest normal : the tininess-after-rounding edge (a result that
+ * rounds up to the smallest normal may or may not be tiny).  cls 0 add,
+ * 1 sub, 2 mul, 3 div; is_s works on singles (LDS-mapped registers) */
+static void gen_near_min(int cls, bool is_s, uint64_t &a, uint64_t &b) {
+  softfloat_roundingMode = sf_rm[rndn(4)];
+  uint64_t sa = rnd() & 1;
+  int d = static_cast<int>(rndn(9)) - 4;
+  if(is_s) {
+    float32_t mn = F32(0x00800000u | (static_cast<uint32_t>(rnd() & 1) << 31));
+    float32_t x = F32(static_cast<uint32_t>(pack(FS, sa, (cls == 0 || cls == 1) ? 1 + rndn(3) : 127 - 12 + rndn(25), gen_frac(23))));
+    float32_t y;
+    if(cls == 0) {
+      y = f32_sub(mn, x);
+    }
+    else if(cls == 1) {
+      y = f32_sub(x, mn);
+    }
+    else if(cls == 2) {
+      y = f32_div(mn, x);
+    }
+    else {
+      y = f32_mul(mn, x);
+    }
+    y.v = static_cast<uint32_t>(static_cast<int64_t>(y.v) + d);
+    if(cls == 3) {
+      a = lds_map(y.v);
+      b = lds_map(x.v);
+    }
+    else {
+      a = lds_map(x.v);
+      b = lds_map(y.v);
+    }
+  }
+  else {
+    float64_t mn = F64(0x0010000000000000ULL | ((rnd() & 1) << 63));
+    float64_t x = F64(pack(FD, sa, (cls == 0 || cls == 1) ? 1 + rndn(3) : 1023 - 40 + rndn(81), gen_frac(52)));
+    float64_t y;
+    if(cls == 0) {
+      y = f64_sub(mn, x);
+    }
+    else if(cls == 1) {
+      y = f64_sub(x, mn);
+    }
+    else if(cls == 2) {
+      y = f64_div(mn, x);
+    }
+    else {
+      y = f64_mul(mn, x);
+    }
+    y.v = static_cast<uint64_t>(static_cast<int64_t>(y.v) + d);
+    if(cls == 3) {
+      a = y.v;
+      b = x.v;
+    }
+    else {
+      a = x.v;
+      b = y.v;
+    }
+  }
+}
+
 static void gen_fpu_operands(int op, uint64_t &a, uint64_t &b) {
+  if(rndn(6) == 0) {
+    switch(op)
+      {
+      case FOP_ADDT: gen_near_min(0, false, a, b); return;
+      case FOP_SUBT: gen_near_min(1, false, a, b); return;
+      case FOP_MULT: gen_near_min(2, false, a, b); return;
+      case FOP_ADDS: gen_near_min(0, true, a, b); return;
+      case FOP_SUBS: gen_near_min(1, true, a, b); return;
+      case FOP_MULS: gen_near_min(2, true, a, b); return;
+      case FOP_CVTTS:
+	/* a double a few single ulps around 2^-126, random low bits */
+	a = rnd();
+	b = (0x3810000000000000ULL + ((static_cast<int64_t>(rndn(9)) - 4) << 29) + (rnd() & ((1ULL << 29) - 1))) |
+	  ((rnd() & 1) << 63);
+	return;
+      default:
+	break;
+      }
+  }
   switch(op)
     {
     case FOP_ADDT: case FOP_SUBT:
@@ -413,6 +672,10 @@ static void gen_fpu_operands(int op, uint64_t &a, uint64_t &b) {
 }
 
 static void gen_div_operands(int op, uint64_t &a, uint64_t &b) {
+  if((op < 2) && (rndn(6) == 0)) {
+    gen_near_min(3, op & 1, a, b);
+    return;
+  }
   const fmt_t &f = (op & 1) ? FS : FD;
   uint64_t x, y;
   if(op < 2) {
@@ -527,6 +790,7 @@ int main(int argc, char **argv) {
   top = new Vtb_fp;
 
   uint64_t fpu_cnt[10][4] = {}, fpu_bad[10][4] = {};
+  uint64_t fx_cnt = 0, fx_bad = 0, fx_seen[7] = {};
   uint64_t div_cnt[4][4] = {}, div_bad[4][4] = {}, div_lat_bad = 0;
   uint64_t fn_cnt = 0, fn_bad[8] = {};
   uint64_t fpu_cv[10][CV_N] = {}, div_cv[4][CV_N] = {};
@@ -555,10 +819,24 @@ int main(int argc, char **argv) {
       gen_fpu_operands(cur.op, cur.a, cur.b);
       /* ~3% bubbles (go low) : those slots are not checked */
       cur.valid = (rndn(32) != 0);
+      cur.ev6 = rnd() & 1;
+      cur.dnz = (rndn(4) == 0);
       if(cur.valid) {
-	cur.exp = ref_fpu(cur.op, cur.rm, cur.a, cur.b);
+	if(cur.ev6) {
+	  gold_t g = ref_fpu_ev6(cur.op, cur.rm, cur.a, cur.b, cur.dnz);
+	  cur.exp = g.y;
+	  cur.exc = g.exc;
+	  cur.unm = g.unm;
+	}
+	else {
+	  cur.exp = ref_fpu(cur.op, cur.rm, cur.a, cur.b);
+	}
       }
     }
+    /* one ev6 / dnz pair per cycle, shared by the fpu and the dividers
+     * started this cycle */
+    top->ev6 = cur.ev6;
+    top->dnz = cur.dnz;
     top->fpu_go = cur.valid;
     top->fpu_op = cur.op;
     top->fpu_rm = cur.rm;
@@ -586,8 +864,26 @@ int main(int argc, char **argv) {
 	  if(y != ds[i].exp) {
 	    div_bad[ds[i].op][ds[i].rm]++;
 	    if(printed++ < 40) {
-	      fprintf(stderr, "MISMATCH %s/%s a=%016lx b=%016lx rtl=%016lx iss=%016lx\n",
-		      div_names[ds[i].op], rm_names[ds[i].rm], ds[i].a, ds[i].b, y, ds[i].exp);
+	      fprintf(stderr, "MISMATCH %s/%s%s a=%016lx b=%016lx rtl=%016lx iss=%016lx\n",
+		      div_names[ds[i].op], rm_names[ds[i].rm], ds[i].ev6 ? (ds[i].dnz ? "/ev6dnz" : "/ev6") : "",
+		      ds[i].a, ds[i].b, y, ds[i].exp);
+	    }
+	  }
+	  if(ds[i].ev6) {
+	    uint32_t fx = (top->div_fx >> (6 * i)) & 0x3f;
+	    bool unm = (top->div_unm >> i) & 1;
+	    fx_cnt++;
+	    for(int k = 0; k < 6; k++) {
+	      fx_seen[k] += (ds[i].exc >> (k + 1)) & 1;
+	    }
+	    fx_seen[6] += ds[i].unm;
+	    if((fx != (ds[i].exc >> 1)) || (unm != ds[i].unm)) {
+	      fx_bad++;
+	      if(printed++ < 40) {
+		fprintf(stderr, "FX MISMATCH %s/%s%s a=%016lx b=%016lx rtl fx=%02x unm=%d iss fx=%02x unm=%d\n",
+			div_names[ds[i].op], rm_names[ds[i].rm], ds[i].dnz ? "/dnz" : "", ds[i].a, ds[i].b,
+			fx, unm, ds[i].exc >> 1, ds[i].unm);
+	      }
 	    }
 	  }
 	  ds[i].active = false;
@@ -611,8 +907,25 @@ int main(int argc, char **argv) {
       if(top->fpu_y != p.exp) {
 	fpu_bad[oi][p.rm]++;
 	if(printed++ < 40) {
-	  fprintf(stderr, "MISMATCH %s/%s a=%016lx b=%016lx rtl=%016lx iss=%016lx\n",
-		  fpu_names[oi], rm_names[p.rm], p.a, p.b, static_cast<uint64_t>(top->fpu_y), p.exp);
+	  fprintf(stderr, "MISMATCH %s/%s%s a=%016lx b=%016lx rtl=%016lx iss=%016lx\n",
+		  fpu_names[oi], rm_names[p.rm], p.ev6 ? (p.dnz ? "/ev6dnz" : "/ev6") : "",
+		  p.a, p.b, static_cast<uint64_t>(top->fpu_y), p.exp);
+	}
+      }
+      if(p.ev6) {
+	uint32_t fx = top->fpu_fx;
+	bool unm = top->fpu_unm;
+	fx_cnt++;
+	for(int k = 0; k < 6; k++) {
+	  fx_seen[k] += (p.exc >> (k + 1)) & 1;
+	}
+	fx_seen[6] += p.unm;
+	if((fx != (p.exc >> 1)) || (unm != p.unm)) {
+	  fx_bad++;
+	  if(printed++ < 40) {
+	    fprintf(stderr, "FX MISMATCH %s/%s%s a=%016lx b=%016lx rtl fx=%02x unm=%d iss fx=%02x unm=%d\n",
+		    fpu_names[oi], rm_names[p.rm], p.dnz ? "/dnz" : "", p.a, p.b, fx, unm, p.exc >> 1, p.unm);
+	  }
 	}
       }
     }
@@ -626,7 +939,17 @@ int main(int argc, char **argv) {
 	  d.op = rndn(4);
 	  d.rm = rndn(4);
 	  gen_div_operands(d.op, d.a, d.b);
-	  d.exp = ref_div(d.op, d.rm, d.a, d.b);
+	  d.ev6 = cur.ev6;
+	  d.dnz = cur.dnz;
+	  if(d.ev6) {
+	    gold_t g = ref_div_ev6(d.op, d.rm, d.a, d.b, d.dnz);
+	    d.exp = g.y;
+	    d.exc = g.exc;
+	    d.unm = g.unm;
+	  }
+	  else {
+	    d.exp = ref_div(d.op, d.rm, d.a, d.b);
+	  }
 	  dstart |= 1u << i;
 	  dop |= d.op << (2 * i);
 	  drm |= d.rm << (2 * i);
@@ -695,10 +1018,8 @@ int main(int argc, char **argv) {
 	  fprintf(stderr, "MISMATCH lds m=%08x rtl=%016lx iss=%016lx\n", fm, static_cast<uint64_t>(top->fn_lds), elds);
 	}
       }
-      /* sts only defined (exact) for valid-S register values */
-      bool valid_s = (f32_to_f64(f64_to_f32(F64(fa))).v == fa) || ((fa & 0x7ff0000000000000ULL) == 0x7ff0000000000000ULL && (fa & 0x000fffffffffffffULL) != 0);
-      if(valid_s) {
-	uint32_t ests = f64_to_f32(F64(fa)).v;
+      {
+	uint32_t ests = sts_map(fa);
 	if(top->fn_sts != ests) {
 	  fn_bad[2]++;
 	  if(printed++ < 40) {
@@ -792,7 +1113,9 @@ int main(int argc, char **argv) {
   printf("div latency/handshake errors %lu\n", div_lat_bad);
   printf("fn vectors %lu : cmp bad %lu lds bad %lu sts bad %lu pred bad %lu\n",
 	 fn_cnt, fn_bad[0], fn_bad[1], fn_bad[2], fn_bad[3]);
-  tot_bad += div_lat_bad + fn_bad[0] + fn_bad[1] + fn_bad[2] + fn_bad[3];
+  printf("ev6 flag checks %lu : bad %lu ; seen INV %lu DZE %lu OVF %lu UNF %lu INE %lu IOV %lu unmasked %lu\n",
+	 fx_cnt, fx_bad, fx_seen[0], fx_seen[1], fx_seen[2], fx_seen[3], fx_seen[4], fx_seen[5], fx_seen[6]);
+  tot_bad += div_lat_bad + fn_bad[0] + fn_bad[1] + fn_bad[2] + fn_bad[3] + fx_bad;
   printf("TOTAL MISMATCHES %lu\n", tot_bad);
   delete top;
   return tot_bad ? 1 : 0;

@@ -85,7 +85,7 @@ module alpha_fp_norm(is_s, m_in, e_in, m_out, st_out, e_out);
 	end // always_comb
 endmodule // alpha_fp_norm
 
-module alpha_fp_round(is_s, rm, sign, e_in, m_in, st_in, y);
+module alpha_fp_round(is_s, rm, sign, e_in, m_in, st_in, y, ine, ovf, unf, den);
 	input logic is_s;
 	input logic [1:0] rm;
 	input logic sign;
@@ -93,6 +93,14 @@ module alpha_fp_round(is_s, rm, sign, e_in, m_in, st_in, y);
 	input logic [63:0] m_in;
 	input logic st_in;
 	output logic [63:0] y;
+	/* IEEE flags as softfloat (8086-SSE) raises them : inexact (overflow
+	 * included), overflow, underflow = tiny after rounding (rounded at
+	 * the full precision with an unbounded exponent) and inexact.  den :
+	 * the result is a non-zero denormal (21264 UNF, flushed by the caller) */
+	output logic ine;
+	output logic ovf;
+	output logic unf;
+	output logic den;
 
 	logic t_inf;
 	logic t_rb_d;
@@ -108,6 +116,10 @@ module alpha_fp_round(is_s, rm, sign, e_in, m_in, st_in, y);
 	logic [31:0] t_sum_s;
 	logic t_ovf_s;
 	logic [31:0] t_ys;
+	logic t_inc_ud;
+	logic t_inc_us;
+	logic t_tiny_d;
+	logic t_tiny_s;
 
 	always_comb
 	begin
@@ -140,6 +152,25 @@ module alpha_fp_round(is_s, rm, sign, e_in, m_in, st_in, y);
 		       {sign, t_sum_s[30:0]};
 
 		y = is_s ? fp_lds_expand(t_ys) : t_yd;
+
+		/* tininess after rounding : a pre-round denormal (m[63] clear on
+		 * the emin grid) is tiny unless rounding it with one more bit of
+		 * precision (lead at m[62], exponent emin - 1) carries to 1.0 */
+		t_inc_ud = (rm == FRM_NEAR) ? (m_in[9] & ((|m_in[8:0]) | st_in | m_in[10])) :
+			   (rm == FRM_PLUS) ? (!sign & (m_in[9] | (|m_in[8:0]) | st_in)) :
+			   (rm == FRM_MINUS) ? (sign & (m_in[9] | (|m_in[8:0]) | st_in)) :
+			   1'b0;
+		t_inc_us = (rm == FRM_NEAR) ? (m_in[38] & ((|m_in[37:0]) | st_in | m_in[39])) :
+			   (rm == FRM_PLUS) ? (!sign & (m_in[38] | (|m_in[37:0]) | st_in)) :
+			   (rm == FRM_MINUS) ? (sign & (m_in[38] | (|m_in[37:0]) | st_in)) :
+			   1'b0;
+		t_tiny_d = !m_in[63] & !((&m_in[62:10]) & t_inc_ud);
+		t_tiny_s = !m_in[63] & !((&m_in[62:39]) & t_inc_us);
+		ovf = is_s ? t_ovf_s : t_ovf_d;
+		ine = is_s ? (t_rb_s | t_sb_s | t_ovf_s) : (t_rb_d | t_sb_d | t_ovf_d);
+		unf = is_s ? (t_tiny_s & (t_rb_s | t_sb_s)) : (t_tiny_d & (t_rb_d | t_sb_d));
+		den = is_s ? ((t_ys[30:23] == 8'd0) & (t_ys[22:0] != 23'd0)) :
+		      ((t_yd[62:52] == 11'd0) & (t_yd[51:0] != 52'd0));
 	end // always_comb
 endmodule // alpha_fp_round
 
@@ -148,7 +179,7 @@ endmodule // alpha_fp_round
  *   S0 unpack / specials / swap+align / product start | S1 add, product
  *   | S2 normalize | S3 round + pack.  cvttq has its own small datapath
  *   alongside (S1 shift, S2 increment, S3 negate). */
-module alpha_fpu(clk, reset, go, op, rm, a, b, y);
+module alpha_fpu(clk, reset, go, op, rm, ev6, dnz, a_in, b_in, y, fx, fx_unm);
 	input logic clk;
 	/* verilator lint_off UNUSED */
 	input logic reset;
@@ -156,12 +187,43 @@ module alpha_fpu(clk, reset, go, op, rm, a, b, y);
 	input logic go;
 	input logic [3:0] op;
 	input logic [1:0] rm;
-	input logic [63:0] a;
-	input logic [63:0] b;
+	/* ev6 : the 21264 rules (alpha_interp board mode, HRM A.11) - a
+	 * denormal operand reads as zero (dnz = FPCR[DNZ]) or traps INV
+	 * unmaskably (fx_unm), an underflowing / denormal result is a signed
+	 * zero, cvttq gives 0 for NaN / inf and wraps out of range.  ev6 = 0
+	 * leaves y as the plain IEEE (softfloat) result. */
+	input logic ev6;
+	input logic dnz;
+	input logic [63:0] a_in;
+	input logic [63:0] b_in;
 	output logic [63:0] y;
+	/* exceptions {IOV, INE, UNF, OVF, DZE, INV} as alpha_interp's exc
+	 * (FX_* >> 1), valid with y */
+	output logic [5:0] fx;
+	output logic fx_unm;
 
 	localparam QNAN_BIT = 64'h0008000000000000;
 	localparam DEF_NAN = 64'hfff8000000000000;
+
+	/* ---- S0 : 21264 operand check (alpha_interp ev6_fp_input) ---- */
+	logic [63:0] a;
+	logic [63:0] b;
+	logic t_uses_a;
+	logic t_uses_b;
+	logic t_a_den;
+	logic t_b_den;
+	logic t_unm;
+	always_comb
+	begin
+		/* cvtq* take an integer; cvtts / cvttq read only Fb */
+		t_uses_b = (op != FOP_CVTQT) & (op != FOP_CVTQS);
+		t_uses_a = t_uses_b & (op != FOP_CVTTS) & (op != FOP_CVTTQ);
+		t_a_den = (a_in[62:52] == 11'd0) & (a_in[51:0] != 52'd0);
+		t_b_den = (b_in[62:52] == 11'd0) & (b_in[51:0] != 52'd0);
+		a = (ev6 & dnz & t_uses_a & t_a_den) ? {a_in[63], 63'd0} : a_in;
+		b = (ev6 & dnz & t_uses_b & t_b_den) ? {b_in[63], 63'd0} : b_in;
+		t_unm = ev6 & !dnz & ((t_uses_a & t_a_den) | (t_uses_b & t_b_den));
+	end // always_comb
 
 	/* ---- S0 ---- */
 	logic t_is_s;
@@ -209,6 +271,11 @@ module alpha_fpu(clk, reset, go, op, rm, a, b, y);
 	logic t_q_left;
 	logic [6:0] t_q_sh;
 	logic [10:0] t_q_rsh;
+	logic t_a_snan;
+	logic t_b_snan;
+	logic t_inv;
+	logic t_q_naninf;
+	logic t_q_oor;
 
 	always_comb
 	begin
@@ -343,12 +410,28 @@ module alpha_fpu(clk, reset, go, op, rm, a, b, y);
 			t_spec_val[28:0] = 29'd0;
 		end
 
-		/* cvttq : |b| >= 2^63, inf, NaN all give 0x8000000000000000 */
+		/* cvttq : |b| >= 2^63, inf, NaN all give 0x8000000000000000.
+		 * 21264 : NaN / inf give 0 (INV); out of range (not -2^63
+		 * itself) wraps to the low 64 bits (IOV, INE) - the left shift
+		 * then runs to 64 (all shifted out) */
 		t_q_ovf = (t_eb >= 11'd1086);
+		t_q_naninf = (t_eb == 11'h7ff);
+		t_q_oor = t_q_ovf & (b != 64'hc3e0000000000000);
 		t_q_left = (t_eb >= 11'd1075);
 		t_q_rsh = 11'd1075 - t_eb_eff;
-		t_q_sh = t_q_left ? 7'(t_eb - 11'd1075) :
+		t_q_sh = t_q_left ? (((t_eb - 11'd1075) > 11'd64) ? 7'd64 : 7'(t_eb - 11'd1075)) :
 			 (t_q_rsh > 11'd64) ? 7'd64 : t_q_rsh[6:0];
+
+		/* INV (softfloat invalid) for the special cases : a signalling
+		 * NaN operand (quiet bit <51> clear; S operands are LDS maps, so
+		 * the single quiet bit is <51> too), inf - inf, 0 * inf */
+		t_a_snan = t_a_nan & !a[51];
+		t_b_snan = t_b_nan & !b[51];
+		t_inv = t_is_add ? (t_a_snan | t_b_snan | (t_a_inf & t_b_inf & (t_sa != t_sb_eff))) :
+			t_is_mul ? (t_a_snan | t_b_snan | (t_a_inf & t_b_zero) | (t_a_zero & t_b_inf)) :
+			t_is_cvtts ? t_b_snan :
+			t_is_cvttq ? t_q_naninf :
+			1'b0;
 	end // always_comb
 
 	logic r_s1_is_s;
@@ -368,6 +451,11 @@ module alpha_fpu(clk, reset, go, op, rm, a, b, y);
 	logic r_s1_q_ovf;
 	logic r_s1_q_left;
 	logic [6:0] r_s1_q_sh;
+	logic r_s1_ev6;
+	logic r_s1_unm;
+	logic r_s1_inv;
+	logic r_s1_q_naninf;
+	logic r_s1_q_oor;
 
 	always_ff @(posedge clk)
 	begin
@@ -390,6 +478,11 @@ module alpha_fpu(clk, reset, go, op, rm, a, b, y);
 			r_s1_q_ovf <= t_q_ovf;
 			r_s1_q_left <= t_q_left;
 			r_s1_q_sh <= t_q_sh;
+			r_s1_ev6 <= ev6;
+			r_s1_unm <= t_unm;
+			r_s1_inv <= t_inv;
+			r_s1_q_naninf <= t_q_naninf;
+			r_s1_q_oor <= t_q_oor;
 		end
 	end // always_ff
 
@@ -417,7 +510,7 @@ module alpha_fpu(clk, reset, go, op, rm, a, b, y);
 		end
 		if(r_s1_q_left)
 		begin
-			t_q_mag = {11'd0, t_q_sig} << r_s1_q_sh[3:0];
+			t_q_mag = {11'd0, t_q_sig} << r_s1_q_sh;
 			t_q_rb = 1'b0;
 			t_q_sb = 1'b0;
 		end
@@ -443,9 +536,19 @@ module alpha_fpu(clk, reset, go, op, rm, a, b, y);
 	logic [63:0] r_s2_q_mag;
 	logic r_s2_q_rb;
 	logic r_s2_q_sb;
+	logic r_s2_ev6;
+	logic r_s2_unm;
+	logic r_s2_inv;
+	logic r_s2_q_naninf;
+	logic r_s2_q_oor;
 
 	always_ff @(posedge clk)
 	begin
+		r_s2_ev6 <= r_s1_ev6;
+		r_s2_unm <= r_s1_unm;
+		r_s2_inv <= r_s1_inv;
+		r_s2_q_naninf <= r_s1_q_naninf;
+		r_s2_q_oor <= r_s1_q_oor;
 		r_s2_is_s <= r_s1_is_s;
 		r_s2_is_mul <= r_s1_is_mul;
 		r_s2_is_cvttq <= r_s1_is_cvttq;
@@ -501,9 +604,21 @@ module alpha_fpu(clk, reset, go, op, rm, a, b, y);
 	logic [13:0] r_s3_ne;
 	logic r_s3_q_ovf;
 	logic [63:0] r_s3_q_val;
+	logic r_s3_ev6;
+	logic r_s3_unm;
+	logic r_s3_inv;
+	logic r_s3_q_naninf;
+	logic r_s3_q_oor;
+	logic r_s3_q_ine;
 
 	always_ff @(posedge clk)
 	begin
+		r_s3_ev6 <= r_s2_ev6;
+		r_s3_unm <= r_s2_unm;
+		r_s3_inv <= r_s2_inv;
+		r_s3_q_naninf <= r_s2_q_naninf;
+		r_s3_q_oor <= r_s2_q_oor;
+		r_s3_q_ine <= r_s2_q_rb | r_s2_q_sb;
 		r_s3_is_s <= r_s2_is_s;
 		r_s3_is_cvttq <= r_s2_is_cvttq;
 		r_s3_rm <= r_s2_rm;
@@ -521,6 +636,12 @@ module alpha_fpu(clk, reset, go, op, rm, a, b, y);
 	logic [63:0] t_rnd;
 	logic [63:0] t_q_res;
 	logic [63:0] t_y;
+	logic t_r_ine;
+	logic t_r_ovf;
+	logic t_r_unf;
+	logic t_r_den;
+	logic t_flush;
+	logic [5:0] t_fx;
 
 	alpha_fp_round u_round (
 		.is_s(r_s3_is_s),
@@ -529,26 +650,46 @@ module alpha_fpu(clk, reset, go, op, rm, a, b, y);
 		.e_in(r_s3_ne),
 		.m_in(r_s3_nm),
 		.st_in(r_s3_nst),
-		.y(t_rnd)
+		.y(t_rnd),
+		.ine(t_r_ine),
+		.ovf(t_r_ovf),
+		.unf(t_r_unf),
+		.den(t_r_den)
 	);
 
 	always_comb
 	begin
-		t_q_res = r_s3_q_ovf ? 64'h8000000000000000 :
+		t_q_res = (r_s3_ev6 & r_s3_q_naninf) ? 64'd0 :
+			  (r_s3_q_ovf & !r_s3_ev6) ? 64'h8000000000000000 :
 			  r_s3_sign ? (64'd0 - r_s3_q_val) :
 			  r_s3_q_val;
+		/* 21264 : underflow (or an exact denormal) gives a signed zero */
+		t_flush = r_s3_ev6 & (t_r_unf | t_r_den);
 		t_y = r_s3_is_cvttq ? t_q_res :
 		      r_s3_spec ? r_s3_spec_val :
+		      t_flush ? {r_s3_sign, 63'd0} :
 		      t_rnd;
+		/* {IOV, INE, UNF, OVF, DZE, INV} */
+		t_fx = r_s3_is_cvttq ? (r_s3_q_naninf ? 6'b000001 :
+					r_s3_q_oor ? 6'b110000 :
+					{1'b0, r_s3_q_ine, 4'b0000}) :
+		       r_s3_spec ? {5'd0, r_s3_inv} :
+		       {1'b0, t_r_ine, t_r_unf | t_r_den, t_r_ovf, 2'b00};
 	end // always_comb
 
 	logic [63:0] r_y;
+	logic [5:0] r_fx;
+	logic r_fx_unm;
 	always_ff @(posedge clk)
 	begin
 		r_y <= t_y;
+		r_fx <= t_fx;
+		r_fx_unm <= r_s3_unm;
 	end // always_ff
 
 	assign y = r_y;
+	assign fx = r_fx;
+	assign fx_unm = r_fx_unm;
 endmodule // alpha_fpu
 
 /* iterative divide / square root, fixed latency FDIV_LAT (60) :
@@ -560,15 +701,21 @@ endmodule // alpha_fpu
  *   r_cnt 57      : normalize (+ denormalize with sticky)
  *   r_cnt 58      : round + pack -> r_y
  *   r_cnt LAST    : done */
-module alpha_fdiv(clk, reset, start, op, rm, a, b, y, busy, done);
+module alpha_fdiv(clk, reset, start, op, rm, ev6, dnz, a, b, y, fx, fx_unm, busy, done);
 	input logic clk;
 	input logic reset;
 	input logic start;
 	input logic [1:0] op;
 	input logic [1:0] rm;
+	/* the 21264 rules, as alpha_fpu (sampled with start) */
+	input logic ev6;
+	input logic dnz;
 	input logic [63:0] a;
 	input logic [63:0] b;
 	output logic [63:0] y;
+	/* {IOV, INE, UNF, OVF, DZE, INV}, valid with y */
+	output logic [5:0] fx;
+	output logic fx_unm;
 	output logic busy;
 	output logic done;
 
@@ -595,6 +742,11 @@ module alpha_fdiv(clk, reset, start, op, rm, a, b, y, busy, done);
 	logic r_nst;
 	logic [13:0] r_ne;
 	logic [63:0] r_y;
+	logic r_ev6;
+	logic r_unm;
+	logic r_inv;
+	logic r_dze;
+	logic [5:0] r_fx;
 
 	logic n_busy;
 	logic [6:0] n_cnt;
@@ -614,6 +766,11 @@ module alpha_fdiv(clk, reset, start, op, rm, a, b, y, busy, done);
 	logic n_nst;
 	logic [13:0] n_ne;
 	logic [63:0] n_y;
+	logic n_ev6;
+	logic n_unm;
+	logic n_inv;
+	logic n_dze;
+	logic [5:0] n_fx;
 
 	logic t_is_s;
 	logic t_is_sqrt;
@@ -649,6 +806,16 @@ module alpha_fdiv(clk, reset, start, op, rm, a, b, y, busy, done);
 	logic t_nst;
 	logic [13:0] t_ne;
 	logic [63:0] t_rnd;
+	logic t_r_ine;
+	logic t_r_ovf;
+	logic t_r_unf;
+	logic t_r_den;
+	logic t_inv;
+	logic t_dze;
+	logic t_flush;
+	logic t_a_den;
+	logic t_b_den;
+	logic t_uses_a;
 
 	alpha_fp_norm #(.W(66)) u_norm (
 		.is_s(r_op[0]),
@@ -666,12 +833,22 @@ module alpha_fdiv(clk, reset, start, op, rm, a, b, y, busy, done);
 		.e_in(r_ne),
 		.m_in(r_nm),
 		.st_in(r_nst),
-		.y(t_rnd)
+		.y(t_rnd),
+		.ine(t_r_ine),
+		.ovf(t_r_ovf),
+		.unf(t_r_unf),
+		.den(t_r_den)
 	);
 
 	always_comb
 	begin
 		n_busy = r_busy;
+		n_ev6 = r_ev6;
+		n_unm = r_unm;
+		n_inv = r_inv;
+		n_dze = r_dze;
+		n_fx = r_fx;
+		t_flush = 1'b0;
 		n_cnt = r_cnt;
 		n_op = r_op;
 		n_rm = r_rm;
@@ -768,6 +945,12 @@ module alpha_fdiv(clk, reset, start, op, rm, a, b, y, busy, done);
 		begin
 			t_spec_val[28:0] = 29'd0;
 		end
+		/* INV : a signalling NaN (quiet bit <51> clear), a negative
+		 * non-zero radicand, 0 / 0, inf / inf; DZE : finite non-zero / 0 */
+		t_inv = t_is_sqrt ? ((t_b_nan & !r_b[51]) | (!t_b_nan & t_sb & !t_b_zero)) :
+			((t_a_nan & !r_a[51]) | (t_b_nan & !r_b[51]) |
+			 (t_a_inf & t_b_inf) | (t_a_zero & t_b_zero));
+		t_dze = !t_is_sqrt & t_b_zero & !t_a_zero & !t_a_nan & !t_a_inf;
 
 		/* ---- recurrence step ---- */
 		/* divide : rem < 2*mb, q bit = rem >= mb */
@@ -788,6 +971,8 @@ module alpha_fdiv(clk, reset, start, op, rm, a, b, y, busy, done);
 			begin
 				n_spec = t_spec;
 				n_spec_val = t_spec_val;
+				n_inv = t_inv;
+				n_dze = t_dze;
 				n_q = 56'd0;
 				n_mb = t_mb;
 				if(t_is_sqrt)
@@ -826,18 +1011,31 @@ module alpha_fdiv(clk, reset, start, op, rm, a, b, y, busy, done);
 			end
 			else if(r_cnt == 7'(ITERS + 2))
 			begin
-				n_y = r_spec ? r_spec_val : t_rnd;
+				/* 21264 : underflow (or an exact denormal) gives a signed zero */
+				t_flush = r_ev6 & (t_r_unf | t_r_den);
+				n_y = r_spec ? r_spec_val :
+				      t_flush ? {r_sign, 63'd0} :
+				      t_rnd;
+				n_fx = r_spec ? {4'd0, r_dze, r_inv} :
+				       {1'b0, t_r_ine, t_r_unf | t_r_den, t_r_ovf, 2'b00};
 			end
 		end
 
+		/* 21264 operand check (alpha_interp ev6_fp_input) : sqrt reads
+		 * only Fb; a denormal reads as zero (dnz) or traps INV unmaskably */
+		t_a_den = (a[62:52] == 11'd0) & (a[51:0] != 52'd0);
+		t_b_den = (b[62:52] == 11'd0) & (b[51:0] != 52'd0);
+		t_uses_a = !op[1];
 		if(start)
 		begin
 			n_busy = 1'b1;
 			n_cnt = 7'd0;
 			n_op = op;
 			n_rm = rm;
-			n_a = a;
-			n_b = b;
+			n_a = (ev6 & dnz & t_uses_a & t_a_den) ? {a[63], 63'd0} : a;
+			n_b = (ev6 & dnz & t_b_den) ? {b[63], 63'd0} : b;
+			n_ev6 = ev6;
+			n_unm = ev6 & !dnz & ((t_uses_a & t_a_den) | t_b_den);
 		end
 	end // always_comb
 
@@ -873,9 +1071,16 @@ module alpha_fdiv(clk, reset, start, op, rm, a, b, y, busy, done);
 		r_nst <= n_nst;
 		r_ne <= n_ne;
 		r_y <= n_y;
+		r_ev6 <= n_ev6;
+		r_unm <= n_unm;
+		r_inv <= n_inv;
+		r_dze <= n_dze;
+		r_fx <= n_fx;
 	end // always_ff
 
 	assign y = r_y;
+	assign fx = r_fx;
+	assign fx_unm = r_unm;
 	assign done = r_busy & (r_cnt == 7'(LAST));
 	assign busy = r_busy & !done;
 endmodule // alpha_fdiv

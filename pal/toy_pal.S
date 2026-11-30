@@ -14,6 +14,7 @@
  *   OPCDEC                  : skip the faulting instruction
  */
 #include "pal_macros.h"
+	.arch	ev6
 
 	.text
 
@@ -85,6 +86,10 @@ itb_miss:
 	addq	$7, 1, $7
 	hw_stq_p 7, 0, 6
 	hw_ret	4
+
+	.org	PAL_ARITH
+arith:
+	br	$31, arith_body
 
 	.org	PAL_INTERRUPT
 interrupt:
@@ -169,6 +174,30 @@ fen_body:
 	lda	$5, -1($31)
 	hw_mtpr	5, EV6_PCTX | 0x10
 	hw_mfpr	4, EV6_EXC_ADDR
+	hw_ret	4
+
+arith_body:
+	/* count, record EXC_SUM, set the FPCR status bits of the exceptions
+	 * seen (SET_x <47:42> -> FPCR <57:52>; the 21264 leaves that to PAL)
+	 * and return past the instruction - its result is already written.
+	 * uses $f30 (pal/arith_test keeps out of it) */
+	ldah	$6, 1($31)
+	lda	$6, 0x7f00($6)
+	hw_ldq_p 7, 0x58, 6
+	addq	$7, 1, $7
+	hw_stq_p 7, 0x58, 6
+	hw_mfpr	5, EV6_EXC_SUM
+	hw_stq_p 5, 0x60, 6
+	srl	$5, 42, $7
+	and	$7, 0x3f, $7
+	sll	$7, 52, $7
+	mf_fpcr	$f30
+	ftoit	$f30, $5
+	bis	$5, $7, $5
+	itoft	$5, $f30
+	mt_fpcr	$f30
+	hw_mfpr	4, EV6_EXC_ADDR
+	lda	$4, 4($4)
 	hw_ret	4
 
 interrupt_body:

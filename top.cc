@@ -1325,7 +1325,11 @@ int main(int argc, char **argv) {
      * effect is entering PAL.  step the checker over it; the next
      * retired pc (the PAL vector) is compared as usual */
     if(enable_checker and globals::is_alpha and g_pal_en and tb->took_exc) {
-      if(tb->took_exc_cause == 12) {
+      if(tb->took_exc_cause == 21) {
+	/* ALPHA_ARITH : the FP instruction retired (the ISS stepped it and
+	 * took the trap then), the RTL enters PAL after it - nothing to step */
+      }
+      else if(tb->took_exc_cause == 12) {
 	/* FETCH_PAGE_FAULT = ITB miss : the RTL fetches speculatively and
 	 * looks the ITB up on every fetch, so it can miss where the ISS
 	 * hits in its Icache.  take the same trap in the checker */

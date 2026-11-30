@@ -254,6 +254,9 @@ typedef struct packed {
    logic [`LG_BPU_TBL_SZ-1:0]  bpu_idx;   
    logic 		       is_cheap_int;
    logic 		       is_fp;   /* a 21264 FP instruction (alpha_interp ev6_is_fp) */
+   /* FP trap qualifiers {/S, /I, /U-or-/V} = func<10:8> and Fc, for the
+    * arithmetic trap decision at retire */
+   logic [7:0]		       fpq;
 `ifdef ENABLE_CYCLE_ACCOUNTING
    logic [63:0] 	    fetch_cycle;
    logic [63:0]		    uuid;

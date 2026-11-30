@@ -929,6 +929,17 @@ static void ev6_fp_check(alpha_state_t *s, uint32_t func, uint32_t rc, uint32_t 
   throw ev6_trap_t{PAL_ARITH};
 }
 
+/* board mode : integer overflow (addl/v, addq/v, subl/v, subq/v, mull/v,
+ * mulq/v) takes the ARITH trap after Rc is written (ARM 4.4), as ES40-Emu
+ * reports it on the 21264 : EXC_SUM = IOV <6> | integer destination <7> |
+ * REG <12:8>, the rest cleared */
+static void ev6_int_overflow(alpha_state_t *s, uint32_t rc) {
+  if(s->board_mode) {
+    s->ipr[EV6_EXC_SUM] = 0x40 | 0x80 | (static_cast<uint64_t>(rc & 31) << 8);
+    throw ev6_trap_t{PAL_ARITH};
+  }
+}
+
 /* CVTTQ out of range : the low 64 bits of the integer (ARM 4.10) */
 static uint64_t cvttq_wrap(uint64_t b) {
   int32_t e = static_cast<int32_t>((b >> 52) & 0x7ff) - 1075;   /* value = mant * 2^e */
@@ -1263,18 +1274,25 @@ static void exec_body(alpha_state_t *s, alpha_t m, uint64_t pc, uint64_t &npc) {
       int64_t rav = s->gpr[m.o.ra];
       int64_t rbv = m.o.is_lit ? static_cast<int64_t>(m.ol.lit) : s->gpr[m.o.rb];
       int64_t rc = 0;
+      bool ovf = false;
       switch(m.o.func)
 	{
 	case 0x00: /* addl */
-	case 0x40: /* addl/v : overflow traps not modeled */
 	  rc = sext32(rav + rbv);
+	  break;
+	case 0x40: /* addl/v : overflow of the longword sum */
+	  rc = sext32(rav + rbv);
+	  ovf = ((~(rav ^ rbv) & (rav ^ rc)) >> 31) & 1;
 	  break;
 	case 0x02: /* s4addl */
 	  rc = sext32((rav << 2) + rbv);
 	  break;
 	case 0x09: /* subl */
+	  rc = sext32(rav - rbv);
+	  break;
 	case 0x49: /* subl/v */
 	  rc = sext32(rav - rbv);
+	  ovf = (((rav ^ rbv) & (rav ^ rc)) >> 31) & 1;
 	  break;
 	case 0x0b: /* s4subl */
 	  rc = sext32((rav << 2) - rbv);
@@ -1298,15 +1316,21 @@ static void exec_body(alpha_state_t *s, alpha_t m, uint64_t pc, uint64_t &npc) {
 	  rc = (static_cast<uint64_t>(rav) < static_cast<uint64_t>(rbv)) ? 1 : 0;
 	  break;
 	case 0x20: /* addq */
-	case 0x60: /* addq/v */
 	  rc = rav + rbv;
+	  break;
+	case 0x60: /* addq/v */
+	  rc = static_cast<int64_t>(static_cast<uint64_t>(rav) + static_cast<uint64_t>(rbv));
+	  ovf = ((~(rav ^ rbv) & (rav ^ rc)) >> 63) & 1;
 	  break;
 	case 0x22: /* s4addq */
 	  rc = (rav << 2) + rbv;
 	  break;
 	case 0x29: /* subq */
-	case 0x69: /* subq/v */
 	  rc = rav - rbv;
+	  break;
+	case 0x69: /* subq/v */
+	  rc = static_cast<int64_t>(static_cast<uint64_t>(rav) - static_cast<uint64_t>(rbv));
+	  ovf = (((rav ^ rbv) & (rav ^ rc)) >> 63) & 1;
 	  break;
 	case 0x2b: /* s4subq */
 	  rc = (rav << 2) - rbv;
@@ -1333,6 +1357,9 @@ static void exec_body(alpha_state_t *s, alpha_t m, uint64_t pc, uint64_t &npc) {
 	  goto report_unimplemented;
 	}
       s->gpr[m.o.rc] = rc;
+      if(ovf) {
+	ev6_int_overflow(s, m.o.rc);
+      }
       break;
     }
 
@@ -1511,13 +1538,27 @@ static void exec_body(alpha_state_t *s, alpha_t m, uint64_t pc, uint64_t &npc) {
       switch(m.o.func)
 	{
 	case 0x00: /* mull */
-	case 0x40: /* mull/v */
 	  s->gpr[m.o.rc] = sext32(rav * rbv);
 	  break;
+	case 0x40: { /* mull/v : the longword product does not fit 32 bits */
+	  int64_t p = static_cast<int64_t>(sext32(rav)) * static_cast<int64_t>(sext32(rbv));
+	  s->gpr[m.o.rc] = sext32(p);
+	  if(p != sext32(p)) {
+	    ev6_int_overflow(s, m.o.rc);
+	  }
+	  break;
+	}
 	case 0x20: /* mulq */
-	case 0x60: /* mulq/v */
 	  s->gpr[m.o.rc] = rav * rbv;
 	  break;
+	case 0x60: { /* mulq/v : the 128-bit signed product does not fit 64 bits */
+	  __int128 p = static_cast<__int128>(rav) * static_cast<__int128>(rbv);
+	  s->gpr[m.o.rc] = static_cast<int64_t>(p);
+	  if(p != static_cast<__int128>(static_cast<int64_t>(p))) {
+	    ev6_int_overflow(s, m.o.rc);
+	  }
+	  break;
+	}
 	case 0x30: /* umulh */
 	  s->gpr[m.o.rc] = static_cast<uint64_t>((static_cast<unsigned __int128>(static_cast<uint64_t>(rav)) *
 						  static_cast<unsigned __int128>(static_cast<uint64_t>(rbv))) >> 64);

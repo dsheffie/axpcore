@@ -86,6 +86,8 @@ typedef struct packed {
    logic [`LG_RET_STACK_ENTRIES-1:0] rsb_ptr;   
    /* FP exceptions {unmasked INV, IOV, INE, UNF, OVF, DZE, INV} (alpha_fp.sv fx) */
    logic [6:0]		       fx;
+   /* integer overflow of a /V operate (ARITH, EXC_SUM IOV | INT) */
+   logic		       iov;
 } complete_t;
 
 typedef struct packed {

@@ -489,6 +489,7 @@ module exec(clk,
    logic	       t_is_fp, t_start_fdiv, t_wr_fpcr;
    logic [6:0]	       t_alu_fx;
    wire [6:0]	       w_mul_fx;   /* mul / FP unit exceptions with t_mul_result */
+   wire 	       w_mul_iov;  /* mull/v, mulq/v overflow with t_mul_result */
    logic [63:0]	       r_fpcr;
    /* 21264 PAL substrate (PALCODE.md phase 2a) : the IPR file
     * (21264/EV67 HRM Table 5-1), indexed like alpha_iss's ipr[] - a
@@ -1580,6 +1581,14 @@ module exec(clk,
 
    wire [63:0] w_as64_sext = {{32{w_as64_[31]}}, w_as64_[31:0]};
    wire [63:0] w_as64 = mode64 ? w_as64_ : w_as64_sext;
+   /* addl/v subl/v addq/v subq/v (port 1) : signed overflow of the longword
+    * (bit 31) or quadword (bit 63) sum / difference */
+   wire        w_ovf_s31 = (t_sub ? (t_srcA[31] ^ w_opB[31]) : !(t_srcA[31] ^ w_opB[31])) & (t_srcA[31] ^ w_as64_[31]);
+   wire        w_ovf_s63 = (t_sub ? (t_srcA[63] ^ w_opB[63]) : !(t_srcA[63] ^ w_opB[63])) & (t_srcA[63] ^ w_as64_[63]);
+   wire        w_alu_iov = int_uop.ovf_trap &
+			   (((int_uop.op == ADDW) | (int_uop.op == SUBW)) ? w_ovf_s31 :
+			    ((int_uop.op == ADDU) | (int_uop.op == SUBU)) ? w_ovf_s63 :
+			    1'b0);
    
    wire [63:0] w_as64_2_sext = {{32{w_as64_2_[31]}}, w_as64_2_[31:0]};
    wire [63:0] w_as64_2 = mode64 ? w_as64_2_ : w_as64_2_sext;
@@ -2078,6 +2087,7 @@ module exec(clk,
       .is_high(int_uop.op == MULHU),
       .go(t_start_mul&r_start_int),
       .is_mulw(t_is_mulw),
+      .is_v(int_uop.ovf_trap),
       .is_fp(t_is_fp),
       .fp_op(int_uop.imm[3:0]),
       .fp_rm(w_fp_rm),
@@ -2091,6 +2101,7 @@ module exec(clk,
       .prf_ptr_in(int_uop.dst),
       .y(t_mul_result),
       .fx(w_mul_fx),
+      .iov(w_mul_iov),
       .complete(t_mul_complete),
       .rob_ptr_out(t_rob_ptr_out),
       .prf_ptr_val_out(),
@@ -4630,6 +4641,7 @@ always_ff@(negedge clk)
 	complete_bundle_2.rsb_ptr <= int_uop2.rsb_ptr;
 	complete_bundle_2.rsb_ptr_valid <= t_call2;
 	complete_bundle_2.fx <= 7'd0;
+	complete_bundle_2.iov <= 1'b0;
      end
    
    always_ff@(posedge clk)
@@ -4647,6 +4659,7 @@ always_ff@(negedge clk)
 	     complete_bundle_1.data <= t_mul_result;
 	     complete_bundle_1.rsb_ptr_valid <= 1'b0;
 	     complete_bundle_1.fx <= w_mul_fx;
+	     complete_bundle_1.iov <= w_mul_iov;
 	  end
 	else
 	  begin
@@ -4660,6 +4673,7 @@ always_ff@(negedge clk)
 	     complete_bundle_1.data <= t_result;
 	     complete_bundle_1.rsb_ptr_valid <= t_call;	     
 	     complete_bundle_1.fx <= t_alu_fx;
+	     complete_bundle_1.iov <= w_alu_iov;
 	  end
      end // always_ff@ (posedge clk)
 `else
@@ -4682,6 +4696,7 @@ always_ff@(negedge clk)
 	complete_bundle_2.rsb_ptr = int_uop2.rsb_ptr;
 	complete_bundle_2.rsb_ptr_valid = t_call2;	
 	complete_bundle_2.fx = 7'd0;
+	complete_bundle_2.iov = 1'b0;
      end
    
    always_comb
@@ -4698,7 +4713,8 @@ always_ff@(negedge clk)
 	     complete_bundle_1.take_br = 1'b0;
 	     complete_bundle_1.data = t_mul_result;
 	     complete_bundle_1.rsb_ptr_valid = 1'b0;
-	     complete_bundle_1.fx = w_mul_fx;	     	     	     
+	     complete_bundle_1.fx = w_mul_fx;
+	     complete_bundle_1.iov = w_mul_iov;	     	     	     
 	  end
 	else
 	  begin
@@ -4712,6 +4728,7 @@ always_ff@(negedge clk)
 	     complete_bundle_1.data = t_result;
 	     complete_bundle_1.rsb_ptr_valid = t_call;	     	     
 	     complete_bundle_1.fx = t_alu_fx;
+	     complete_bundle_1.iov = w_alu_iov;
 	  end
      end // always_ff@ (posedge clk)
 `endif // !`ifdef FLOP_EXEC_COMPLETE

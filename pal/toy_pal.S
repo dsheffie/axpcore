@@ -190,12 +190,16 @@ arith_body:
 	hw_stq_p 5, 0x60, 6
 	srl	$5, 42, $7
 	and	$7, 0x3f, $7
+	/* an integer /V trap reports no SET_x : leave FPCR alone - FP may be
+	 * disabled, and a FEN taken here would reuse these shadow registers */
+	beq	$7, arith_ret
 	sll	$7, 52, $7
 	mf_fpcr	$f30
 	ftoit	$f30, $5
 	bis	$5, $7, $5
 	itoft	$5, $f30
 	mt_fpcr	$f30
+arith_ret:
 	hw_mfpr	4, EV6_EXC_ADDR
 	lda	$4, 4($4)
 	hw_ret	4

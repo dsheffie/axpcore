@@ -257,6 +257,8 @@ typedef struct packed {
    /* FP trap qualifiers {/S, /I, /U-or-/V} = func<10:8> and Fc, for the
     * arithmetic trap decision at retire */
    logic [7:0]		       fpq;
+   /* addl/v addq/v subl/v subq/v mull/v mulq/v : integer overflow traps */
+   logic 		       ovf_trap;
 `ifdef ENABLE_CYCLE_ACCOUNTING
    logic [63:0] 	    fetch_cycle;
    logic [63:0]		    uuid;

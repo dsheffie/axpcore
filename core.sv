@@ -388,6 +388,7 @@ module core(clk,
    /* FP arithmetic traps (alpha_interp ev6_fp_check), decided at retire :
     * the exceptions each entry completed with, its qualifiers and Fc */
    logic [6:0] 				  r_rob_fx[N_ROB_ENTRIES-1:0];
+   logic [N_ROB_ENTRIES-1:0] 		  r_rob_iov;
    logic [7:0] 				  r_rob_fpq[N_ROB_ENTRIES-1:0];
    logic [63:0] 			  r_exc_fpsum;
    logic [63:0] 			  w_fpcr;
@@ -399,18 +400,22 @@ module core(clk,
 	if(t_alloc)
 	  begin
 	     r_rob_fx[r_rob_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= 7'd0;
+	     r_rob_iov[r_rob_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= 1'b0;
 	  end
 	if(t_alloc_two)
 	  begin
 	     r_rob_fx[r_rob_next_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= 7'd0;
+	     r_rob_iov[r_rob_next_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= 1'b0;
 	  end
 	if(t_complete_valid_1)
 	  begin
 	     r_rob_fx[t_complete_bundle_1.rob_ptr[`LG_ROB_ENTRIES-1:0]] <= t_complete_bundle_1.fx;
+	     r_rob_iov[t_complete_bundle_1.rob_ptr[`LG_ROB_ENTRIES-1:0]] <= t_complete_bundle_1.iov;
 	  end
 	if(t_complete_valid_2)
 	  begin
 	     r_rob_fx[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:0]] <= t_complete_bundle_2.fx;
+	     r_rob_iov[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:0]] <= t_complete_bundle_2.iov;
 	  end
 	if(t_take_arith)
 	  begin
@@ -444,6 +449,13 @@ module core(clk,
 	t_fresh = t_exc & ~w_fpcr[57:52];
 	t_arith_trap = w_pal_en & ((t_trap | t_fresh) != 6'd0);
 	t_arith_sum = {{16{t_fresh[5]}}, t_fresh, 29'd0, t_q[4:0], 1'b0, t_trap, t_q[7]};
+	/* integer /V overflow (alpha_interp ev6_int_overflow, as ES40-Emu) :
+	 * EXC_SUM = IOV <6> | integer destination <7> | REG = Rc */
+	if(r_rob_iov[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]])
+	  begin
+	     t_arith_trap = w_pal_en;
+	     t_arith_sum = {51'd0, t_q[4:0], 8'hc0};
+	  end
      end
    always_ff@(posedge clk)
      begin
@@ -2229,7 +2241,7 @@ module core(clk,
 	     r_rob[core_mem_rsp.rob_ptr].data <= core_mem_rsp.data;
 	     /* 21264 D-stream traps, in the l1d's priority : misaligned
 	      * (UNALIGN), DTB miss, access violation / fault-on (DFAULT).  the
-	      * fault VA rides in .data.  (mchk on a bad uncached load : later) */
+	      * fault VA rides in .data.  (no machine check, by design) */
 	     r_rob[core_mem_rsp.rob_ptr].faulted <= w_rsp_dfault;
 	     r_rob[core_mem_rsp.rob_ptr].cause <= core_mem_rsp.bad_addr ? ALPHA_UNALIGN :
 						 core_mem_rsp.dtb_miss ? ALPHA_DTBM : ALPHA_DFAULT;

@@ -174,6 +174,7 @@ module decode_alpha(
 	uop.is_cheap_int = 1'b0;
 	uop.is_fp = w_is_fp;
 	uop.fpq = {insn[15:13], insn[4:0]};
+	uop.ovf_trap = 1'b0;
 	uop.is_store = 1'b0;
 `ifdef ENABLE_CYCLE_ACCOUNTING
 	uop.fetch_cycle = fetch_cycle;
@@ -461,13 +462,15 @@ module decode_alpha(
 		   begin
 		      uop.op = CMPULE;
 		   end
-		 7'h40: /* addl/v : overflow traps not implemented */
+		 7'h40: /* addl/v */
 		   begin
 		      uop.op = ADDW;
+		      uop.ovf_trap = 1'b1;
 		   end
 		 7'h49: /* subl/v */
 		   begin
 		      uop.op = SUBW;
+		      uop.ovf_trap = 1'b1;
 		   end
 		 7'h4d: /* cmplt */
 		   begin
@@ -476,10 +479,12 @@ module decode_alpha(
 		 7'h60: /* addq/v */
 		   begin
 		      uop.op = ADDU;
+		      uop.ovf_trap = 1'b1;
 		   end
 		 7'h69: /* subq/v */
 		   begin
 		      uop.op = SUBU;
+		      uop.ovf_trap = 1'b1;
 		   end
 		 7'h6d: /* cmple */
 		   begin
@@ -789,10 +794,12 @@ module decode_alpha(
 		 7'h40: /* mull/v */
 		   begin
 		      uop.op = MULW;
+		      uop.ovf_trap = 1'b1;
 		   end
 		 7'h60: /* mulq/v */
 		   begin
 		      uop.op = MUL;
+		      uop.ovf_trap = 1'b1;
 		   end
 		 default:
 		   begin
@@ -1480,6 +1487,11 @@ module decode_alpha(
 	if(uop.is_mem)
 	  begin
 	     uop.imm[10:0] = {insn[31:26], insn[25:21]};
+	  end
+	/* the /V overflow check lives in the port-1 ALU and the multiplier */
+	if(uop.ovf_trap)
+	  begin
+	     uop.is_cheap_int = 1'b0;
 	  end
 	/* FEN (HRM 6.8.2) : the whole instruction becomes the trap */
 	if(w_is_fp && fen)

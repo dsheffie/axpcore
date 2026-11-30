@@ -357,8 +357,11 @@ PAL, PRESCHK clean, csmith 1-100 90 / 1 / 2 / 7).
 - gate : pal/intr_test (FEN taken once, FP result right; SIR[1] taken once
   at the instruction after the CALL_PAL, ISUM 0x8000; kernel AST, ISUM 0x8);
   mutation-checked (no interrupt, no FEN : both caught).
-- not yet : integer /V overflow (alpha_interp does not model it either);
-  MCHK (with uncached accesses, 2e S5); HW_INT_CLR sources.
+- MCHK : none - no RAS machine checks, by design.  one an OS uses for
+  probing would be needed, but none does on this path : ES40-Emu never
+  raises one, and Linux on Tsunami reads all-ones from an empty PCI slot
+  (its mcheck probe is under the never-defined NXM_MACHINE_CHECKS_ON_TSUNAMI);
+  re-check for VMS.  not yet : HW_INT_CLR sources.
 
 **status 2026-11-29 : step 2d, part 2 (FP arithmetic traps) done.**
 - alpha_fp.sv : alpha_fpu / alpha_fdiv report the exceptions (fx = {IOV,
@@ -393,6 +396,27 @@ PAL, PRESCHK clean, csmith 1-100 90 / 1 / 2 / 7).
   denormal input INV until DNZ, cvttq/svc IOV, cmptlt NaN INV) with exact
   EXC_SUMs under the checker; mutation-checked (no trap, no status trap,
   FPU not in 21264 mode, /S ignoring the disables).
+
+**status 2026-11-29 : step 2d, part 3 (integer /V overflow traps) done.**
+- alpha_interp (board mode) : addl/v addq/v subl/v subq/v mull/v mulq/v
+  write Rc, then on signed overflow take ARITH with EXC_SUM = IOV <6> |
+  integer destination <7> | REG = Rc and nothing else - the 21264 behaviour
+  as ES40-Emu reports it.  outside board mode they stay plain ops.
+- RTL : decode marks the /V forms (ovf_trap, never the cheap second pipe);
+  the port-1 ALU flags longword (bit 31) / quadword (bit 63) add / sub
+  overflow from the adder; the multiplier sign-extends mull operands from
+  bit 31 (the kept low 32 bits do not change) so its product is exact, and
+  flags mull/v (product <63:31> not uniform) and mulq/v (high half not the
+  sign of the low).  the flag rides the completion into the ROB and the
+  retire-time ARITH path of part 2 takes it with that EXC_SUM.
+- toy PAL : the ARITH handler only touches FPCR when the trap reports
+  SET_x bits; a FEN taken from inside the handler (FP still disabled after
+  an integer trap) clobbered its shadow registers and hung the run - ISS
+  and RTL alike, so no checker mismatch, just no end.
+- gate : pal/iov_test (each /V op at an overflowing and a non-overflowing
+  boundary pair, a literal operand) with exact Rc and EXC_SUM under the
+  checker; mutation-checked (no ALU flag, no multiplier flag, longword
+  checked at bit 63, mull/v checked as a quad).
 
 ### phase 3 - FPGA platform + Linux on silicon
 - SoC shell for the ES40 devices (as henry : PL device models where
@@ -474,11 +498,13 @@ alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/itb_test.c -o pal/itb_test
 alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/dtb_test.c -o pal/dtb_test
 alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/intr_test.c -o pal/intr_test
 alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/arith_test.c -o pal/arith_test
+alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/iov_test.c -o pal/iov_test
 ./rv64_core -f pal/phase1_pal --palcode pal/toy_pal
 ./rv64_core -f pal/itb_test --palcode pal/toy_pal
 ./rv64_core -f pal/dtb_test --palcode pal/toy_pal
 ./rv64_core -f pal/intr_test --palcode pal/toy_pal
 ./rv64_core -f pal/arith_test --palcode pal/toy_pal
+./rv64_core -f pal/iov_test --palcode pal/toy_pal
 ```
 
 

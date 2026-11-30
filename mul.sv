@@ -6,6 +6,7 @@ module mul(clk,
 	   is_high,
 	   go,
 	   is_mulw,
+	   is_v,
 	   is_fp,
 	   fp_op,
 	   fp_rm,
@@ -19,6 +20,7 @@ module mul(clk,
 	   prf_ptr_in,
 	   y,
 	   fx,
+	   iov,
 	   complete,
 	   rob_ptr_out,
 	   prf_ptr_val_out,
@@ -30,6 +32,8 @@ module mul(clk,
    input logic is_high;
    input logic go;
    input logic is_mulw;
+   /* mull/v, mulq/v : report signed overflow on iov */
+   input logic is_v;
    /* alpha floating point : an FPU op rides this pipe (same latency, same
     * writeback slot); the iterative divider answers FDIV_LAT cycles after
     * go_fdiv on the same output port (exec reserves that slot) */
@@ -52,6 +56,7 @@ module mul(clk,
    output logic [`M_WIDTH-1:0] 	     y;
    /* FP exceptions with y : {unmasked INV, IOV, INE, UNF, OVF, DZE, INV} */
    output logic [6:0] 		     fx;
+   output logic 		     iov;
    output logic 			  complete;
    output logic [`LG_ROB_ENTRIES-1:0] 	  rob_ptr_out;
    output logic 			  prf_ptr_val_out;
@@ -132,8 +137,17 @@ module mul(clk,
    logic [(`M_WIDTH*2)-1:0] 			   r_mul[`MUL_LAT:0];
 
 
-   wire [(`M_WIDTH*2)-1:0]			   w_sext_A = {{`M_WIDTH{src_A[`M_WIDTH-1]}}, src_A};
-   wire [(`M_WIDTH*2)-1:0] 			   w_sext_B = {{`M_WIDTH{src_B[`M_WIDTH-1]}}, src_B};
+   /* mulw (mull) only keeps the low 32 product bits, so its operands can
+    * be sign-extended from bit 31 : the 64-bit product is then exact and
+    * mull/v overflows when it does not fit 32 bits */
+   wire [`M_WIDTH-1:0] 				   w_mA = is_mulw ? {{32{src_A[31]}}, src_A[31:0]} : src_A;
+   wire [`M_WIDTH-1:0] 				   w_mB = is_mulw ? {{32{src_B[31]}}, src_B[31:0]} : src_B;
+   wire [(`M_WIDTH*2)-1:0]			   w_sext_A = {{`M_WIDTH{w_mA[`M_WIDTH-1]}}, w_mA};
+   wire [(`M_WIDTH*2)-1:0] 			   w_sext_B = {{`M_WIDTH{w_mB[`M_WIDTH-1]}}, w_mB};
+   logic [`MUL_LAT:0] 				   r_is_v;
+   assign iov = r_complete[`MUL_LAT] & !w_fdiv_done & r_is_v[`MUL_LAT] &
+		(r_is_mulw[`MUL_LAT] ? ((r_mul[`MUL_LAT][63:31] != 33'd0) & (r_mul[`MUL_LAT][63:31] != {33{1'b1}})) :
+		 (r_mul[`MUL_LAT][127:64] != {64{r_mul[`MUL_LAT][63]}}));
 
    wire [63:0]					   w_mulw = {{32{r_mul[`MUL_LAT][31]}}, r_mul[`MUL_LAT][31:0]};
 
@@ -183,6 +197,7 @@ module mul(clk,
 	     r_is_high <= 'd0;
 	     r_is_mulw <= 'd0;
 	     r_is_fp <= 'd0;
+	     r_is_v <= 'd0;
 	  end
 	else
 	  begin
@@ -197,6 +212,7 @@ module mul(clk,
 		       r_gpr_ptr[0] <= prf_ptr_in;
 		       r_is_mulw[0] <= is_mulw;
 		       r_is_fp[0] <= is_fp;
+		       r_is_v[0] <= is_v;
 		    end
 		  else
 		    begin
@@ -207,6 +223,7 @@ module mul(clk,
 		       r_gpr_ptr[i] <= r_gpr_ptr[i-1];
 		       r_is_mulw[i] <= r_is_mulw[i-1];
 		       r_is_fp[i] <= r_is_fp[i-1];
+		       r_is_v[i] <= r_is_v[i-1];
 		    end
 	       end
 	  end

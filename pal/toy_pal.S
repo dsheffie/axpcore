@@ -106,9 +106,10 @@ reset:
 	.org	0x0800
 dtbm_body:
 	/* DTB miss (HRM 5.3.8) : VA holds the address.  identity map 8 KB
-	 * pages, except two aliases for dtb_test :
+	 * pages, except three aliases :
 	 *   0x5xxxxxxx -> pa - 0x30000000, read / write in every mode
 	 *   0x6xxxxxxx -> pa - 0x40000000, no read or write enables (DFAULT)
+	 *   0x7xxxxxxx -> I/O space, pa (1 << 43) + (va - 0x70000000) (uc_test)
 	 * the PTE has PFN in [62:32], read enables [11:8], write [15:12] */
 	hw_mfpr	4, EV6_VA
 	srl	$4, 13, $5
@@ -123,10 +124,19 @@ dtbm_body:
 	br	$31, 2f
 1:	srl	$5, 28, $6
 	cmpeq	$6, 6, $6
-	beq	$6, 2f
+	beq	$6, 3f
 	ldah	$6, 0x4000($31)
 	subq	$5, $6, $5
 	bis	$31, $31, $7
+	br	$31, 2f
+3:	srl	$5, 28, $6
+	cmpeq	$6, 7, $6
+	beq	$6, 2f
+	ldah	$6, 0x7000($31)
+	subq	$5, $6, $5
+	lda	$6, 1($31)
+	sll	$6, 43, $6
+	bis	$5, $6, $5
 2:	srl	$5, 13, $5
 	sll	$5, 32, $5		/* PFN -> [62:32] */
 	bis	$5, $7, $5

@@ -195,18 +195,92 @@ LOAD(icnt);
 
 /* 21264 PAL substrate reset state for exec (--palcode) : the harness
  * plays the reset PAL, as alpha_iss's loader does */
-/* --palcode co-sim : nothing but RAM behind the checker */
-struct no_board_t : public board_t {
+
+/* --palcode I/O space (PA<43>) test device (PALCODE.md 2e S5) : 256 bytes
+ * of scratch at UC_DEV_BASE and a read-counter beat at +0x100 (each read
+ * returns the count, then bumps it, so a duplicated or speculative read
+ * shows).  the RTL (memory port, 16-byte beats) and the checker (board_t)
+ * each own a copy; at the end their access logs must agree beat for beat
+ * (address, load/store, stored bytes).  anything else in I/O space aborts */
+struct uc_dev_t : public board_t {
+  static const uint64_t BASE = 1UL << 43;
+  struct op_t {
+    uint64_t beat;
+    bool st;
+    uint8_t data[16];
+    uint16_t mask;
+  };
+  const char *who;
+  uint8_t scratch[256] = {0};
+  uint64_t count = 0;
+  std::vector<op_t> log;
+  explicit uc_dev_t(const char *w) : who(w) {}
+  uint64_t offset(uint64_t pa) const {
+    uint64_t off = pa - BASE;
+    if((pa < BASE) || (off >= 0x110)) {
+      std::cerr << who << " : I/O access pa " << std::hex << pa << std::dec << " outside the test device\n";
+      abort();
+    }
+    return off;
+  }
+  /* one 16-byte beat : data[] in, mask = byte enables (0 for a load) */
+  void beat(uint64_t pa16, bool st, uint8_t *data, uint16_t mask) {
+    uint64_t off = offset(pa16);
+    op_t op;
+    op.beat = pa16;
+    op.st = st;
+    op.mask = st ? mask : 0;
+    for(int b = 0; b < 16; b++) {
+      bool en = st && ((mask >> b) & 1);
+      op.data[b] = en ? data[b] : 0;
+      if(off == 0x100) {
+	if(!st) {
+	  data[b] = (b < 8) ? (count >> (8*b)) & 0xff : 0;
+	}
+      }
+      else if(en) {
+	scratch[off + b] = data[b];
+      }
+      else if(!st) {
+	data[b] = scratch[off + b];
+      }
+    }
+    if((off == 0x100) && !st) {
+      count++;
+    }
+    log.push_back(op);
+  }
   uint64_t io_read(uint64_t pa, int bytes) override {
-    std::cerr << "checker : I/O read pa " << std::hex << pa << std::dec << " (" << bytes << " bytes) - no board\n";
-    abort();
+    uint8_t d[16];
+    beat(pa & ~15UL, false, d, 0);
+    uint64_t v = 0;
+    memcpy(&v, d + (pa & 15), bytes);
+    return v;
   }
   void io_write(uint64_t pa, uint64_t v, int bytes) override {
-    std::cerr << "checker : I/O write pa " << std::hex << pa << " <- " << v << std::dec << " - no board\n";
-    abort();
+    uint8_t d[16] = {0};
+    memcpy(d + (pa & 15), &v, bytes);
+    beat(pa & ~15UL, true, d, ((1U << bytes) - 1) << (pa & 15));
   }
 };
-static no_board_t g_no_board;
+static uc_dev_t g_rtl_dev("rtl"), g_iss_dev("checker");
+
+static bool uc_logs_equal() {
+  const auto &a = g_iss_dev.log, &b = g_rtl_dev.log;
+  bool ok = (a.size() == b.size());
+  for(size_t i = 0; ok && (i < a.size()); i++) {
+    ok = (a[i].beat == b[i].beat) && (a[i].st == b[i].st) && (a[i].mask == b[i].mask) &&
+      (memcmp(a[i].data, b[i].data, 16) == 0);
+    if(!ok) {
+      std::cout << "I/O op " << i << " differs : checker " << std::hex << a[i].beat << (a[i].st ? " st " : " ld ")
+		<< a[i].mask << " rtl " << b[i].beat << (b[i].st ? " st " : " ld ") << b[i].mask << std::dec << "\n";
+    }
+  }
+  if(a.size() != b.size()) {
+    std::cout << "I/O op count : checker " << a.size() << " rtl " << b.size() << "\n";
+  }
+  return ok;
+}
 static bool g_pal_en = false;
 static uint64_t g_pal_base = 0;
 static uint64_t g_i_ctl = 0;
@@ -375,7 +449,10 @@ void wr_log(long long pc,
     atomic_queue.emplace_back(pc, addr, data);
     return;
   }
-  assert(not(store_queue.empty()));
+  if(store_queue.empty()) {
+    printf("RTL store with no checker store : pc %llx addr %llx data %llx rob %d\n", pc, addr, data, robptr);
+    exit(-1);
+  }
 
   auto &t = store_queue.front();
   if(globals::log) {
@@ -1015,12 +1092,13 @@ void catchUnixSignal(int n) {
 
 struct mem_req_t {
   bool is_store;
-  uint32_t addr;
+  bool uncached = false;
+  uint64_t addr;
   uint32_t tag;
   uint64_t reply_cycle;
   uint32_t data[4] = {0};
   uint16_t mask = 0xffff;   /* store byte enables (16 bytes) */
-  mem_req_t(bool is_store, uint32_t addr,
+  mem_req_t(bool is_store, uint64_t addr,
 	    uint32_t tag, uint64_t reply_cycle) :
     is_store(is_store), addr(addr), tag(tag),
     reply_cycle(reply_cycle) {}
@@ -1181,10 +1259,10 @@ int main(int argc, char **argv) {
       ssa->ipr[EV6_I_CTL] = EV6_I_CTL_SDE1;
       ssa->pal_loaded = true;
       /* the checker runs the real 21264 path (TBs, superpages, traps)
-       * over the 4 GB image; no devices behind it */
+       * over the 4 GB image; I/O space is the test device (uc_dev_t) */
       ssa->board_mode = true;
       ssa->ram_size = 1UL << 32;
-      ssa->board = &g_no_board;
+      ssa->board = &g_iss_dev;
       ssa->dtb_identity = false;
       /* the l1d answers a load to R31 (prefetch) before any fault check;
        * the 21264 "may" fault it (HRM 2.6) - keep the checker with the RTL */
@@ -1204,6 +1282,11 @@ int main(int argc, char **argv) {
     ssa->tohost_addr = globals::tohost_addr;
     ssa->fromhost_addr = globals::fromhost_addr;
     ssa->log_store = [](uint64_t pc, uint64_t addr, uint64_t data) {
+      /* an I/O space store (PA<43>, --palcode) never writes the L1D array,
+       * so the RTL does not wr_log it : the device logs check it instead */
+      if(g_pal_en && ((addr >> 43) & 1)) {
+	return;
+      }
       store_queue.emplace_back(pc, addr, data);
     };
   }
@@ -1830,6 +1913,15 @@ int main(int argc, char **argv) {
 		    (uint64_t)rc);
       memcpy(req.data, tb->mem_req_store_data, sizeof(int)*4);
       req.mask = tb->mem_req_mask;
+      req.uncached = tb->mem_req_uncached;
+      /* cacheability is PA<43> alone : fills / writebacks never go there,
+       * and an uncached op never goes anywhere else */
+      if(req.uncached != ((req.addr >> 43) & 1)) {
+	std::cerr << "memory port : addr " << std::hex << req.addr << std::dec
+		  << " uncached " << req.uncached << " opcode " << (int)tb->mem_req_opcode
+		  << " - cacheability is not PA<43>\n";
+	abort();
+      }
 
       //printf("got memory request for address %x of type %d, tag %d, will reply at cycle %lu, now %lu\n",
       //tb->mem_req_addr, tb->mem_req_opcode, tb->mem_req_tag,
@@ -1846,7 +1938,13 @@ int main(int argc, char **argv) {
       //printf("reply memory request for address %x tag %d\n",
       //req.addr, req.tag);
 
-      if(not(req.is_store)) {/*load word */
+      if(req.uncached) {
+	g_rtl_dev.beat(req.addr, req.is_store, reinterpret_cast<uint8_t*>(req.data), req.mask);
+	if(not(req.is_store)) {
+	  memcpy(tb->mem_rsp_load_data, req.data, 16);
+	}
+      }
+      else if(not(req.is_store)) {/*load word */
 	for(int i = 0; i < 4; i++) {
 	  uint64_t ea = (req.addr + 4*i) & ((1UL<<32)-1);
 	  tb->mem_rsp_load_data[i] = mem_r32(s,ea);
@@ -1926,6 +2024,14 @@ int main(int argc, char **argv) {
 	  printf("memdiff %lx : sim %lx rtl %lx\n", i*8, a[i], b[i]);
 	  shown++;
 	}
+      }
+    }
+    if(globals::is_alpha and not(g_rtl_dev.log.empty() and g_iss_dev.log.empty())) {
+      if(uc_logs_equal()) {
+	std::cout << "checker I/O equal rtl I/O (" << g_rtl_dev.log.size() << " ops)\n";
+      }
+      else {
+	mem_eq = 1;
       }
     }
     if(mem_eq == 0) {

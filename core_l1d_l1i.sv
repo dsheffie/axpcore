@@ -47,6 +47,7 @@ module
 		   mem_req_store_data,
 		   mem_req_opcode,
 		   mem_req_mask,
+		   mem_req_uncached,
 		   mem_rsp_valid,
 		   mem_req_gnt,
 		   mem_rsp_tag,
@@ -149,12 +150,15 @@ module
    
    /* mem port */
    output logic 			mem_req_valid;
-   output logic [`PA_WIDTH-1:0]		mem_req_addr;
+   output logic [`IO_PA_WIDTH-1:0]		mem_req_addr;
    output logic [`LG_L2_REQ_TAGS-1:0]	mem_req_tag;
    output logic [(1 << (`LG_L2_CL_LEN+3)) - 1:0] mem_req_store_data;
    output logic [4:0] 				 mem_req_opcode;
    /* byte enables of a store beat (16 bytes); all ones for line traffic */
    output logic [15:0] 				 mem_req_mask;
+   /* an uncached (I/O space, PA<43>) load/store, issued non-speculatively;
+    * never set on fills or writebacks */
+   output logic 				 mem_req_uncached;
    
    input logic 					 mem_rsp_valid;
    input logic					 mem_req_gnt;
@@ -485,21 +489,23 @@ module
 
 
    typedef struct packed {
-      logic [`PA_WIDTH-1:0] addr;
+      logic [`IO_PA_WIDTH-1:0] addr;
       logic [`LG_L2_REQ_TAGS-1:0] tag;
       logic [(1 << (`LG_L2_CL_LEN+3)) - 1:0] data;
       logic [4:0]			     opcode;
       logic [15:0]			     mask;
+      logic 				     uncached;
    } mem_fifo_t;
    
    
    
    wire 			w_mem_req_valid;
-   wire [`PA_WIDTH-1:0]		w_mem_req_addr;
+   wire [`IO_PA_WIDTH-1:0]		w_mem_req_addr;
    wire [`LG_L2_REQ_TAGS-1:0]	w_mem_req_tag;
    wire [(1 << (`LG_L2_CL_LEN+3)) - 1:0] w_mem_req_store_data;
    wire [4:0]				  w_mem_req_opcode;
    wire [15:0]				  w_mem_req_mask;
+   wire 				  w_mem_req_uncached;
 
 
 
@@ -544,6 +550,7 @@ module
 	t_mem_fifo.data = w_mem_req_store_data;
 	t_mem_fifo.opcode = w_mem_req_opcode;
 	t_mem_fifo.mask = w_mem_req_mask;
+	t_mem_fifo.uncached = w_mem_req_uncached;
 	
 	n_mem_tail_ptr = r_mem_tail_ptr;
 	n_mem_head_ptr = r_mem_head_ptr;
@@ -580,6 +587,7 @@ module
    assign mem_req_store_data = mem_fifo[w_mem_head_ptr].data;
    assign mem_req_opcode = mem_fifo[w_mem_head_ptr].opcode;
    assign mem_req_mask = mem_fifo[w_mem_head_ptr].mask;
+   assign mem_req_uncached = mem_fifo[w_mem_head_ptr].uncached;
    
    wire w_l2_empty;
    
@@ -597,7 +605,7 @@ module
    logic r_l1i_req, n_l1i_req;
    logic r_last_gnt, n_last_gnt;
    logic r_req, n_req;
-   logic [`PA_WIDTH-1:0] t_l2_req_addr;
+   logic [`IO_PA_WIDTH-1:0] t_l2_req_addr;
    logic [5:0] t_l2_req_opcode;
    logic t_l2_req_cacheable;
    logic [15:0] t_l2_req_mask;
@@ -611,7 +619,7 @@ module
    wire [5:0] w_l1d_mem_req_opcode;
    wire w_l1d_mem_req_cacheable;
    wire [15:0] w_l1d_mem_req_mask;
-   wire [`PA_WIDTH-1:0] w_l1d_mem_req_addr;
+   wire [`IO_PA_WIDTH-1:0] w_l1d_mem_req_addr;
    wire w_probe_req, w_probe_ack, w_probe_dirty;
    wire [`PA_WIDTH-1:0] w_probe_addr;
    wire [`L1D_N_COLOUR-1:0] w_probe_colour;
@@ -626,7 +634,7 @@ module
 	n_l1i_req = r_l1i_req || l1i_mem_req_valid;
 	n_l1d_req = r_l1d_req || l1d_mem_req_valid;
 	n_req = r_req;
-	t_l2_req_addr = (r_arb_state == GNT_L1I) ? l1i_mem_req_addr : w_l1d_mem_req_addr;
+	t_l2_req_addr = (r_arb_state == GNT_L1I) ? {{(`IO_PA_WIDTH-`PA_WIDTH){1'b0}}, l1i_mem_req_addr} : w_l1d_mem_req_addr;
 	t_l2_req_opcode = (r_arb_state == GNT_L1I) ? {1'b0, l1i_mem_req_opcode} : w_l1d_mem_req_opcode;
 	t_l2_req_cacheable = (r_arb_state == GNT_L1I) ? 1'b1 : w_l1d_mem_req_cacheable;
 	t_l2_req_mask = (r_arb_state == GNT_L1I) ? 16'hffff : w_l1d_mem_req_mask;
@@ -713,7 +721,7 @@ module
     * hand the answer back, and ignore the valid for a cycle after the answer
     * while the L2 drops it */
    wire w_l2_mem_req_valid;
-   wire [`PA_WIDTH-1:0] w_l2_mem_req_addr;
+   wire [`IO_PA_WIDTH-1:0] w_l2_mem_req_addr;
    wire [127:0] w_l2_mem_req_store_data;
    wire [4:0] w_l2_mem_req_opcode;
    wire [15:0] w_l2_mem_req_mask;
@@ -738,6 +746,7 @@ module
    assign w_mem_req_store_data = w_l2_mem_req_store_data;
    assign w_mem_req_opcode = w_l2_mem_req_opcode;
    assign w_mem_req_mask = w_l2_mem_req_mask;
+   assign w_mem_req_uncached = w_l2_mem_req_uncached;
    assign w_l2_empty = 1'b1;
 
    l2 l2cache (

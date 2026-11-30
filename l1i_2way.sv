@@ -884,7 +884,7 @@ endfunction
 		 begin
 		    t_qual_miss = 1'b1;
 		    n_state = INJECT_RELOAD;
-		    n_mem_req_addr = {32'd0, w_tlb_pc[`PA_WIDTH-1:`LG_L1D_CL_LEN], {`LG_L1D_CL_LEN{1'b0}}};
+		    n_mem_req_addr = {{(64-`PA_WIDTH){1'b0}}, w_tlb_pc[`PA_WIDTH-1:`LG_L1D_CL_LEN], {`LG_L1D_CL_LEN{1'b0}}};
 		    n_mem_req_valid = 1'b1;
 		    n_miss_pc = r_cache_pc;
 		    n_pc = r_pc;

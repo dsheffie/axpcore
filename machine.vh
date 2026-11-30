@@ -113,7 +113,14 @@
 
 `define M_WIDTH (1 << `LG_M_WIDTH)
 
+/* cached physical address width : what the L1I / L1D / L2 tags cover (DRAM;
+ * ES40-Emu runs 256 MB, the harness 4 GB).  a cached PA above it aliases into
+ * DRAM (real Tsunami : NXM, not modelled) */
 `define PA_WIDTH 32
+/* the 21264's full PA (HRM : 44 bits).  carried only where an uncached (I/O
+ * space, PA<43>) access needs it - DTB output, L1D request / store buffer, L2
+ * I/O high bits, the memory port - never in a tag */
+`define IO_PA_WIDTH 44
 
 `define LG_BTB_SZ 7
 
@@ -186,9 +193,8 @@ typedef enum logic [5:0] {
 } mem_op_t;
 
 /* Alpha cacheability is one fixed PA bit: PA<43> set = I/O space = uncached.
- * Never a range compare.  With PA_WIDTH <= 43 the bit does not exist and every
- * access is cached. */
-function automatic logic alpha_pa_cached(input logic [`PA_WIDTH-1:0] pa);
+ * Never a range compare. */
+function automatic logic alpha_pa_cached(input logic [`IO_PA_WIDTH-1:0] pa);
    logic [63:0] t_pa;
    t_pa = 64'(pa);
    return !t_pa[43];

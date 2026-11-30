@@ -157,7 +157,7 @@ module l1d(clk,
    input logic 	mem_req_ack;
    
    output logic mem_req_valid;
-   output logic [(`PA_WIDTH-1):0] mem_req_addr;
+   output logic [(`IO_PA_WIDTH-1):0] mem_req_addr;
    output logic [`L1D_N_COLOUR-1:0] mem_req_colour;   /* stage C2: the colour of the set this line lives at */
    output logic [L1D_CL_LEN_BITS-1:0] mem_req_store_data;
    output logic [5:0] 			  mem_req_opcode;
@@ -316,7 +316,7 @@ endfunction
     * come from r_cache_idx: the line's PA no longer depends on WHERE it is stored,
     * which is what lets stage C store lines at their VA index. */
    localparam IDX_IN_PG = TAG_LSB - IDX_START;
-   wire [`PA_WIDTH-1:0] 		  w_line_pa = {r_tag_out, r_cache_idx[IDX_IN_PG-1:0], {`LG_L1D_CL_LEN{1'b0}}};
+   wire [`IO_PA_WIDTH-1:0] 		  w_line_pa = {{(`IO_PA_WIDTH-`PA_WIDTH){1'b0}}, r_tag_out, r_cache_idx[IDX_IN_PG-1:0], {`LG_L1D_CL_LEN{1'b0}}};
    /* the in-page part of a set index; the bits above it are the set's colour */
    localparam [`LG_L1D_NUM_SETS-1:0] IDX_PG_MASK = (1 << IDX_IN_PG) - 1;
    localparam N_COLOUR = `L1D_N_COLOUR;
@@ -516,7 +516,7 @@ endfunction
    logic [15:0]	t_mem_req_mask, r_mem_req_mask, n_mem_req_mask;
    
    logic	r_mem_req_valid, n_mem_req_valid;
-   logic [(`PA_WIDTH-1):0] r_mem_req_addr, n_mem_req_addr;
+   logic [(`IO_PA_WIDTH-1):0] r_mem_req_addr, n_mem_req_addr;
    /* stage C2: the L1D set a request's line lives in travels WITH the request
     * (port 2 -> MQ -> r_req -> fill), instead of being re-derived from the PA.
     * C2a: always the PA index (cycle-identical); C2b: the VA index. */
@@ -530,7 +530,7 @@ endfunction
    logic [63:0] 	       n_cache_accesses, r_cache_accesses;
    logic [63:0] 	       n_cache_hits, r_cache_hits;
 
-   wire [`PA_WIDTH-1:0]      w_mapped_addr;
+   wire [`IO_PA_WIDTH-1:0]      w_mapped_addr;   /* full PA : PA<43> picks uncached */
    /* port-2 tag is the TRANSLATED physical tag (w_mapped_addr), not the VA tag
     * (r_cache_tag2).  Aligned with r_tag_out2/r_req2 (both clocked off the same
     * port-2 request). */
@@ -781,7 +781,7 @@ endfunction
    always_comb
      begin
 	t_remapped_req2 = r_req2;
-	t_remapped_req2.addr = {{(`M_WIDTH-`PA_WIDTH){1'b0}}, w_mapped_addr};
+	t_remapped_req2.addr = {{(`M_WIDTH-`IO_PA_WIDTH){1'b0}}, w_mapped_addr};
 `ifdef L1D_PA_INDEX
 	t_req2_idx = w_mapped_addr[IDX_STOP-1:IDX_START];   /* (old behaviour) the PA set */
 `else
@@ -806,7 +806,7 @@ endfunction
     * retirement and drain; a load compares against the slots its LSU entry saw as
     * older stores at issue (lsu_older_st), still holding the same store (epoch). */
    localparam N_LSU = 1 << `LG_MEM_SCHED_ENTRIES;
-   logic [`PA_WIDTH-1:0] r_sb_pa[N_LSU-1:0];
+   logic [`IO_PA_WIDTH-1:0] r_sb_pa[N_LSU-1:0];
    logic [`LG_L1D_NUM_SETS-1:0] r_sb_idx[N_LSU-1:0];   /* the store's L1D set (C2) */
    logic [15:0] 	 r_sb_mask[N_LSU-1:0];
    mem_op_t		 r_sb_op[N_LSU-1:0];
@@ -872,7 +872,8 @@ endfunction
 	  begin
 	     t_sb_older[j] = r_req2.lsu_older_st[j] & lsu_sb.live[j] & (lsu_sb.epoch[j] == r_req2.lsu_older_ep[j]);
 	     t_sb_match[j] = t_sb_older[j] &
-			     (r_sb_pa[j][`PA_WIDTH-1:`LG_L1D_CL_LEN] == w_mapped_addr[`PA_WIDTH-1:`LG_L1D_CL_LEN]) &
+			     /* the full PA : an I/O store must not match a DRAM load with the same low bits */
+			     (r_sb_pa[j][`IO_PA_WIDTH-1:`LG_L1D_CL_LEN] == w_mapped_addr[`IO_PA_WIDTH-1:`LG_L1D_CL_LEN]) &
 			     (|(r_sb_mask[j] & t_ld_mask2));
 	  end
 	/* the youngest overlapping older store: no other match is younger than it */
@@ -920,7 +921,7 @@ endfunction
 	if(r_req2.commit)
 	  begin
 	     t_mq_push_req = r_req2;
-	     t_mq_push_req.addr = {{(`M_WIDTH-`PA_WIDTH){1'b0}}, r_sb_pa[r_req2.lsu_idx]};
+	     t_mq_push_req.addr = {{(`M_WIDTH-`IO_PA_WIDTH){1'b0}}, r_sb_pa[r_req2.lsu_idx]};
 	     t_mq_push_idx = r_sb_idx[r_req2.lsu_idx];
 	     t_mq_push_req.op = r_sb_op[r_req2.lsu_idx];
 	     t_mq_push_req.data = r_sb_data[r_req2.lsu_idx];
@@ -1650,7 +1651,10 @@ endfunction
 		 (r_got_req & r_must_forward ? r_array_wr_data : r_array_out);
 	
 	t_w32 = (select_cl32(t_data, r_req.addr[WORD_STOP-1:WORD_START]));
-	t_hit_cache = r_valid_out && (r_tag_out == r_cache_tag) && r_got_req && 
+	/* an uncached op never hits : its tag compare can match a DRAM line with
+	 * the same PA<31:0> (tags hold only the cached width), and an I/O store
+	 * must not write that line (r9999 left this to the alias-evict arm) */
+	t_hit_cache = r_valid_out && (r_tag_out == r_cache_tag) && r_got_req && r_req.cached &&
 		      (r_state == ACTIVE || r_state == INJECT_RELOAD);
 	t_array_data = 'd0;
 	t_wr_array = 1'b0;
@@ -2190,7 +2194,7 @@ endfunction
 			      n_lock_cache = 1'b0;
 			      n_mem_req_cacheable = 1'b1;
 			      n_mem_req_mask = 16'hffff;
-			      n_mem_req_addr = {t_remapped_req2.addr[`PA_WIDTH-1:`LG_L1D_CL_LEN], {`LG_L1D_CL_LEN{1'b0}}};
+			      n_mem_req_addr = {{(`IO_PA_WIDTH-`PA_WIDTH){1'b0}}, t_remapped_req2.addr[`PA_WIDTH-1:`LG_L1D_CL_LEN], {`LG_L1D_CL_LEN{1'b0}}};
 			      n_mem_req_idx = t_req2_idx;
 			      n_mem_req_opcode = MEM_LW;
 			      n_mem_req_valid = 1'b1;
@@ -2287,7 +2291,7 @@ endfunction
 			 n_state = r_req.is_store ? INJECT_UNCACHE_STORE : INJECT_UNCACHE_LOAD;
 			 n_mem_req_valid = 1'b1;
 			 n_mem_req_opcode = r_req.is_store ? MEM_SW : MEM_LW;
-			 n_mem_req_addr = {r_req.addr[`PA_WIDTH-1:`LG_L1D_CL_LEN], {`LG_L1D_CL_LEN{1'b0}}};
+			 n_mem_req_addr = {r_req.addr[`IO_PA_WIDTH-1:`LG_L1D_CL_LEN], {`LG_L1D_CL_LEN{1'b0}}};   /* the uncached op : the full PA */
 			 n_mem_req_idx = r_req_idx;
 			 n_mem_req_store_data = t_array_data;
 			 t_got_miss = 1'b1;
@@ -2387,7 +2391,7 @@ endfunction
 			    else
 			      begin
 				 n_lock_cache = 1'b0;
-				 n_mem_req_addr = {r_req.addr[`PA_WIDTH-1:`LG_L1D_CL_LEN], {`LG_L1D_CL_LEN{1'b0}}};
+				 n_mem_req_addr = {{(`IO_PA_WIDTH-`PA_WIDTH){1'b0}}, r_req.addr[`PA_WIDTH-1:`LG_L1D_CL_LEN], {`LG_L1D_CL_LEN{1'b0}}};
 				 n_mem_req_idx = r_req_idx;
 				 n_mem_req_opcode = MEM_LW;				 
 				 n_state = INJECT_RELOAD;
@@ -2632,7 +2636,7 @@ endfunction
 		      begin
 			 t_mark_invalid = 1'b1;
 		      end
-		    n_mem_req_addr = {flush_cl_addr[`PA_WIDTH-1:`LG_L1D_CL_LEN],{`LG_L1D_CL_LEN{1'b0}}};
+		    n_mem_req_addr = {{(`IO_PA_WIDTH-`PA_WIDTH){1'b0}}, flush_cl_addr[`PA_WIDTH-1:`LG_L1D_CL_LEN],{`LG_L1D_CL_LEN{1'b0}}};
 		    n_mem_req_idx = flush_cl_addr[IDX_STOP-1:IDX_START];
 		    n_mem_req_opcode = MEM_INVL;
 		    n_mem_req_cacheable = 1'b1;

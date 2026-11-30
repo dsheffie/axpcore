@@ -39,7 +39,7 @@ module ev6_dxlate(clk,
    input logic write;
    input logic wrchk;
    input ev6_dtb_ctl_t dtb_ctl;
-   output logic [`PA_WIDTH-1:0] pa;
+   output logic [`IO_PA_WIDTH-1:0] pa;
    output logic miss;
    output logic acv;
    output logic fo_r;
@@ -135,7 +135,7 @@ module ev6_dxlate(clk,
 	  end
 	else
 	  begin
-	     pa <= t_pa[`PA_WIDTH-1:0];
+	     pa <= t_pa[`IO_PA_WIDTH-1:0];
 	     miss <= t_miss;
 	     acv <= t_acv;
 	     fo_r <= t_for;

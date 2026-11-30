@@ -75,7 +75,7 @@ module l2(clk,
 
    input logic 	l1_mem_req_valid;
    output logic l1_mem_req_ack;
-   input logic [`PA_WIDTH-1:0] l1_mem_req_addr;
+   input logic [`IO_PA_WIDTH-1:0] l1_mem_req_addr;   /* full PA : an uncached op needs PA<43:32> */
    input logic	      l1_mem_req_cacheable;
    input logic [15:0] l1_mem_req_mask;
    
@@ -94,7 +94,7 @@ module l2(clk,
    
    input logic 	mem_req_ack;
    output logic mem_req_valid;
-   output logic [`PA_WIDTH-1:0] mem_req_addr;
+   output logic [`IO_PA_WIDTH-1:0] mem_req_addr;
    output logic [127:0] mem_req_store_data;
    output logic [4:0] 	mem_req_opcode;
    output logic [15:0]	mem_req_mask;
@@ -195,6 +195,9 @@ module l2(clk,
    logic [TAG_BITS-1:0]	   n_tag, r_tag;
    logic [`PA_WIDTH-1:0]	   n_addr, r_addr;
    logic [`PA_WIDTH-1:0]	   n_saveaddr, r_saveaddr;
+   /* the request's PA above the cached width : non-zero only for an uncached
+    * (I/O space) op, and driven on the port only by that op (mem_req_uncached) */
+   logic [`IO_PA_WIDTH-1:`PA_WIDTH] n_io_hi, r_io_hi;
    
    logic [5:0] 		   n_opcode, r_opcode;
 
@@ -277,7 +280,7 @@ module l2(clk,
    
    
    assign flush_complete = r_flush_complete;
-   assign mem_req_addr = r_addr;
+   assign mem_req_addr = {mem_req_uncached ? r_io_hi : {(`IO_PA_WIDTH-`PA_WIDTH){1'b0}}, r_addr};
    assign mem_req_valid = r_mem_req;
    assign mem_req_opcode = r_mem_opcode;
    /* An uncached op issues only from UNCACHE_LOAD/UNCACHE_STORE (MEM_WB reuses
@@ -628,6 +631,7 @@ module l2(clk,
 	     r_req_colour <= 'd0;
 	     r_addr <= 'd0;
 	     r_saveaddr <= 'd0;
+	     r_io_hi <= 'd0;
 	     r_mem_req <= 1'b0;
 	     r_mem_opcode <= 5'd0;
 	     r_rsp_data <= 'd0;
@@ -668,6 +672,7 @@ module l2(clk,
 	     r_req_colour <= n_req_colour;
 	     r_addr <= n_addr;
 	     r_saveaddr <= n_saveaddr;
+	     r_io_hi <= n_io_hi;
 	     r_mem_req <= n_mem_req;
 	     r_mem_opcode <= n_mem_opcode;
 	     r_rsp_data <= n_rsp_data;
@@ -849,6 +854,7 @@ module l2(clk,
 	n_req_colour = r_req_colour;
 	n_addr = r_addr;
 	n_saveaddr = r_saveaddr;
+	n_io_hi = r_io_hi;
 	
 	n_req_ack = 1'b0;
 	n_snoop_ack = 1'b0;
@@ -916,6 +922,7 @@ module l2(clk,
 	       n_tag = l1_mem_req_addr[`PA_WIDTH-1:LG_L2_LINES+4];
 	       n_addr = {l1_mem_req_addr[`PA_WIDTH-1:4], 4'd0};
 	       n_saveaddr = {l1_mem_req_addr[`PA_WIDTH-1:4], 4'd0};
+	       n_io_hi = l1_mem_req_addr[`IO_PA_WIDTH-1:`PA_WIDTH];
 	       n_opcode = l1_mem_req_opcode;
 	       n_from_d = l1_mem_req_from_d;
 	       n_req_colour = l1_mem_req_colour;
@@ -957,6 +964,7 @@ module l2(clk,
 		    n_tag = snoop_req_addr[`PA_WIDTH-1:LG_L2_LINES+4];
 		    n_addr = {snoop_req_addr[`PA_WIDTH-1:4], 4'd0};
 		    n_saveaddr = {snoop_req_addr[`PA_WIDTH-1:4], 4'd0};
+		    n_io_hi = 'd0;
 		    n_opcode = MEM_SNOOP_INVL;
 		    n_snoop_ack = 1'b1;
 		    n_snp_wbinv = snoop_req_wbinv;

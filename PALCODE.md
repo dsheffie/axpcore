@@ -232,7 +232,7 @@ inclusion).  all behind an R9999_MEM knob until it passes.
   retire/restart hooks, PRESCHK inclusion checker
 - S3 flip the default, delete the old path
 - S4 colour-based restart, L1I-only IMB
-- S5 uncached at PA<43> (PA_WIDTH 32 -> 44, harness device stub)
+- S5 uncached at PA<43> (IO_PA_WIDTH 44 on the uncached path, tags stay PA_WIDTH 32; harness device stub) - done
 - then the DTB on r9999's dtlb attach point (l1d.sv ~2598)
 decisions (dsheffie 11-29) : LL/SC = 21264 exact (64-byte lock block,
 cleared on trap delivery except DTBM / ITB_MISS); the L2's I-fill probe
@@ -418,6 +418,49 @@ PAL, PRESCHK clean, csmith 1-100 90 / 1 / 2 / 7).
   checker; mutation-checked (no ALU flag, no multiplier flag, longword
   checked at bit 63, mull/v checked as a quad).
 
+**status 2026-11-29 : step 2e S5 (uncached I/O space) done.**
+- no new mechanism : the uncached path is r9999's, ported in S1 (an
+  uncached load waits for the ROB head - BLK_UNCACHEABLE at port 2 or
+  held at the MQ head; a store is its post-retire commit; the L2's
+  UNCACHE_LOAD / UNCACHE_STORE evict an aliasing line first).  the L1D
+  already took cacheability from alpha_pa_cached (PA<43>); with PA_WIDTH
+  32 that bit did not exist.
+- two widths (dsheffie 11-29 : DRAM is ~256 MB, so 44-bit tags buy
+  nothing) : PA_WIDTH 32 is the cached PA the L1I / L1D / L2 tags cover;
+  IO_PA_WIDTH 44 is carried only where an uncached op needs it (the DTB
+  output, the L1D request register and store-buffer PA, an I/O high-bits
+  register in the L2 driven on the port only by its uncached op, the
+  memory FIFO and port).  a cached PA above 4 GB aliases into DRAM (real
+  Tsunami : NXM, not modelled).
+- with tags only 32 bits wide an I/O address can match a DRAM line's tag.
+  two fixes : an uncached op never counts as an L1D hit (t_hit_cache &
+  r_req.cached - otherwise an I/O store wrote the DRAM line; new with
+  the narrow tags : with full-PA tags, as in r9999, a tag match is a
+  true alias and the alias-evict arm handles it), and the store-buffer match compares the full PA.  the L1D / L2
+  "uncached hits a resident line" alias-evict arms (r9999 : the same PA
+  cached and uncached) can never fire for a true alias on Alpha, and now
+  fire only on such low-bit matches : a correct writeback + invalidate.
+- core_l1d_l1i exports mem_req_uncached (through the memory FIFO), as
+  r9999 hands it to the SoC; the harness aborts unless it equals PA<43>
+  (fills and writebacks never go to I/O space).
+- harness (--palcode) : a test device at PA 1 << 43 (top.cc uc_dev_t) :
+  256 bytes of scratch and a read counter at +0x100.  the RTL (memory
+  port beats) and the checker (board_t) each own one, and their access
+  logs (beat, load / store, byte enables, data) must agree at the end.
+  I/O stores never write the L1D array, so (as in r9999) they are not in
+  the per-store wr_log queue; the logs check them.
+- no machine check (bus errors are not modelled); the r9999 mem_rsp_bad
+  plumbing stays, tied off, as the attach point if an OS ever needs one.
+- toy PAL maps VA 0x7xxxxxxx to the device through the DTB.
+- gate : pal/uc_test (quad / long / BWX word and byte, ldq_u / stq_u
+  read-modify-write, store then load back to back, byte merge, counter
+  read exactly once, counter loads under late-resolving unpredictable
+  branches, hw_ldq_p / hw_stq_p at the PA, a DRAM line sharing the
+  device's PA<31:0> kept and not forwarded to); mutation-checked (I/O
+  space cached; uncached loads not held for the ROB head; full-beat byte
+  enables on an uncached store; the t_hit_cache cacheability gate
+  removed : all caught).
+
 ### phase 3 - FPGA platform + Linux on silicon
 - SoC shell for the ES40 devices (as henry : PL device models where
   timing needs them, ARM-side otherwise), console over the ARM, disk
@@ -499,12 +542,14 @@ alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/dtb_test.c -o pal/dtb_test
 alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/intr_test.c -o pal/intr_test
 alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/arith_test.c -o pal/arith_test
 alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/iov_test.c -o pal/iov_test
+alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/uc_test.c -o pal/uc_test
 ./rv64_core -f pal/phase1_pal --palcode pal/toy_pal
 ./rv64_core -f pal/itb_test --palcode pal/toy_pal
 ./rv64_core -f pal/dtb_test --palcode pal/toy_pal
 ./rv64_core -f pal/intr_test --palcode pal/toy_pal
 ./rv64_core -f pal/arith_test --palcode pal/toy_pal
 ./rv64_core -f pal/iov_test --palcode pal/toy_pal
+./rv64_core -f pal/uc_test --palcode pal/toy_pal
 ```
 
 

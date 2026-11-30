@@ -17,6 +17,18 @@
 
 	.text
 
+	.org	PAL_UNALIGN
+unalign:
+	br	$31, unalign_body
+
+	.org	PAL_DTBM_SINGLE
+dtbm_single:
+	br	$31, dtbm_body
+
+	.org	PAL_DFAULT
+dfault:
+	br	$31, dfault_body
+
 	.org	PAL_OPCDEC
 opcdec:
 	/* EXC_ADDR = faulting pc | old palmode.  step past it and return
@@ -74,6 +86,71 @@ itb_miss:
 reset:
 	br	$31, reset		/* not exercised : the loader plays reset */
 
+	/* ---- handler bodies (free space below the CALL_PAL entries) ----
+	 * counters / records at phys 0x17f00 : +0 ITB misses, +8 IACV,
+	 * +0x10 DTB misses, +0x18 DFAULT, +0x20 UNALIGN, +0x28 last MM_STAT,
+	 * +0x30 last VA */
+	.org	0x0800
+dtbm_body:
+	/* DTB miss (HRM 5.3.8) : VA holds the address.  identity map 8 KB
+	 * pages, except two aliases for dtb_test :
+	 *   0x5xxxxxxx -> pa - 0x30000000, read / write in every mode
+	 *   0x6xxxxxxx -> pa - 0x40000000, no read or write enables (DFAULT)
+	 * the PTE has PFN in [62:32], read enables [11:8], write [15:12] */
+	hw_mfpr	4, EV6_VA
+	srl	$4, 13, $5
+	sll	$5, 13, $5		/* page va */
+	lda	$7, 0xff($31)
+	sll	$7, 8, $7		/* KRE..URE | KWE..UWE */
+	srl	$5, 28, $6
+	cmpeq	$6, 5, $6
+	beq	$6, 1f
+	ldah	$6, 0x3000($31)
+	subq	$5, $6, $5
+	br	$31, 2f
+1:	srl	$5, 28, $6
+	cmpeq	$6, 6, $6
+	beq	$6, 2f
+	ldah	$6, 0x4000($31)
+	subq	$5, $6, $5
+	bis	$31, $31, $7
+2:	srl	$5, 13, $5
+	sll	$5, 32, $5		/* PFN -> [62:32] */
+	bis	$5, $7, $5
+	hw_mtpr	4, EV6_DTB_TAG0
+	hw_mtpr	5, EV6_DTB_PTE0
+	ldah	$6, 1($31)
+	lda	$6, 0x7f00($6)
+	hw_ldq_p 7, 0x10, 6
+	addq	$7, 1, $7
+	hw_stq_p 7, 0x10, 6
+	hw_mfpr	4, EV6_EXC_ADDR
+	hw_ret	4			/* re-run the access */
+
+dfault_body:
+	/* access violation : count, record MM_STAT / VA, skip the access */
+	ldah	$6, 1($31)
+	lda	$6, 0x7f00($6)
+	hw_ldq_p 7, 0x18, 6
+	addq	$7, 1, $7
+	hw_stq_p 7, 0x18, 6
+	br	$31, record_skip
+
+unalign_body:
+	ldah	$6, 1($31)
+	lda	$6, 0x7f00($6)
+	hw_ldq_p 7, 0x20, 6
+	addq	$7, 1, $7
+	hw_stq_p 7, 0x20, 6
+record_skip:
+	hw_mfpr	5, EV6_MM_STAT
+	hw_stq_p 5, 0x28, 6
+	hw_mfpr	5, EV6_VA
+	hw_stq_p 5, 0x30, 6
+	hw_mfpr	4, EV6_EXC_ADDR
+	lda	$4, 4($4)
+	hw_ret	4
+
 	.org	PAL_CALLPAL_UNPRIV + (0x06 << 6)
 pal_imb:
 	/* imb : the Icache is not coherent with stores - flush it */
@@ -122,4 +199,19 @@ pal_iacvcnt:
 	ldah	$5, 1($31)
 	lda	$5, 0x7f00($5)
 	hw_ldq_p 0, 8, 5
+	hw_ret	23
+
+	.org	PAL_CALLPAL_UNPRIV + (0x17 << 6)
+pal_dtbinfo:
+	/* v0 <- the record at phys 0x17f00 + a0 (a0 = byte offset) */
+	ldah	$5, 1($31)
+	lda	$5, 0x7f00($5)
+	addq	$5, $16, $5
+	hw_ldq_p 0, 0, 5
+	hw_ret	23
+
+	.org	PAL_CALLPAL_UNPRIV + (0x18 << 6)
+pal_dtbia:
+	/* invalidate the whole DTB */
+	hw_mtpr	31, EV6_DTB_IA
 	hw_ret	23

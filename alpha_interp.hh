@@ -157,6 +157,9 @@ struct alpha_state_t {
   /* RTL co-sim interim (PALCODE.md 2c) : the RTL has an ITB but no DTB
    * yet, so data addresses stay untranslated (VA = PA) */
   bool dtb_identity;
+  /* board mode : the physical address the last store wrote (ev6_store), so
+   * the co-sim store log carries the PA the RTL's store buffer holds */
+  uint64_t last_store_pa;
   uint64_t ram_size;
   board_t *board;
   ev6_tb_t itb;

@@ -67,6 +67,11 @@
 .equ	EV6_IC_FLUSH,  0x13
 .equ	EV6_I_CTL,     0x11
 .equ	EV6_PCTX,      0x40	/* | field select : 1 ASN, 2 ASTER, 4 ASTRR, 8 PPCE, 0x10 FPE */
+.equ	EV6_DTB_TAG0,  0x20
+.equ	EV6_DTB_PTE0,  0x21
+.equ	EV6_DTB_IA,    0xa3
+.equ	EV6_MM_STAT,   0x27
+.equ	EV6_VA,        0xc2
 
 /* 21264 PAL entry offsets (HRM Table 6-8) - must match alpha_interp.hh */
 .equ	PAL_DTBM_DOUBLE_3,  0x0100

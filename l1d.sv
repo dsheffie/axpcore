@@ -1,4 +1,5 @@
 `include "machine.vh"
+`include "ev6.vh"
 `include "rob.vh"
 `include "alpha_fp.vh"
 
@@ -65,6 +66,7 @@ module l1d(clk,
 	   core_mem_st_done_valid,
 	   core_mem_st_done_idx,
 	   lsu_sb,
+	   dtb_ctl,
 	   restart_color,
 	   mem_color_busy,
 	   mem_quiet,
@@ -143,6 +145,8 @@ module l1d(clk,
    output logic core_mem_st_done_valid;
    output logic [`LG_MEM_SCHED_ENTRIES-1:0] core_mem_st_done_idx;
    input 	lsu_sb_t lsu_sb;
+   /* 21264 DTB controls and fill / invalidate ops, from exec */
+   input 	ev6_dtb_ctl_t dtb_ctl;
    /* restart color: a request / queued op / response of the other color belongs
     * to a flushed era (commits exempt) -- dropped instead of drained */
    input logic	restart_color;
@@ -394,7 +398,7 @@ endfunction
 
    /* DTB fault outputs, registered in lockstep with w_mapped_addr (see the DTB
     * PLACEHOLDER below): constant 0 until the 21264 DTB stage drives them */
-   logic       r_dtb_miss, r_dtb_acv, r_dtb_fo_r, r_dtb_fo_w;
+   wire        r_dtb_miss, r_dtb_acv, r_dtb_fo_r, r_dtb_fo_w;
 
       
    mem_req_t n_req, r_req, t_req;
@@ -1828,26 +1832,27 @@ endfunction
 
 
    
-   /* ---------------- DTB PLACEHOLDER ----------------
-    * IDENTITY translation (pa = va, always hits, never faults) with the r9999 dtlb's
-    * timing: it translates whatever is presented every cycle, NOT only an accepted
-    * request, and its outputs are REGISTERED, so they are read only in the cycle
-    * after an accept (r_got_req2), when they are that request's translation.  That
-    * keeps the port-2 accept decision (store-buffer compare, fill start, ...) off
-    * the CAM path.  The 21264 DTB stage replaces this block with two ev6_tb arrays
-    * (see ev6_ixlate.sv for the I-side analogue) driving r_dtb_pa and the four
-    * fault flops with the same one-cycle registered timing; the response chain
-    * below already orders them dtb_miss > acv > fo_r/fo_w. */
-   logic [`PA_WIDTH-1:0] r_dtb_pa;
-   assign w_mapped_addr = r_dtb_pa;
-   always_ff@(posedge clk)
-     begin
-	r_dtb_pa <= core_mem_req.addr[`PA_WIDTH-1:0];
-	r_dtb_miss <= 1'b0;
-	r_dtb_acv <= 1'b0;
-	r_dtb_fo_r <= 1'b0;
-	r_dtb_fo_w <= 1'b0;
-     end // always_ff
+   /* ---------------- 21264 DTB (ev6_dxlate.sv) ----------------
+    * translates whatever is presented every cycle (the r9999 dtlb's timing) and
+    * registers the result, which is read only in the cycle after an accept
+    * (r_got_req2) - keeping the port-2 accept decision off the CAM path.  a
+    * commit's address comes from the store buffer, not from here */
+   ev6_dxlate dxlate(
+		     .clk(clk),
+		     .reset(reset),
+		     .va(core_mem_req.addr),
+		     .phys(core_mem_req.dx_phys),
+		     .vpte(core_mem_req.dx_vpte),
+		     .alt(core_mem_req.dx_alt),
+		     .write(core_mem_req.is_store),
+		     .wrchk(core_mem_req.dx_wrchk),
+		     .dtb_ctl(dtb_ctl),
+		     .pa(w_mapped_addr),
+		     .miss(r_dtb_miss),
+		     .acv(r_dtb_acv),
+		     .fo_r(r_dtb_fo_r),
+		     .fo_w(r_dtb_fo_w)
+		     );
    
 
 
@@ -2090,12 +2095,13 @@ endfunction
 			 n_core_mem_rsp.acv = 1'b1;
 			 n_core_mem_rsp_valid = 1'b1;
 		      end
-		    else if(r_req2.is_store ? r_dtb_fo_w : r_dtb_fo_r)
+		    else if(r_dtb_fo_r | r_dtb_fo_w)
 		      begin
+			 /* a /w load can raise both (MM_STAT FOR | FOW) */
 			 n_core_mem_rsp.data = r_req2.addr;
 			 n_core_mem_rsp.dst_valid = 1'b0;
-			 n_core_mem_rsp.fo_w = r_req2.is_store;
-			 n_core_mem_rsp.fo_r = !r_req2.is_store;
+			 n_core_mem_rsp.fo_w = r_dtb_fo_w;
+			 n_core_mem_rsp.fo_r = r_dtb_fo_r;
 			 n_core_mem_rsp_valid = 1'b1;
 		      end
 		    else if(r_req2.is_store && r_req2.lsu_hold)

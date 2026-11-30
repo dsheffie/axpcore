@@ -303,6 +303,40 @@ tlb.sv stays (perfect_l1i still instantiates it); l1i_2way keeps its unused
 page-walk ports, tied off.  regression unchanged from S2 knob-on (directed,
 PAL, PRESCHK clean, csmith 1-100 90 / 1 / 2 / 7).
 
+**status 2026-11-29 : step 2c D side (DTB) + the D-stream traps done.**
+- ev6_dxlate.sv replaces the l1d's identity placeholder (same registered
+  timing) : physical hw_ld/st types and no-PAL runs bypass; mode = VPTE ?
+  kernel : /a ? DTB_ALTMODE : IER_CM; non-canonical VA or a superpage outside
+  kernel mode = ACV; M_CTL[SPE] superpages; DTB array 0 (DTB_TAG0 / PTE0 /
+  IS0 / ASN0, DTB_IA / IAP - array 1 is never looked up, as in alpha_interp);
+  miss, else ACV (read / write / write-check enables), else FOR / FOW.
+- mem_req_t carries dx_phys / dx_vpte / dx_alt / dx_wrchk from the hw_ld/st
+  type (decode imm[13:11]); every memory uop carries {opcode, Ra} in
+  imm[10:0], kept per ROB entry with the l1d's {fo_w, fo_r, acv}.
+- new causes ALPHA_UNALIGN / ALPHA_DTBM / ALPHA_DFAULT -> PAL UNALIGN 0x280,
+  DTBM_SINGLE 0x300 (a VPTE miss : DTBM_DOUBLE_3 / _4 by I_CTL[VA_48]), DFAULT
+  0x380.  entry writes VA, MM_STAT {opcode (hw_ld 3 / hw_st 7), FOW, FOR, ACV,
+  WR}, EXC_SUM REG = Ra (a double miss leaves VA / MM_STAT alone); VA_FORM
+  and IVA_FORM read back as alpha_interp computes them.  outside PAL these
+  faults still halt the co-sim.
+- checker : real DTB (dtb_identity off); loads to R31 are no-op prefetches in
+  both (the l1d answers them before any fault check; the 21264 "may" fault
+  them - a gap to revisit).  alpha_interp now logs a store after it succeeds
+  (a store that traps was logged twice) and, in board mode, with its PA.
+- toy PAL : DTB miss (identity + a read/write alias at 0x5xxxxxxx and a
+  no-access alias at 0x6xxxxxxx), DFAULT and UNALIGN (count, record, skip)
+  handlers in the 0x800 area; call_pal 0x97 (records) / 0x98 (DTB_IA).
+- gate : pal/dtb_test (alias read / write, DFAULT load and store with exact
+  MM_STAT 0x292 / 0x2d3 and VA, UNALIGN MM_STAT 0x280, DTB_IA refill) plus
+  phase1_pal / itb_test, all with real data translation; mutation-checked
+  (pa = va, no ACV : both caught).
+- open (found 11-29, pre-existing) : the ES40 Linux lockstep (run_auto,
+  tests.img) now diverges at ~3.26G records, at the PAL INTERRUPT vector,
+  right after the golden takes a TB-miss excursion the ISS does not; the
+  e464717 ISS (which passed 43/43 earlier the same day) fails identically,
+  so it is golden wall-clock timing, not an ISS change.  excursions perturb
+  the PALshadow registers - the skip needs to be made exact or avoided.
+
 ### phase 3 - FPGA platform + Linux on silicon
 - SoC shell for the ES40 devices (as henry : PL device models where
   timing needs them, ARM-side otherwise), console over the ARM, disk
@@ -380,8 +414,10 @@ alpha-linux-gnu-gcc-10 $AF -DPAL_MODE=1 alpha_start.S pal/phase1_test.c -o pal/p
 ./alpha_iss -f pal/phase1_pal -p pal/toy_pal
 # RTL with the checker (phase 2) :
 alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/itb_test.c -o pal/itb_test
+alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/dtb_test.c -o pal/dtb_test
 ./rv64_core -f pal/phase1_pal --palcode pal/toy_pal
 ./rv64_core -f pal/itb_test --palcode pal/toy_pal
+./rv64_core -f pal/dtb_test --palcode pal/toy_pal
 ```
 
 

@@ -70,6 +70,7 @@ module core(clk,
 	    priv,
 	    clear_tlb,
 	    itb_ctl,
+	    dtb_ctl,
 	    paging_active,
 	    page_table_root,
 	    pmu_sel,
@@ -183,6 +184,7 @@ module core(clk,
    output logic [1:0] priv;
    output	      clear_tlb;
    output ev6_itb_ctl_t itb_ctl;   /* exec -> l1i_2way ev6_ixlate */
+   output ev6_dtb_ctl_t dtb_ctl;   /* exec -> l1d ev6_dxlate */
    output logic	      paging_active;
    output logic [63:0] page_table_root;
    /* HW_TOPDOWN counter select / value (registered; see the counter bank) */
@@ -372,6 +374,27 @@ module core(clk,
    wire [1:0] 				  w_exec_color_pending;
    /* the color the next restart flips TO must have nothing left in flight */
    wire 				  w_next_color_busy = !mem_quiet | (w_exec_color_pending != 2'd0);
+   /* 21264 D-stream trap info per ROB entry : decode's mem info (opcode, Ra,
+    * hw type) at allocation, the l1d's {fo_w, fo_r, acv} at the answer;
+    * latched for exec at ARCH_FAULT (the head moves on before WRITE_CSRS) */
+   logic [15:0] 			  r_rob_mminfo[N_ROB_ENTRIES-1:0];
+   logic [2:0] 				  r_rob_mmbits[N_ROB_ENTRIES-1:0];
+   logic [15:0] 			  r_exc_mminfo;
+   logic [2:0] 				  r_exc_mmbits;
+   wire 				  w_rsp_dfault = core_mem_rsp.bad_addr | core_mem_rsp.dtb_miss |
+							 core_mem_rsp.acv | core_mem_rsp.fo_r | core_mem_rsp.fo_w;
+   always_ff@(posedge clk)
+     begin
+	if(core_mem_rsp_valid)
+	  begin
+	     r_rob_mmbits[core_mem_rsp.rob_ptr] <= {core_mem_rsp.fo_w, core_mem_rsp.fo_r, core_mem_rsp.acv};
+	  end
+	if((r_state == ACTIVE) && t_can_retire_rob_head && t_rob_head.faulted && t_arch_fault)
+	  begin
+	     r_exc_mminfo <= r_rob_mminfo[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]];
+	     r_exc_mmbits <= r_rob_mmbits[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]];
+	  end
+     end // always_ff@ (posedge clk)
    /* trap delivery (exception entry), except an ITB miss (HRM D.23) */
    assign clr_link_reg = r_update_csr_exc & (r_cause != FETCH_PAGE_FAULT);
    logic [N_ROB_ENTRIES-1:0] 		  t_clr_mask;
@@ -1424,6 +1447,10 @@ module core(clk,
 		   begin
 		      n_tval = w_rob_head_addr;
 		   end
+		 ALPHA_UNALIGN, ALPHA_DTBM, ALPHA_DFAULT:
+		   begin
+		      n_tval = w_rob_head_addr;   /* the fault VA -> VA / VA_FORM */
+		   end
 		 STORE_PAGE_FAULT:
 		   begin
 		      n_tval = w_rob_head_addr;		      
@@ -1447,7 +1474,10 @@ module core(clk,
 	       t_bump_rob_head = 1'b1;
 	       if(w_pal_en && ((t_rob_head.cause == ILLEGAL_INSTRUCTION) ||
 			       (t_rob_head.cause == FETCH_PAGE_FAULT) ||
-			       (t_rob_head.cause == FAULT_FETCH)))
+			       (t_rob_head.cause == FAULT_FETCH) ||
+			       (t_rob_head.cause == ALPHA_UNALIGN) ||
+			       (t_rob_head.cause == ALPHA_DTBM) ||
+			       (t_rob_head.cause == ALPHA_DFAULT)))
 		 begin
 		    /* a PAL image is loaded : the architected OPCDEC /
 		     * ITB_MISS / IACV faults (exec forms PAL_BASE + vector
@@ -1866,10 +1896,12 @@ module core(clk,
 	     if(t_alloc)
 	       begin
 		  r_rob_is_mem[r_rob_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= t_uop.is_mem;
+		  r_rob_mminfo[r_rob_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= t_uop.imm;
 	       end
 	     if(t_alloc_two)
 	       begin
 		  r_rob_is_mem[r_rob_next_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= t_uop2.is_mem;
+		  r_rob_mminfo[r_rob_next_tail_ptr[`LG_ROB_ENTRIES-1:0]] <= t_uop2.imm;
 	       end
 	  end
      end // always_ff@ (posedge clk)
@@ -2085,13 +2117,13 @@ module core(clk,
 	     //$display("mem write %x to rob ptr %d", core_mem_rsp.data, core_mem_rsp.rob_ptr);
 
 	     r_rob[core_mem_rsp.rob_ptr].data <= core_mem_rsp.data;
-	     /* misaligned -> MISALIGNED_LOAD (the ROB has no store bit; the
-	      * co-sim halts either way until UNALIGN).  dtb_miss / acv / fo_r /
-	      * fo_w / mchk are constant 0 until the DTB stage : they will map to
-	      * DTBM_SINGLE / DFAULT / MCHK here */
-	     r_rob[core_mem_rsp.rob_ptr].faulted <= core_mem_rsp.bad_addr;
-	     r_rob[core_mem_rsp.rob_ptr].cause <= MISALIGNED_LOAD;
-	     r_rob[core_mem_rsp.rob_ptr].has_cause <= core_mem_rsp.bad_addr;
+	     /* 21264 D-stream traps, in the l1d's priority : misaligned
+	      * (UNALIGN), DTB miss, access violation / fault-on (DFAULT).  the
+	      * fault VA rides in .data.  (mchk on a bad uncached load : later) */
+	     r_rob[core_mem_rsp.rob_ptr].faulted <= w_rsp_dfault;
+	     r_rob[core_mem_rsp.rob_ptr].cause <= core_mem_rsp.bad_addr ? ALPHA_UNALIGN :
+						 core_mem_rsp.dtb_miss ? ALPHA_DTBM : ALPHA_DFAULT;
+	     r_rob[core_mem_rsp.rob_ptr].has_cause <= w_rsp_dfault;
 	     r_rob[core_mem_rsp.rob_ptr].mark_page_dirty <= 1'b0;
 `ifdef ENABLE_CYCLE_ACCOUNTING
 	     r_rob[core_mem_rsp.rob_ptr].complete_cycle <= r_cycle;
@@ -2519,6 +2551,9 @@ module core(clk,
 	   .hw_ok(w_hw_ok),
 	   .cm_kernel(w_cm_kernel),
 	   .itb_ctl(itb_ctl),
+	   .dtb_ctl(dtb_ctl),
+	   .exc_mminfo(r_exc_mminfo),
+	   .exc_mmbits(r_exc_mmbits),
 	   .page_table_root(page_table_root),
 	   .update_csr_exc(r_update_csr_exc),
 	   .cause(r_cause),

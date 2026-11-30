@@ -20,7 +20,12 @@ typedef enum logic [4:0] {
    FETCH_PAGE_FAULT = 'd12,
    LOAD_PAGE_FAULT = 'd13,
 /* note - 14 is reserved */			  
-   STORE_PAGE_FAULT = 'd15			  
+   STORE_PAGE_FAULT = 'd15,
+   /* 21264 D-stream traps (PALCODE.md 2c) : the l1d's bad_addr / dtb_miss /
+    * acv-fo responses.  a VPTE (hw_ld 010) miss is the double miss */
+   ALPHA_UNALIGN = 'd16,
+   ALPHA_DTBM = 'd17,
+   ALPHA_DFAULT = 'd18
 } cause_t;
 
 
@@ -130,6 +135,13 @@ typedef struct packed {
    logic	is_atomic;   /* ldx_l / stx_c: admitted only with the l1d MQ empty */
    mem_op_t op;
    logic 	bad_addr;    /* misaligned (exec's alignment check) */
+   /* 21264 translation flavour (ev6_dxlate) : hw_ld/st physical types skip
+    * translation; VPTE (hw_ld 010) translates in kernel mode and double-misses;
+    * /a takes DTB_ALTMODE; /w also checks write permission */
+   logic 	dx_phys;
+   logic 	dx_vpte;
+   logic 	dx_alt;
+   logic 	dx_wrchk;
    /* exec-side cacheability hint: 1 unless exec already knows the op is uncached.
     * The l1d ANDs in the translated PA's alpha_pa_cached (PA<43>); the hint only
     * matters for the admission-time ROB-head gate of non-lsu_hold ops */

@@ -1181,12 +1181,14 @@ int main(int argc, char **argv) {
       ssa->ipr[EV6_I_CTL] = EV6_I_CTL_SDE1;
       ssa->pal_loaded = true;
       /* the checker runs the real 21264 path (TBs, superpages, traps)
-       * over the 4 GB image; no devices behind it.  the RTL has no DTB
-       * yet (PALCODE.md 2c), so neither does the checker */
+       * over the 4 GB image; no devices behind it */
       ssa->board_mode = true;
       ssa->ram_size = 1UL << 32;
       ssa->board = &g_no_board;
-      ssa->dtb_identity = true;
+      ssa->dtb_identity = false;
+      /* the l1d answers a load to R31 (prefetch) before any fault check;
+       * the 21264 "may" fault it (HRM 2.6) - keep the checker with the RTL */
+      ssa->prefetch_nop = true;
       for(ev6_tb_t *tb : {&ssa->itb, &ssa->dtb[0], &ssa->dtb[1]}) {
 	tb->N = ev6_tb_t::N_HW;
       }

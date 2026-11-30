@@ -18,4 +18,20 @@ typedef struct packed {
    logic [63:0] op_data;
 } ev6_itb_ctl_t;
 
+/* D-stream translation : exec -> l1d (ev6_dxlate).  mode bits change only in
+ * serializing hw_mtpr (followed by a restart); op is the DTB0 IPR write
+ * (DTB_TAG0 / PTE0 / IS0 and DTB_IAP / IA) as an ev6_tb op, registered.
+ * array 1 (DTB_TAG1 / PTE1 / IS1) is never looked up, as in alpha_interp */
+typedef struct packed {
+   logic       en;        /* a PAL image is loaded : translate (else VA = PA) */
+   logic [1:0] cm;        /* IER_CM[4:3] */
+   logic [1:0] altmode;   /* DTB_ALTMODE[1:0] : hw_ld/st /a */
+   logic [2:0] spe;       /* M_CTL[3:1] superpage enables */
+   logic       va48;      /* VA_CTL[1] */
+   logic [7:0] asn;       /* DTB_ASN0[63:56] */
+   logic       op_valid;
+   logic [2:0] op;
+   logic [63:0] op_data;
+} ev6_dtb_ctl_t;
+
 `endif

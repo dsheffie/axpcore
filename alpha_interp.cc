@@ -759,7 +759,8 @@ void ev6_store(alpha_state_t *s, uint64_t va, uint64_t v, int bytes) {
   if(va & (bytes - 1)) {
     ev6_dfault(s, va, DX_WRITE, 0, PAL_UNALIGN);
   }
-  ev6_phys_write(s, ev6_dxlate(s, va, DX_WRITE), v, bytes);
+  s->last_store_pa = ev6_dxlate(s, va, DX_WRITE) & EV6_PA_MASK;
+  ev6_phys_write(s, s->last_store_pa, v, bytes);
 }
 
 /* load to R31 / F31 : a prefetch.  translates and may fault (HRM 2.6 :
@@ -1207,23 +1208,26 @@ static void exec_body(alpha_state_t *s, alpha_t m, uint64_t pc, uint64_t &npc) {
       }
       s->gpr[m.m.ra] = s->load16(s->gpr[m.m.rb] + sext16(m.m.disp));
       break;
+    /* stores log for the co-sim checker AFTER the access : in board mode an
+     * access that traps (DTB miss, ...) throws out of store*() and must not be
+     * logged - it is logged when it re-executes after the PAL handler */
     case 0x0d: /* stw (BWX) */
-      if(s->log_store) {
-	s->log_store(pc, s->gpr[m.m.rb] + sext16(m.m.disp), s->gpr[m.m.ra]);
-      }
       s->store16(s->gpr[m.m.rb] + sext16(m.m.disp), s->gpr[m.m.ra]);
+      if(s->log_store) {
+	s->log_store(pc, s->board_mode ? s->last_store_pa : (s->gpr[m.m.rb] + sext16(m.m.disp)), s->gpr[m.m.ra]);
+      }
       break;
     case 0x0e: /* stb (BWX) */
-      if(s->log_store) {
-	s->log_store(pc, s->gpr[m.m.rb] + sext16(m.m.disp), s->gpr[m.m.ra]);
-      }
       s->store8(s->gpr[m.m.rb] + sext16(m.m.disp), s->gpr[m.m.ra]);
+      if(s->log_store) {
+	s->log_store(pc, s->board_mode ? s->last_store_pa : (s->gpr[m.m.rb] + sext16(m.m.disp)), s->gpr[m.m.ra]);
+      }
       break;
     case 0x0f: /* stq_u */
-      if(s->log_store) {
-	s->log_store(pc, (s->gpr[m.m.rb] + sext16(m.m.disp)) & ~7UL, s->gpr[m.m.ra]);
-      }
       s->store64((s->gpr[m.m.rb] + sext16(m.m.disp)) & ~7UL, s->gpr[m.m.ra]);
+      if(s->log_store) {
+	s->log_store(pc, s->board_mode ? s->last_store_pa : ((s->gpr[m.m.rb] + sext16(m.m.disp)) & ~7UL), s->gpr[m.m.ra]);
+      }
       break;
 
     case 0x22: /* lds : S memory single -> register format (expand) */
@@ -1243,16 +1247,16 @@ static void exec_body(alpha_state_t *s, alpha_t m, uint64_t pc, uint64_t &npc) {
       s->fpr[31] = 0;
       break;
     case 0x26: /* sts : register format -> S memory single (narrow) */
-      if(s->log_store) {
-	s->log_store(pc, s->gpr[m.m.rb] + sext16(m.m.disp), sts_map(s->fpr[m.m.ra]));
-      }
       s->store32(s->gpr[m.m.rb] + sext16(m.m.disp), sts_map(s->fpr[m.m.ra]));
+      if(s->log_store) {
+	s->log_store(pc, s->board_mode ? s->last_store_pa : (s->gpr[m.m.rb] + sext16(m.m.disp)), sts_map(s->fpr[m.m.ra]));
+      }
       break;
     case 0x27: /* stt */
-      if(s->log_store) {
-	s->log_store(pc, s->gpr[m.m.rb] + sext16(m.m.disp), s->fpr[m.m.ra]);
-      }
       s->store64(s->gpr[m.m.rb] + sext16(m.m.disp), s->fpr[m.m.ra]);
+      if(s->log_store) {
+	s->log_store(pc, s->board_mode ? s->last_store_pa : (s->gpr[m.m.rb] + sext16(m.m.disp)), s->fpr[m.m.ra]);
+      }
       break;
 
     case 0x10: { /* INTA */
@@ -1866,16 +1870,16 @@ static void exec_body(alpha_state_t *s, alpha_t m, uint64_t pc, uint64_t &npc) {
       break;
     }
     case 0x2c: /* stl */
-      if(s->log_store) {
-	s->log_store(pc, s->gpr[m.m.rb] + sext16(m.m.disp), s->gpr[m.m.ra]);
-      }
       s->store32(s->gpr[m.m.rb] + sext16(m.m.disp), s->gpr[m.m.ra]);
+      if(s->log_store) {
+	s->log_store(pc, s->board_mode ? s->last_store_pa : (s->gpr[m.m.rb] + sext16(m.m.disp)), s->gpr[m.m.ra]);
+      }
       break;
     case 0x2d: /* stq */
-      if(s->log_store) {
-	s->log_store(pc, s->gpr[m.m.rb] + sext16(m.m.disp), s->gpr[m.m.ra]);
-      }
       s->store64(s->gpr[m.m.rb] + sext16(m.m.disp), s->gpr[m.m.ra]);
+      if(s->log_store) {
+	s->log_store(pc, s->board_mode ? s->last_store_pa : (s->gpr[m.m.rb] + sext16(m.m.disp)), s->gpr[m.m.ra]);
+      }
       break;
     case 0x2e: /* stl_c : single-threaded, succeeds iff lock still held */
       if(s->lock_valid) {

@@ -90,6 +90,9 @@ module exec(clk,
 	    hw_ok,
 	    cm_kernel,
 	    itb_ctl,
+	    dtb_ctl,
+	    exc_mminfo,
+	    exc_mmbits,
 	    clear_tlb,
 	    mode64,
 	    retire,
@@ -178,6 +181,12 @@ module exec(clk,
    output logic	       hw_ok;
    output logic	       cm_kernel;
    output ev6_itb_ctl_t itb_ctl;
+   output ev6_dtb_ctl_t dtb_ctl;
+   /* the faulting memory op at exception entry (core.sv ROB) : decode's
+    * {hw, quad, hw type[2:0], opcode[5:0], ra[4:0]} and the l1d's
+    * {fo_w, fo_r, acv} - for VA / MM_STAT / EXC_SUM (HRM 5.3.12) */
+   input logic [15:0] exc_mminfo;
+   input logic [2:0]  exc_mmbits;
    
    output logic	      clear_tlb;
    input logic	      mode64;
@@ -483,6 +492,11 @@ module exec(clk,
    localparam IPR_PCTX = 8'h40;
    localparam IPR_CC = 8'hc0;
    localparam IPR_VA_FORM = 8'hc3;
+   localparam IPR_DTB_ASN0 = 8'h25;
+   localparam IPR_DTB_ALTMODE = 8'h26;
+   localparam IPR_M_CTL = 8'h28;
+   localparam IPR_VA = 8'hc2;
+   localparam IPR_VA_CTL = 8'hc4;
    localparam [63:0] PAL_BASE_MASK = 64'h00000fffffff8000;   /* [43:15] */
    localparam [63:0] CM_MASK = 64'h18;                       /* IER_CM[4:3] */
    localparam [63:0] IER_MASK = 64'h7fffffe000;              /* IER_CM[38:13] */
@@ -2940,6 +2954,11 @@ module exec(clk,
 		      ((cause == ILLEGAL_INSTRUCTION) ? 64'h400 :   /* OPCDEC */
 		       (cause == FETCH_PAGE_FAULT) ? 64'h580 :      /* ITB_MISS */
 		       (cause == FAULT_FETCH) ? 64'h480 :           /* IACV */
+		       (cause == ALPHA_UNALIGN) ? 64'h280 :         /* UNALIGN */
+		       (cause == ALPHA_DFAULT) ? 64'h380 :          /* DFAULT */
+		       ((cause == ALPHA_DTBM) & w_exc_vpte) ?
+		       (r_ipr[IPR_I_CTL][15] ? 64'h180 : 64'h100) : /* DTBM_DOUBLE_4 / _3 */
+		       (cause == ALPHA_DTBM) ? 64'h300 :            /* DTBM_SINGLE */
 		       64'h780);
 	  end
      end
@@ -2947,6 +2966,97 @@ module exec(clk,
    always_ff@(posedge clk)
      begin
 	r_clear_tlb <= reset ? 1'b0 : t_clear_tlb;
+     end
+
+   /* VA_FORM / IVA_FORM (HRM 5.1.5, alpha_interp.cc ev6_va_form) */
+   function automatic logic [63:0] ev6_va_form(input logic [63:0] vptb, input logic va48,
+					       input logic form32, input logic [63:0] va);
+      logic [63:0] t_s;
+      t_s = va >> 10;
+      if(form32)
+	begin
+	   ev6_va_form = (vptb & 64'hffffffffc0000000) | (t_s & 64'h00000000003ffff8);
+	end
+      else if(va48)
+	begin
+	   ev6_va_form = (vptb & 64'hfffff80000000000) | (t_s & 64'h0000003ffffffff8) |
+			 (t_s[37] ? 64'h000007c000000000 : 64'd0);
+	end
+      else
+	begin
+	   ev6_va_form = (vptb & 64'hfffffffe00000000) | (t_s & 64'h00000001fffffff8);
+	end
+   endfunction // ev6_va_form
+
+   /* the faulting D-stream op (exc_mminfo) at exception entry */
+   wire w_exc_dstream = (cause == ALPHA_UNALIGN) | (cause == ALPHA_DTBM) | (cause == ALPHA_DFAULT);
+   wire [5:0] w_exc_opc = exc_mminfo[10:5];
+   wire w_exc_vpte = exc_mminfo[15] & (exc_mminfo[13:11] == 3'b010) & (w_exc_opc == 6'h1b);
+   wire w_exc_double = (cause == ALPHA_DTBM) & w_exc_vpte;
+   /* MM_STAT shows hw_ld as 3, hw_st as 7 */
+   wire [5:0] w_exc_mm_opc = (w_exc_opc == 6'h1b) ? 6'h03 : (w_exc_opc == 6'h1f) ? 6'h07 : w_exc_opc;
+   /* WR : the op writes memory (stores, stx_c, hw_st) */
+   wire w_exc_wr = (w_exc_opc == 6'h0d) | (w_exc_opc == 6'h0e) | (w_exc_opc == 6'h0f) |
+		   (w_exc_opc[5:2] == 4'b1001) | (w_exc_opc[5:2] == 4'b1011) | (w_exc_opc == 6'h1f);
+   /* the VA the last D-stream fault latched, for VA_FORM (alpha_interp va_form_va) */
+   logic [63:0] r_va_form_va;
+   always_ff@(posedge clk)
+     begin
+	if(reset)
+	  begin
+	     r_va_form_va <= 64'd0;
+	  end
+	else if(update_csr_exc & r_pal_en & w_exc_dstream)
+	  begin
+	     r_va_form_va <= tval;
+	  end
+     end // always_ff@ (posedge clk)
+
+`ifdef PAL_TRACE
+   always_ff@(negedge clk)
+     begin
+	if(update_csr_exc & r_pal_en)
+	  begin
+	     $display("[PAL] cyc=%0d trap cause=%0d epc=%x tval=%x vec=%x mminfo=%x mmbits=%b",
+		      r_cycle, cause, epc, tval, exc_pc, exc_mminfo, exc_mmbits);
+	  end
+	if(r_dtb_op_valid)
+	  begin
+	     $display("[PAL] cyc=%0d dtb op %0d data %x asn %x", r_cycle, r_dtb_op, r_dtb_op_data, dtb_ctl.asn);
+	  end
+     end
+`endif
+
+   /* D-stream controls for the l1d (ev6_dxlate) : the DTB0 IPR writes as
+    * ev6_tb ops, registered (DTB_TAG0 -> OP_TAG, PTE0 -> OP_PTE, IS0 -> OP_IS,
+    * DTB_IAP -> OP_IAP, DTB_IA -> OP_IA).  array 1 is never looked up */
+   logic r_dtb_op_valid;
+   logic [2:0] r_dtb_op;
+   logic [63:0] r_dtb_op_data;
+   always_ff@(posedge clk)
+     begin
+	r_dtb_op_valid <= reset ? 1'b0 :
+			  (t_wr_ipr && ((int_uop.imm[7:0] == 8'h20) || (int_uop.imm[7:0] == 8'h21) ||
+					(int_uop.imm[7:0] == 8'h24) || (int_uop.imm[7:0] == 8'ha2) ||
+					(int_uop.imm[7:0] == 8'ha3)));
+	r_dtb_op <= (int_uop.imm[7:0] == 8'h20) ? 3'd0 :
+		    (int_uop.imm[7:0] == 8'h21) ? 3'd1 :
+		    (int_uop.imm[7:0] == 8'ha3) ? 3'd2 :
+		    (int_uop.imm[7:0] == 8'ha2) ? 3'd3 :
+		    3'd4;
+	r_dtb_op_data <= t_srcA;
+     end // always_ff@ (posedge clk)
+   always_comb
+     begin
+	dtb_ctl.en = r_pal_en;
+	dtb_ctl.cm = r_ipr[IPR_IER_CM][4:3];
+	dtb_ctl.altmode = r_ipr[IPR_DTB_ALTMODE][1:0];
+	dtb_ctl.spe = r_ipr[IPR_M_CTL][3:1];
+	dtb_ctl.va48 = r_ipr[IPR_VA_CTL][1];
+	dtb_ctl.asn = r_ipr[IPR_DTB_ASN0][63:56];
+	dtb_ctl.op_valid = r_dtb_op_valid;
+	dtb_ctl.op = r_dtb_op;
+	dtb_ctl.op_data = r_dtb_op_data;
      end
 
    /* ---- 21264 PAL substrate ---- */
@@ -2976,8 +3086,17 @@ module exec(clk,
 	     t_ipr_rd = (r_ipr[IPR_I_CTL] & 64'h0000ffffc07fbfff) | {34'd0, CHIP_ID[5:0], 24'd0};
 	     t_ipr_rd[63:48] = {16{t_ipr_rd[47]}};
 	  end
-	else if((int_uop.imm[7:0] == IPR_IVA_FORM) || (int_uop.imm[7:0] == IPR_ISUM) ||
-		(int_uop.imm[7:0] == IPR_CC) || (int_uop.imm[7:0] == IPR_VA_FORM))
+	else if(int_uop.imm[7:0] == IPR_IVA_FORM)
+	  begin
+	     /* from EXC_ADDR and I_CTL VPTB / VA_48 / VA_FORM_32 */
+	     t_ipr_rd = ev6_va_form(r_ipr[IPR_I_CTL], r_ipr[IPR_I_CTL][15], r_ipr[IPR_I_CTL][16], r_ipr[IPR_EXC_ADDR]);
+	  end
+	else if(int_uop.imm[7:0] == IPR_VA_FORM)
+	  begin
+	     /* from the last D-stream fault VA and VA_CTL VPTB / VA_48 / VA_FORM_32 */
+	     t_ipr_rd = ev6_va_form(r_ipr[IPR_VA_CTL], r_ipr[IPR_VA_CTL][1], r_ipr[IPR_VA_CTL][2], r_va_form_va);
+	  end
+	else if((int_uop.imm[7:0] == IPR_ISUM) || (int_uop.imm[7:0] == IPR_CC))
 	  begin
 	     t_ipr_unimpl = 1'b1;   /* computed IPRs : later phase 2 steps */
 	  end
@@ -3031,9 +3150,7 @@ module exec(clk,
 	if(t_wr_ipr)
 	  begin
 	     case(int_uop.imm[7:0])
-	       /* DTB fills / invalidates, cycle counter :
-		* later phase 2 steps (alpha_interp.cc ipr_write) */
-	       8'h20, 8'h21, 8'h24, 8'ha0, 8'ha1, 8'ha2, 8'ha3, 8'ha4,
+	       /* cycle counter : a later phase 2 step (alpha_interp.cc ipr_write) */
 	       8'hc0, 8'hc1:
 		 begin
 		    $display("exec: hw_mtpr to IPR %x with unmodelled side effects at pc %x", int_uop.imm[7:0], r_int_pc);
@@ -3070,6 +3187,18 @@ module exec(clk,
 	     if(cause == FAULT_FETCH)
 	       begin
 		  r_ipr[IPR_EXC_SUM] <= 64'd0;
+	       end
+	     if(w_exc_dstream)
+	       begin
+		  /* alpha_interp.cc ev6_dfault : VA, MM_STAT {opcode, FOW, FOR,
+		   * ACV, WR}, EXC_SUM REG = Ra.  a VPTE double miss leaves VA
+		   * and MM_STAT alone (HRM 5.3.8) */
+		  r_ipr[IPR_EXC_SUM] <= {51'd0, exc_mminfo[4:0], 8'd0};
+		  if(!w_exc_double)
+		    begin
+		       r_ipr[IPR_VA] <= tval;
+		       r_ipr[IPR_MM_STAT] <= {54'd0, w_exc_mm_opc, exc_mmbits, w_exc_wr};
+		    end
 	       end
 	  end
 	else if(t_wr_ipr)
@@ -4162,6 +4291,13 @@ module exec(clk,
 	t_mem_tail.is_atomic = 1'b0;
 	t_mem_tail.data = 'd0;
 	t_mem_tail.bad_addr = 1'b0;
+	/* hw_ld / hw_st type (decode imm[13:11]) : 000 / 001 physical, 010 VPTE
+	 * (hw_ld) or virtual (hw_st), 100 virtual, 101 /w, 110 /a, 111 /w/a */
+	t_mem_tail.dx_phys = mem_uop.imm[15] & (mem_uop.imm[13:12] == 2'b00);
+	t_mem_tail.dx_vpte = mem_uop.imm[15] & (mem_uop.imm[13:11] == 3'b010) & (mem_uop.imm[10:5] == 6'h1b);
+	t_mem_tail.dx_alt = mem_uop.imm[15] & (mem_uop.imm[13:12] == 2'b11);
+	t_mem_tail.dx_wrchk = mem_uop.imm[15] & (mem_uop.imm[13:11] != 3'b110) & mem_uop.imm[13] & mem_uop.imm[11] &
+			      (mem_uop.imm[10:5] == 6'h1b);
 	t_mem_tail.cached = 1'b1;
 	t_mem_tail.pc = mem_uop.pc;
 	t_mem_tail.lsu_hold = r_mem_uq_lsu_hold;
@@ -4294,6 +4430,7 @@ module exec(clk,
 	     t_mem_tail.is_store = 1'b1;
 	     t_mem_tail.dst_valid = 1'b0;
 	     t_mem_tail.bad_addr = 1'b0;
+	     t_mem_tail.dx_phys = 1'b1;
 	     t_mem_tail.cached = 1'b1;
 	     t_mem_tail.addr = 'd0;
 	  end

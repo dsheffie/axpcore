@@ -244,7 +244,7 @@ module decode_alpha(
 		    uop.srcA = rb;
 		    uop.srcA_valid = 1'b1;
 		    uop.rvimm = {{(`M_WIDTH-12){insn[11]}}, insn[11:0]};
-		    uop.imm = {1'b1, insn[12], 14'd0};
+		    uop.imm = {1'b1, insn[12], insn[15:13], 11'd0};
 		    uop.is_mem = 1'b1;
 		    uop.serializing_op = (insn[15:13] == 3'b001);
 		 end
@@ -264,7 +264,7 @@ module decode_alpha(
 		    uop.srcB = ra;
 		    uop.srcB_valid = 1'b1;
 		    uop.rvimm = {{(`M_WIDTH-12){insn[11]}}, insn[11:0]};
-		    uop.imm = {1'b1, insn[12], 14'd0};
+		    uop.imm = {1'b1, insn[12], insn[15:13], 11'd0};
 		    uop.is_mem = 1'b1;
 		    uop.is_store = (insn[15:13] != 3'b001);
 		    uop.serializing_op = (insn[15:13] == 3'b001);
@@ -1461,6 +1461,13 @@ module decode_alpha(
 	    begin
 	    end
 	endcase // case (opc)
+	/* memory ops carry {opcode, Ra} for the 21264 D-stream trap IPRs
+	 * (MM_STAT / EXC_SUM, exec.sv); hw_ld / hw_st keep {hw, quad, type} in
+	 * imm[15:11] */
+	if(uop.is_mem)
+	  begin
+	     uop.imm[10:0] = {insn[31:26], insn[25:21]};
+	  end
      end // always_comb
 
 endmodule // decode_alpha

@@ -454,6 +454,7 @@ module
    
    wire		w_clear_tlb;
    ev6_itb_ctl_t w_itb_ctl;   /* core (exec) -> l1i ev6_ixlate */
+   ev6_dtb_ctl_t w_dtb_ctl;   /* core (exec) -> l1d ev6_dxlate */
 
    
    wire [63:0]		 w_l1i_tlb_accesses,
@@ -825,6 +826,7 @@ module
 	       .core_mem_st_done_valid(w_core_mem_st_done_valid),
 	       .core_mem_st_done_idx(w_core_mem_st_done_idx),
 	       .lsu_sb(w_lsu_sb),
+	       .dtb_ctl(w_dtb_ctl),
 	       .restart_color(w_restart_color),
 	       .mem_color_busy(w_mem_color_busy),
 	       .mem_quiet(w_mem_quiet),
@@ -1103,6 +1105,7 @@ module
 	     .priv(w_priv),
 	     .clear_tlb(w_clear_tlb),
 	     .itb_ctl(w_itb_ctl),
+	     .dtb_ctl(w_dtb_ctl),
 	     .paging_active(w_paging_active),
 	     .page_table_root(w_page_table_root),
 	     .pmu_sel(pmu_sel[3:0]),

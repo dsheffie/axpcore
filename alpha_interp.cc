@@ -956,6 +956,7 @@ void execAlpha(alpha_state_t *s) {
   uint64_t npc = pc + 4;
   s->last_pc = pc;
   s->did_rpcc = false;
+  s->did_isum = false;
   if(s->board_mode) {
     if(s->pre_hook) {
       s->pre_hook(s);
@@ -1084,6 +1085,10 @@ static void exec_body(alpha_state_t *s, alpha_t m, uint64_t pc, uint64_t &npc) {
 	goto opcdec;
       }
       s->gpr[m.m.ra] = ipr_read(s, (m.raw >> 8) & 0xff);
+      if(((m.raw >> 8) & 0xff) == EV6_ISUM) {
+	s->did_isum = true;
+	s->isum_ra = m.m.ra;
+      }
       break;
     case 0x1d: /* hw_mtpr (HRM 6.4.4) : IPR[index] <- Rb (NOT Ra on EV6) */
       if(!hw_ok(s)) {

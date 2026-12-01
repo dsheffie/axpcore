@@ -93,6 +93,7 @@ module exec(clk,
 	    dtb_ctl,
 	    fen,
 	    alpha_irq,
+	    alpha_eir,
 	    fp_retired,
 	    fpcr,
 	    exc_fpsum,
@@ -191,6 +192,8 @@ module exec(clk,
    output logic       fen;
    /* ISUM != 0 outside palmode : take an interrupt at the next instruction */
    output logic       alpha_irq;
+   /* the board's irq_h<5:0> (level) : ISUM EI<38:33> */
+   input logic [5:0]  alpha_eir;
    /* an FP instruction retired (core) : EXC_SUM clears */
    input logic 	      fp_retired;
    /* FPCR, for the FP trap decision at retire (core) */
@@ -3056,7 +3059,7 @@ module exec(clk,
      end
 
    /* ISUM (HRM 5.2.11, alpha_interp.cc ev6_isum) : enabled external lines
-    * EI<38:33> (no board yet : 0), software interrupts SI<28:14>, and the
+    * EI<38:33> (the board's irq_h lines), software interrupts SI<28:14>, and the
     * AST requests for modes up to the current one (ASTER & ASTRR), placed at
     * <4:3> (kernel / executive) and <10:9> (supervisor / user) */
    logic [63:0] w_isum;
@@ -3065,7 +3068,8 @@ module exec(clk,
      begin
 	logic [63:0] t_ier;
 	t_ier = r_ipr[IPR_IER_CM];
-	w_isum = r_ipr[IPR_SIRR] & t_ier & 64'h1fffc000;
+	w_isum = ({25'd0, alpha_eir, 33'd0} & t_ier) |
+		 (r_ipr[IPR_SIRR] & t_ier & 64'h1fffc000);
 	t_ast = 4'd0;
 	if(t_ier[13])
 	  begin

@@ -216,7 +216,10 @@ arith_ret:
 
 interrupt_body:
 	/* count, record ISUM and EXC_ADDR, clear the sources this test uses :
-	 * the software interrupts (SIRR) and the AST requests (PCTX ASTRR) */
+	 * the software interrupts (SIRR) and the AST requests (PCTX ASTRR).
+	 * the board's irq_h lines are levels the PAL cannot clear : mask the
+	 * ones in ISUM EI<38:33> in IER, the test clears the source and
+	 * re-enables them (es40_irq_test) */
 	ldah	$6, 1($31)
 	lda	$6, 0x7f00($6)
 	hw_ldq_p 7, 0x40, 6
@@ -224,6 +227,12 @@ interrupt_body:
 	hw_stq_p 7, 0x40, 6
 	hw_mfpr	5, EV6_ISUM
 	hw_stq_p 5, 0x48, 6
+	srl	$5, 33, $7
+	and	$7, 0x3f, $7
+	sll	$7, 33, $7
+	hw_mfpr	20, EV6_IER_CM
+	bic	$20, $7, $20
+	hw_mtpr	20, EV6_IER_CM | 0x02
 	hw_mfpr	4, EV6_EXC_ADDR
 	hw_stq_p 4, 0x50, 6
 	hw_mtpr	31, EV6_SIRR

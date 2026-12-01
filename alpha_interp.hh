@@ -131,6 +131,10 @@ struct alpha_state_t {
   uint64_t fromhost_addr;
   bool cosim_driven; /* checker mode : skip host i/o, arch effects only */
   bool did_rpcc; /* last insn read the cycle counter - checker accepts the RTL value */
+  /* last insn was hw_mfpr ISUM into isum_ra : under RTL co-sim the board's
+   * irq_h lines are the RTL's, so the checker accepts the RTL's EI<38:33> */
+  bool did_isum;
+  uint32_t isum_ra;
   /* co-sim store log hook : null when standalone */
   void (*log_store)(uint64_t pc, uint64_t addr, uint64_t data);
 

@@ -37,6 +37,7 @@ module
 		   paging_active,
 		   page_table_root,
 		   extern_irq,
+		   alpha_eir,
 		   in_flush_mode,
 		   resume,
 		   resume_pc,
@@ -121,6 +122,8 @@ module
    output logic	[63:0] page_table_root;
    
    input logic extern_irq;
+   /* the board's irq_h<5:0> (ES40 : es40_board_t in top.cc) -> ISUM EI<38:33> */
+   input logic [5:0] alpha_eir;
    input logic resume;
    input logic [(`M_WIDTH-1):0] resume_pc;
    output logic 		in_flush_mode;
@@ -1198,6 +1201,7 @@ module
 	     .monitor_ack(monitor_ack),
 	     .mtimecmp(w_mtimecmp),
 	     .mtimecmp_val(w_mtimecmp_val),
+	     .alpha_eir(alpha_eir),
 	     .took_irq(took_irq),
 	     .got_break(got_break),
 	     .got_ud(got_ud),
@@ -1403,6 +1407,7 @@ module core_l1d_l1i(clk,
 		     .paging_active(paging_active),
 		     .page_table_root(page_table_root),
                      .extern_irq(extern_irq),
+                     .alpha_eir(6'd0),
                      .in_flush_mode(in_flush_mode),
                      .resume(resume),
                      .resume_pc(w_resume_pc64),

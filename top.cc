@@ -863,6 +863,11 @@ static bool alpha_gpr_diverged(alpha_state_t *a, state_t *st, uint64_t pc, const
 	a->gpr[i] = r;
 	continue;
       }
+      /* hw_mfpr ISUM : the EI<38:33> lines are the RTL's; the rest must match */
+      if(a->did_isum && (static_cast<uint32_t>(i) == a->isum_ra) && (((a->gpr[i] ^ r) & ~(0x3fUL << 33)) == 0)) {
+	a->gpr[i] = r;
+	continue;
+      }
       std::cout << "alpha reg r" << i << " mismatch" << port << " : rtl "
 		<< std::hex << r << ", sim " << a->gpr[i]
 		<< " at pc " << pc << std::dec << "\n";
@@ -1470,6 +1475,12 @@ int main(int argc, char **argv) {
 	/* ALPHA_ARITH : the FP instruction retired (the ISS stepped it and
 	 * took the trap then), the RTL enters PAL after it - nothing to step */
       }
+      else if(tb->took_exc_cause == 20) {
+	/* ALPHA_INTERRUPT : the RTL saw ISUM != 0.  the board's irq_h lines
+	 * are the RTL's (alpha_eir), the checker's are held at 0, so take the
+	 * same interrupt here rather than wait for the ISS to see one */
+	alpha_force_trap(ssa, PAL_INTERRUPT);
+      }
       else if(tb->took_exc_cause == 12) {
 	/* FETCH_PAGE_FAULT = ITB miss : the RTL fetches speculatively and
 	 * looks the ITB up on every fetch, so it can miss where the ISS
@@ -2063,6 +2074,13 @@ int main(int argc, char **argv) {
       got_putchar = false;
     }
     ++cycle;
+    /* the board's clocked events (the interval timer) run on RTL cycles;
+     * its irq_h<5:0> feed ISUM EI<38:33> */
+    if(g_plat) {
+      g_plat_s.icnt = cycle;
+      g_plat->board_tick();
+      tb->alpha_eir = g_plat_s.eir & 0x3f;
+    }
     /* HW_TOPDOWN: sweep the select; pmu_value is the select of two cycles ago */
     g_pmu_val[(cycle - 2) & 31] = tb->pmu_value;
     tb->pmu_sel = cycle & 31;

@@ -166,6 +166,7 @@ module core(clk,
 	    core_mark_dirty_addr,
 	    core_mark_dirty_rsp_valid,
 	    pending_irq,
+	    alpha_eir,
 	    counters
 	    );
    input logic clk;
@@ -312,6 +313,8 @@ module core(clk,
    output [63:0]			  core_mark_dirty_addr;
    input logic				  core_mark_dirty_rsp_valid;   
    output logic				  pending_irq;
+   /* the board's irq_h<5:0> -> ISUM EI<38:33> */
+   input logic [5:0]			  alpha_eir;
    
    
    input	      counters_t counters;
@@ -2711,6 +2714,7 @@ module core(clk,
 	   .dtb_ctl(dtb_ctl),
 	   .fen(w_fen),
 	   .alpha_irq(w_alpha_irq),
+	   .alpha_eir(alpha_eir),
 	   .fp_retired(r_fp_retired),
 	   .fpcr(w_fpcr),
 	   .exc_fpsum(r_exc_fpsum),

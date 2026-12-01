@@ -508,16 +508,32 @@ rv64_core).
   them) and must name the same PA and size; device writes are matched in
   order (the RTL's land after retirement).  end of run : nothing unmatched.
 - the board's CPU view (g_plat_s) : time = RTL cycle (now_ns = 2 x cycle),
-  the interrupt lines (not yet driven into the core), pc for diagnostics.
+  the interrupt lines (driven into the core in part 2), pc for diagnostics.
   no DMA : the board has no bus-master engine (a start is unmodelled).
 - toy PAL call_pal 0x9d : M_CTL <- a0 (D-stream superpages).
 - gate : pal/es40_test (kernel SP1 superpage as Linux uses it; COM1 output
   by LSR polling with BWX byte accesses, Cchip CSC, RTC status A, 8259 mask
   - 17 device reads, 15 writes matched); mutation-checked (replayed read
   value and RTL write value corrupted : both caught).
-- next : the board's interrupt lines into the core (EI<38:33>, the checker
-  following the RTL's interrupt), board_tick clocked by RTL cycles, then the
-  ES40 reset path (SRM ROM, flash / toy / dpr, dqa0) on the RTL.
+
+**status 2026-11-30 : step 2f, part 2 (board interrupts into the RTL) done.**
+- the board runs on RTL cycles : top.cc sets g_plat_s.icnt and calls
+  board_tick every cycle (interval timer at the RTC's periodic rate).
+- its irq_h<5:0> (g_plat_s.eir, from cpu_irq) drive a new RTL input,
+  alpha_eir (core_l1d_l1i -> core -> exec), into ISUM EI<38:33> under IER;
+  alpha_irq follows, so decode inserts the IRQ uop as for SIRR / AST.
+- the checker's own eir stays 0 : when the RTL takes ALPHA_INTERRUPT it takes
+  the same trap (alpha_force_trap PAL_INTERRUPT, as for ITB misses), and on
+  hw_mfpr ISUM it accepts the RTL's EI<38:33> (did_isum / isum_ra); every
+  other ISUM bit must still match.  HW_INT_CLR has nothing to clear for EI
+  (levels; the sources clear at the Cchip / devices).
+- toy PAL interrupt handler masks the EI lines it took in IER (levels it
+  cannot clear); the test clears the source and re-enables.
+- gate : pal/es40_irq_test (interval timer -> MISC ITINTR -> irq_h<2> ->
+  ISUM<35>; two interrupts, the second one RTC period after the first,
+  ITINTR cleared by a W1C MISC store through SP1).
+- next : the ES40 reset path (SRM ROM, flash / toy / dpr, dqa0, console
+  input) on the RTL.
 
 ### phase 3 - FPGA platform + Linux on silicon
 - SoC shell for the ES40 devices (as henry : PL device models where
@@ -603,6 +619,7 @@ alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/iov_test.c -o pal/iov_test
 alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/uc_test.c -o pal/uc_test
 alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/restart_test.c -o pal/restart_test
 alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/es40_test.c -o pal/es40_test
+alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/es40_irq_test.c -o pal/es40_irq_test
 ./axpcore -f pal/phase1_pal --palcode pal/toy_pal
 ./axpcore -f pal/itb_test --palcode pal/toy_pal
 ./axpcore -f pal/dtb_test --palcode pal/toy_pal
@@ -612,6 +629,7 @@ alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/es40_test.c -o pal/es40_test
 ./axpcore -f pal/uc_test --palcode pal/toy_pal
 ./axpcore -f pal/restart_test --palcode pal/toy_pal
 ./axpcore -f pal/es40_test --palcode pal/toy_pal --es40 true
+./axpcore -f pal/es40_irq_test --palcode pal/toy_pal --es40 true
 ```
 
 

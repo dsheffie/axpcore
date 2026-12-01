@@ -8,6 +8,7 @@
  *    EXC_ADDR recorded by toy_pal, which clears SIRR)
  *  - AST : IER[13] with ASTER / ASTRR kernel set raises ISUM<3>; toy_pal
  *    clears ASTRR
+ *  - RC / RS : intr_flag read then cleared / set, incl. on a wrong path
  * the checker compares every register, so the recorded EXC_ADDR / ISUM must
  * match the ISS's exactly.
  *
@@ -96,6 +97,29 @@ int main(void) {
   PAL1(0x9c, (1UL << 5) | (1UL << 9));
   print_hex("ast_taken", pal_rec(0x40) - i1);
   print_hex("ast_isum", pal_rec(0x48));
+
+  /* intr_flag (ARM 4.12) : rs / rc return it, then set / clear it.  0 at
+   * reset : rs 0, rs 1, rc 1, rc 0 */
+  uint64_t a, b, c, d;
+  asm volatile("rs %0\n\trs %1\n\trc %2\n\trc %3" : "=r"(a), "=r"(b), "=r"(c), "=r"(d));
+  print_hex("rcrs", a | (b << 4) | (c << 8) | (d << 12));
+  /* a hard-to-predict choice between rs and rc : a wrong-path rs / rc must
+   * not change the flag (the checker compares every result) */
+  uint64_t x = 0x9e3779b97f4a7c15UL, acc = 0;
+  for(int i = 0; i < 256; i++) {
+    uint64_t r;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    if(x & 1) {
+      asm volatile("rs %0" : "=r"(r));
+    }
+    else {
+      asm volatile("rc %0" : "=r"(r));
+    }
+    acc = (acc << 1) ^ r ^ (acc >> 63);
+  }
+  print_hex("rcrs_acc", acc);
 
   htif_write("intr test done\n", 15);
   terminate(0);

@@ -134,6 +134,9 @@ struct alpha_state_t {
   /* last insn was hw_mfpr ISUM into isum_ra : under RTL co-sim the board's
    * irq_h lines are the RTL's, so the checker accepts the RTL's EI<38:33> */
   bool did_isum;
+  /* intr_flag (ARM 4.12) : rc / rs read it, then clear / set it; nothing
+   * else changes it (see exec.sv r_intr_flag) */
+  bool intr_flag;
   uint32_t isum_ra;
   /* co-sim store log hook : null when standalone */
   void (*log_store)(uint64_t pc, uint64_t addr, uint64_t data);

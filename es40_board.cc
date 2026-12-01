@@ -2470,3 +2470,44 @@ void es40_board_t::io_write(uint64_t pa, uint64_t v, int bytes) {
   }
   unmodelled("physical", pa, bytes, true, v);
 }
+
+/* ---- the SRM console image (alpha_iss and axpcore --srm) ---- */
+static const uint64_t SRM_HDR_LEN = 0x240;      /* cl67srmrom.exe header */
+
+bool es40_load_srm_rom(uint8_t *mem, const char *fn) {
+  int fd = open(fn, O_RDONLY);
+  if(fd < 0) {
+    fprintf(stderr, "cannot open srm rom %s\n", fn);
+    return false;
+  }
+  struct stat st;
+  fstat(fd, &st);
+  if(st.st_size <= static_cast<off_t>(SRM_HDR_LEN)) {
+    fprintf(stderr, "%s is too short to be an SRM ROM image\n", fn);
+    close(fd);
+    return false;
+  }
+  ssize_t n = pread(fd, mem + ES40_SRM_LOAD_PA, st.st_size - SRM_HDR_LEN, SRM_HDR_LEN);
+  close(fd);
+  if(n != st.st_size - static_cast<off_t>(SRM_HDR_LEN)) {
+    fprintf(stderr, "short read on %s\n", fn);
+    return false;
+  }
+  return true;
+}
+
+/* the SRM partition (signature "CPQ\0" at +0x14) : its self-decompressing
+ * payload follows the 0x40-byte header and loads at the same PA as the
+ * cl67srmrom.exe payload */
+static const uint32_t FLASH_SRM_OFF = 0x10000;
+static const uint32_t FLASH_SRM_LEN = 0xe0000;
+static const uint32_t FLASH_CPQ_HDR = 0x40;
+
+bool es40_load_srm_flash(uint8_t *mem, const uint8_t *flash) {
+  const uint8_t *sig = flash + FLASH_SRM_OFF + 0x14;
+  if(!(sig[0] == 'C' && sig[1] == 'P' && sig[2] == 'Q' && sig[3] == 0)) {
+    return false;
+  }
+  memcpy(mem + ES40_SRM_LOAD_PA, flash + FLASH_SRM_OFF + FLASH_CPQ_HDR, FLASH_SRM_LEN - FLASH_CPQ_HDR);
+  return true;
+}

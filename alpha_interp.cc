@@ -1840,9 +1840,10 @@ static void exec_body(alpha_state_t *s, alpha_t m, uint64_t pc, uint64_t &npc) {
 	  s->gpr[m.m.ra] = s->board_mode ? ev6_cc(s) : s->icnt;
 	  s->did_rpcc = true;
 	  break;
-	case 0xe000: /* rc */
-	case 0xf000: /* rs */
-	  s->gpr[m.m.ra] = 0;
+	case 0xe000: /* rc : Ra <- intr_flag, intr_flag <- 0 (ARM 4.12) */
+	case 0xf000: /* rs : Ra <- intr_flag, intr_flag <- 1 */
+	  s->gpr[m.m.ra] = s->intr_flag ? 1 : 0;
+	  s->intr_flag = (m.m.disp == 0xf000);
 	  break;
 	default:
 	  goto report_unimplemented;

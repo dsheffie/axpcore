@@ -1034,7 +1034,7 @@ module decode_alpha(
 		    uop.is_int = 1'b1;
 		 end
 	    end // case: 6'h17
-	  6'h18: /* MISC : barriers + rpcc */
+	  6'h18: /* MISC : barriers + rpcc + rc/rs */
 	    begin
 	       case(insn[15:0])
 		 16'h0000: /* trapb */
@@ -1074,6 +1074,18 @@ module decode_alpha(
 		      uop.dst_valid = !w_ra_is_z;
 		      uop.is_int = 1'b1;
 		      uop.serializing_op = !w_ra_is_z;
+		   end
+		 16'he000, 16'hf000: /* rc, rs : Ra <- intr_flag, then
+				      * intr_flag <- 0 (rc) / 1 (rs) (ARM 4.12).
+				      * a read-modify-write of exec's flag, so
+				      * serializing : it runs non-speculatively */
+		   begin
+		      uop.op = RCRS;
+		      uop.dst = ra;
+		      uop.dst_valid = !w_ra_is_z;
+		      uop.imm = {15'd0, insn[12]};
+		      uop.is_int = 1'b1;
+		      uop.serializing_op = 1'b1;
 		   end
 		 default:
 		   begin

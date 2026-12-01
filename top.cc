@@ -404,6 +404,11 @@ long long load_pal_base() {
 long long load_i_ctl() {
   return g_i_ctl;
 }
+/* --srm : the RTL resets in PALmode at the SROM stub (pal/srom_stub) */
+static bool g_reset_palmode = false;
+int load_reset_palmode() {
+  return g_reset_palmode ? 1 : 0;
+}
 
 uint64_t schedules[2] = {0};
 uint64_t schedules_alloc[2] = {0};
@@ -1190,6 +1195,7 @@ int main(int argc, char **argv) {
   std::string sysArgs, pipelog;
   std::string rv32_binary = "dhrystone3";
   std::string palimage;
+  std::string srm_rom, flash_img, toy_img, dpr_img, disk0, console_in, console_prompt;
   std::string retire_name;
   bool window, retiretrace = false, verbose = false;
   uint64_t heartbeat = 1UL<<36, start_trace_at = ~0UL;
@@ -1214,6 +1220,13 @@ int main(int argc, char **argv) {
       ("file,f", po::value<std::string>(&rv32_binary), "mips binary")
       ("palcode", po::value<std::string>(&palimage), "alpha PAL image (ELF, 32KB-aligned entry = PAL_BASE) : real CALL_PAL / OPCDEC dispatch")
       ("es40", po::value<bool>(&use_es40)->default_value(false), "with --palcode : the ES40 platform (es40_board_t) on the uncached port, not the test device")
+      ("srm", po::value<std::string>(&srm_rom), "with --palcode/-f pal/srom_stub --es40 true : ES40 SRM ROM (cl67srmrom.exe) booted from reset")
+      ("flash", po::value<std::string>(&flash_img), "ES40 boot flash image (2MB raw) : SRM environment (and console, if partitioned)")
+      ("toy", po::value<std::string>(&toy_img), "ES40 CMOS image (256 bytes)")
+      ("dpr", po::value<std::string>(&dpr_img), "ES40 DPR image (ES40-Emu dpr.rom)")
+      ("dqa0", po::value<std::string>(&disk0), "disk image (read-only) for the primary IDE master")
+      ("console-input", po::value<std::string>(&console_in), "typed into COM1 at the first P00>>> prompt (\\r appended)")
+      ("console-prompt", po::value<std::string>(&console_prompt), "COM1 output that triggers --console-input (default P00>>>)")
       ("heartbeat,h", po::value<uint64_t>(&heartbeat)->default_value(1UL<<24), "heartbeat for stats")
       ("memlat,m", po::value<uint64_t>(&mem_lat)->default_value(4), "memory latency")
       ("pipelog,p", po::value<std::string>(&pipelog), "log for pipeline tracing")
@@ -1325,6 +1338,41 @@ int main(int argc, char **argv) {
       if(use_es40) {
 	g_plat = new es40_board_t(&g_plat_s, 28);
 	ssa->board = &g_replay_board;
+      }
+      if(not(srm_rom.empty())) {
+	/* ES40 SRM from reset : the console where the SROM leaves it (in
+	 * both memories), the board's images, and the reset state the stub
+	 * (-f / --palcode pal/srom_stub) does not set : PALmode and I_CTL
+	 * (alpha_iss boot_srm, ES40-Emu Ev68Reset) */
+	if(not(use_es40)) {
+	  std::cerr << "--srm needs --es40 true\n";
+	  return -1;
+	}
+	if(not(es40_load_srm_rom(s->mem, srm_rom.c_str()) and es40_load_srm_rom(ssa->mem, srm_rom.c_str()))) {
+	  return -1;
+	}
+	if((not(flash_img.empty()) and not(g_plat->load_flash(flash_img.c_str()))) or
+	   (not(toy_img.empty()) and not(g_plat->load_toy(toy_img.c_str()))) or
+	   (not(dpr_img.empty()) and not(g_plat->load_dpr(dpr_img.c_str()))) or
+	   (not(disk0.empty()) and not(g_plat->attach_disk(0, 0, disk0.c_str())))) {
+	  return -1;
+	}
+	if(not(flash_img.empty()) and es40_load_srm_flash(s->mem, g_plat->flash.mem)) {
+	  es40_load_srm_flash(ssa->mem, g_plat->flash.mem);
+	  std::cerr << "console loaded from the flash SRM partition\n";
+	}
+	if(not(console_in.empty())) {
+	  g_plat->console_input = console_in + "\r";
+	}
+	if(not(console_prompt.empty())) {
+	  g_plat->console_prompt = console_prompt;
+	}
+	g_reset_palmode = true;
+	g_i_ctl = 0x502086;            /* IC_EN, SDE1, SL_XMIT, ST_WAIT_64K, TB_MB_EN */
+	ssa->ipr[EV6_I_CTL] = g_i_ctl;
+	ssa->palmode = true;
+	ssa->shadow_active = true;     /* palmode && SDE1 */
+	ssa->ram_size = 1UL << 28;     /* the board's memory (es40_board_t mem_bits) */
       }
       ssa->dtb_identity = false;
       /* the l1d answers a load to R31 (prefetch) before any fault check;
@@ -1649,6 +1697,16 @@ int main(int argc, char **argv) {
 		    << ", sim " << ssa->pc
 		    << ", last match " << last_match_pc << std::dec
 		    << " at icnt " << insns_retired << "\n";
+	  /* the words around the divergence, as the checker sees them (pc taken
+	   * as a PA : PALmode / identity-mapped code) */
+	  for(uint64_t a = (last_match_pc & ~3UL) - 8; a <= (last_match_pc & ~3UL) + 16; a += 4) {
+	    if(a < (1UL << 32)) {
+	      uint32_t w = *reinterpret_cast<uint32_t*>(ssa->mem + a);
+	      std::cout << std::hex << "  " << a << " : " << w << " " << getAsmString(w, a) << std::dec << "\n";
+	    }
+	  }
+	  std::cout << "  sim palmode " << ssa->palmode << ", rtl took_exc " << static_cast<int>(tb->took_exc)
+		    << " cause " << static_cast<int>(tb->took_exc_cause) << "\n";
 	  incorrect = true;
 	  break;
 	}

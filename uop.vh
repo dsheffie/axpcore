@@ -201,7 +201,8 @@ typedef enum logic [7:0]
    HW_RET, //pc <- Rb & ~3, palmode <- Rb[0] (HRM 6.4.3)
    CALL_PAL, //enter PAL at PAL_BASE + imm offset, link -> PALshadow r23 (HRM 6.8.1)
    FEN, //FP instruction with PCTX[FPE] clear : FEN trap (HRM 6.8.2)
-   II //illegal instruction
+   II, //illegal instruction
+   RCRS //rc / rs : Ra <- intr_flag, intr_flag <- imm[0] (ARM 4.12), serializing
    } opcode_t;
 
 function logic uses_mul(opcode_t op);

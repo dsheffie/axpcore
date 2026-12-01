@@ -535,6 +535,35 @@ rv64_core).
 - next : the ES40 reset path (SRM ROM, flash / toy / dpr, dqa0, console
   input) on the RTL.
 
+**status 2026-11-30 : step 3 (SRM from reset on the RTL) in progress.**
+- pal/srom_stub.S stands in for the SROM : the RTL resets in PALmode at it
+  (load_reset_palmode; I_CTL 0x502086 by load_i_ctl) and the checker runs
+  the same instructions, so both enter the console with alpha_iss boot_srm's
+  state : PAL_BASE 0x900000, M_CTL SMC, PCTX FPE, DTB0/1 VA 0 -> PA 0 GH 3
+  (PTE 0xff61), pc 0x900000 in PALmode.  only PALshadow r7 (the jump
+  target) is left non-zero.
+- axpcore --srm (with --es40 true, -f / --palcode pal/srom_stub) loads the
+  console into both memories (es40_load_srm_rom / _flash, shared with
+  alpha_iss) and takes --flash --toy --dpr --dqa0 --console-input
+  --console-prompt for the board; the checker's RAM is the board's 256MB.
+- ISS reference points (standalone, icnt) : first COM1 output ~1.05G,
+  "testing memory" ~1.5G, P00>>> < 10G.  the RTL runs ~240K insn/s with the
+  checker (426K insn/s once past the decompressor) : P00>>> from reset is
+  ~6-8h, run directly; the ISS -> RTL checkpoint comes before Linux.
+- 1.2G from reset clean (after RC / RS) : PALcode banner, console start,
+  PCI probe (Pchip 0 no devsel, as the ISS), 2636 device reads / 1270
+  writes matched.  a --maxicnt stop leaves in-flight stores, so its
+  end-of-run memdiffs are expected (a passing test stopped early shows the
+  same); every RTL store is still checked against the checker as it lands.
+- first divergence (90.66M) : SRM PAL runs rc r31 after its I_CTL writes;
+  the RTL had no RC / RS.  dsheffie 11-30 : model intr_flag precisely.
+  ARM 4.12 : Ra <- intr_flag, then 0 (rc) / 1 (rs); REI clearing it is PAL's
+  job on the 21264; LDx_L / STx_C leave it alone (the ARM leaves that
+  UNPREDICTABLE); 0 at reset (the HRM init code clears it with rc).  RTL :
+  RCRS uop, serializing (a read-modify-write), exec r_intr_flag; ISS :
+  alpha_state_t intr_flag.  intr_test covers it, incl. wrong-path rs / rc
+  (a non-serializing mutant is caught).
+
 ### phase 3 - FPGA platform + Linux on silicon
 - SoC shell for the ES40 devices (as henry : PL device models where
   timing needs them, ARM-side otherwise), console over the ARM, disk

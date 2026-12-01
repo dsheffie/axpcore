@@ -281,26 +281,10 @@ static bool load_pal_image(const char *fn, alpha_state_t *s) {
  * (Ev68Reset.cpp + System_es40.cpp), standing in for the SROM.
  * ------------------------------------------------------------- */
 
-static const uint64_t SRM_LOAD_PA = 0x900000;   /* ES40-Emu : payload, PC, PAL_BASE */
-static const uint64_t SRM_HDR_LEN = 0x240;      /* cl67srmrom.exe header */
+static const uint64_t SRM_LOAD_PA = ES40_SRM_LOAD_PA;
 
 static bool boot_srm(alpha_state_t *s, const char *fn, uint32_t mem_bits) {
-  int fd = open(fn, O_RDONLY);
-  if(fd < 0) {
-    fprintf(stderr, "alpha_iss: cannot open srm rom %s\n", fn);
-    return false;
-  }
-  struct stat st;
-  fstat(fd, &st);
-  if(st.st_size <= static_cast<off_t>(SRM_HDR_LEN)) {
-    fprintf(stderr, "alpha_iss: %s is too short to be an SRM ROM image\n", fn);
-    close(fd);
-    return false;
-  }
-  ssize_t n = pread(fd, s->mem + SRM_LOAD_PA, st.st_size - SRM_HDR_LEN, SRM_HDR_LEN);
-  close(fd);
-  if(n != st.st_size - static_cast<off_t>(SRM_HDR_LEN)) {
-    fprintf(stderr, "alpha_iss: short read on %s\n", fn);
+  if(!es40_load_srm_rom(s->mem, fn)) {
     return false;
   }
   s->board_mode = true;
@@ -324,22 +308,6 @@ static bool boot_srm(alpha_state_t *s, const char *fn, uint32_t mem_bits) {
   return true;
 }
 
-/* a flash that carries the partitioned ES40 layout (CPQ header at the
- * SRM partition, signature "CPQ\0" at +0x14) holds the console the SROM
- * really boots : its self-decompressing payload follows the 0x40-byte
- * header and loads at the same PA as the cl67srmrom.exe payload */
-static const uint32_t FLASH_SRM_OFF = 0x10000;
-static const uint32_t FLASH_SRM_LEN = 0xe0000;
-static const uint32_t FLASH_CPQ_HDR = 0x40;
-
-static bool boot_srm_flash(alpha_state_t *s, const uint8_t *flash) {
-  const uint8_t *sig = flash + FLASH_SRM_OFF + 0x14;
-  if(!(sig[0] == 'C' && sig[1] == 'P' && sig[2] == 'Q' && sig[3] == 0)) {
-    return false;
-  }
-  memcpy(s->mem + SRM_LOAD_PA, flash + FLASH_SRM_OFF + FLASH_CPQ_HDR, FLASH_SRM_LEN - FLASH_CPQ_HDR);
-  return true;
-}
 
 /* lockstep against ES40-Emu (es40-trace) : one record per fetched
  * instruction, pc | palmode, the instruction, and a hash of the 31
@@ -652,7 +620,7 @@ int main(int argc, char *argv[]) {
        (!disk0.empty() && !g_board->attach_disk(0, 0, disk0.c_str()))) {
       return -1;
     }
-    if(!flash_img.empty() && boot_srm_flash(s, g_board->flash.mem)) {
+    if(!flash_img.empty() && es40_load_srm_flash(s->mem, g_board->flash.mem)) {
       fprintf(stderr, "alpha_iss: console loaded from the flash SRM partition\n");
     }
     s->pre_hook = board_pre_hook;   /* golden mode replaces it */

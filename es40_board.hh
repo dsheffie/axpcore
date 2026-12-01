@@ -319,4 +319,14 @@ struct es40_board_t : public board_t {
   void tig_write(uint32_t a, uint8_t v);
 };
 
+/* the SRM console image, loaded where the SROM leaves it (ES40-Emu LoadROM :
+ * the payload's PA, also the reset PC and PAL_BASE) - shared by alpha_iss and
+ * the RTL harness (axpcore --srm) */
+static const uint64_t ES40_SRM_LOAD_PA = 0x900000;
+/* cl67srmrom.exe : the payload after its 0x240-byte header */
+bool es40_load_srm_rom(uint8_t *mem, const char *fn);
+/* a flash with the partitioned ES40 layout (CPQ header at the SRM partition)
+ * holds the console the SROM really boots; false if it has none */
+bool es40_load_srm_flash(uint8_t *mem, const uint8_t *flash);
+
 #endif

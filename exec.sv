@@ -44,6 +44,8 @@ import "DPI-C" function longint load_icnt();
 import "DPI-C" function int load_pal_en();
 import "DPI-C" function longint load_pal_base();
 import "DPI-C" function longint load_i_ctl();
+/* reset in PALmode (an SROM hand-off : the ES40 SRM boot) */
+import "DPI-C" function int load_reset_palmode();
 
 
 import "DPI-C" function void report_exec(input int int_valid, 
@@ -571,6 +573,23 @@ module exec(clk,
    uop_t t_uq, t_uq2;
    
    logic 			    r_start_int2;
+   /* intr_flag (ARM 4.12) : read by rc / rs, then cleared / set.  only
+    * rc / rs change it (REI clearing it is the PALcode's job on the 21264;
+    * LDx_L / STx_C leave it alone, the ARM's UNPREDICTABLE choice).  0 at
+    * reset (the HRM's init code clears it with rc) */
+   logic r_intr_flag;
+   logic t_wr_intr_flag;
+   always_ff@(posedge clk)
+     begin
+	if(reset)
+	  begin
+	     r_intr_flag <= 1'b0;
+	  end
+	else if(t_wr_intr_flag)
+	  begin
+	     r_intr_flag <= int_uop.imm[0];
+	  end
+     end
    logic 			    r_start_int;
    
    
@@ -2357,6 +2376,7 @@ module exec(clk,
 	t_wr_fpcr = 1'b0;
 	t_alu_fx = 7'd0;
 	t_wr_ipr = 1'b0;
+	t_wr_intr_flag = 1'b0;
 	t_hw_ret = 1'b0;
 	t_call_pal = 1'b0;
 	
@@ -2843,6 +2863,14 @@ module exec(clk,
 	    begin
 	       t_result = t_ipr_rd;
 	       t_wr_int_prf = 1'b1;
+	       t_pc = w_pc4;
+	       t_alu_valid = 1'b1;
+	    end
+	  RCRS:
+	    begin
+	       t_result = {{(`M_WIDTH-1){1'b0}}, r_intr_flag};
+	       t_wr_int_prf = int_uop.dst_valid;
+	       t_wr_intr_flag = r_start_int;
 	       t_pc = w_pc4;
 	       t_alu_valid = 1'b1;
 	    end
@@ -3376,10 +3404,17 @@ module exec(clk,
 	  end
      end
 
+`ifdef VERILATOR
+   always_ff@(posedge clk)
+     begin
+	r_palmode <= reset ? (load_reset_palmode() != 0) : n_palmode;
+     end
+`else
    always_ff@(posedge clk)
      begin
 	r_palmode <= reset ? 1'b0 : n_palmode;
      end
+`endif
 
    logic r_priv_update0, r_priv_update;
    assign priv_update = r_priv_update;

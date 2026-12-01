@@ -1,5 +1,5 @@
 /* FP arithmetic trap test (PALCODE.md phase 2d) : runs under pal/toy_pal on
- * the RTL with the checker (rv64_core --palcode).
+ * the RTL with the checker (axpcore --palcode).
  *
  * toy_pal's ARITH handler counts the trap, records EXC_SUM, sets the FPCR
  * status bits of the exceptions it reports (SET_x) and returns past the

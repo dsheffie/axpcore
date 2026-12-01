@@ -172,7 +172,7 @@ against ES40-Emu running the same ROM/disk.
   routed to PAL so far; other faults still halt the co-sim.
 - hw_ld/hw_st have no TB yet : every type is a plain access with the
   address forced aligned (no alignment traps); type 001 = LL/SC.
-- harness : rv64_core --palcode <elf> loads the PAL image (checker
+- harness : axpcore --palcode <elf> loads the PAL image (checker
   too) and plays reset PAL (PAL_BASE, I_CTL[SDE1]) through DPI; the
   checker compares both register sets of the PALshadow pair and steps
   over the faulting instruction on PAL exception entry.
@@ -240,7 +240,7 @@ of dirty L1D lines (w_ifill_pd) is OFF behind a knob - the 21264 Icache
 is not coherent with stores and the SRM decompressor relies on it.
 
 **status 2026-11-29 : step 2e S2 (integration behind R9999_MEM) done.**
-build the knob-on variant with `rm -rf obj_dir && make VFLAGS=+define+R9999_MEM rv64_core`
+build the knob-on variant with `rm -rf obj_dir && make VFLAGS=+define+R9999_MEM axpcore`
 (machine.vh keeps it off; delete obj_dir whenever the knob changes).
 - core_l1d_l1i : r9999's sticky flush sequencer, L1D/L1I -> L2 round-robin
   arbiter (L1D pass-through in the grant cycle), r9999 l2 + l1d instances,
@@ -299,7 +299,7 @@ core_l1d_l1i, rob.vh, machine.vh) and the old path is deleted : nu_l1d.sv,
 l2_2way.sv, perfect_l1d.sv (the PERFECT_L1_CACHES L1D, old interface), the old
 mem scheduler / data queue / mdq, the store-data channel ports, the old flush
 sequencer, l1d_req_t / dq_t / mem_data_t and LG_MEM_DQ / LG_MDQ.  build : plain
-`make rv64_core` (VFLAGS still takes extra defines, e.g. +define+LSU_TRACE).
+`make axpcore` (VFLAGS still takes extra defines, e.g. +define+LSU_TRACE).
 tlb.sv stays (perfect_l1i still instantiates it); l1i_2way keeps its unused
 page-walk ports, tied off.  regression unchanged from S2 knob-on (directed,
 PAL, PRESCHK clean, csmith 1-100 90 / 1 / 2 / 7).
@@ -488,9 +488,36 @@ PAL, PRESCHK clean, csmith 1-100 90 / 1 / 2 / 7).
   alpha_ret_test 0.697 -> 0.708 IPC (old path 0.873); average fault to
   restart 7.6 -> 6.6 cycles, median 4 either way.  the remaining gap is
   elsewhere in the r9999 LSU / l1d path (to be found).
-- open (part 2) : an L1I-only IMB needs L1I fills to see dirty L1D lines
-  (L2_IFILL_PROBE), which is off by the 11-29 decision; with it off IMB
-  must keep writing back the L1D (the current FENCEI path).
+- IMB (decision dsheffie 11-29) : stays the FENCEI path (L1D write-back,
+  then the L1I flush) with L2_IFILL_PROBE off.  an L1I-only IMB needs L1I
+  fills to see dirty L1D lines (the probe); revisit when the SRM
+  decompressor runs on the RTL (2f).
+
+**status 2026-11-30 : step 2f, part 1 (ES40 platform behind the RTL) done.**
+the core is RTL, the platform is C++ : es40_board_t (the board alpha_iss
+boots SRM + Linux on) is linked into the simulator, now named axpcore (was
+rv64_core).
+- `--es40 true` (with --palcode) puts the board on the uncached port in
+  place of the uc_dev_t test device.  one board, owned by the RTL : each
+  uncached beat becomes one device access, offset and size from its byte
+  enables (loads carry them too, so side-effecting reads - UART RBR, 8259 -
+  see their real width; anything not one aligned 1/2/4/8-byte access aborts).
+- the checker models no devices (replay_board_t) : its device reads return
+  the RTL's read values in order (uncached loads wait for the ROB head, so
+  the RTL's reads are in program order and land before the checker retires
+  them) and must name the same PA and size; device writes are matched in
+  order (the RTL's land after retirement).  end of run : nothing unmatched.
+- the board's CPU view (g_plat_s) : time = RTL cycle (now_ns = 2 x cycle),
+  the interrupt lines (not yet driven into the core), pc for diagnostics.
+  no DMA : the board has no bus-master engine (a start is unmodelled).
+- toy PAL call_pal 0x9d : M_CTL <- a0 (D-stream superpages).
+- gate : pal/es40_test (kernel SP1 superpage as Linux uses it; COM1 output
+  by LSR polling with BWX byte accesses, Cchip CSC, RTC status A, 8259 mask
+  - 17 device reads, 15 writes matched); mutation-checked (replayed read
+  value and RTL write value corrupted : both caught).
+- next : the board's interrupt lines into the core (EI<38:33>, the checker
+  following the RTL's interrupt), board_tick clocked by RTL cycles, then the
+  ES40 reset path (SRM ROM, flash / toy / dpr, dqa0) on the RTL.
 
 ### phase 3 - FPGA platform + Linux on silicon
 - SoC shell for the ES40 devices (as henry : PL device models where
@@ -575,14 +602,16 @@ alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/arith_test.c -o pal/arith_test
 alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/iov_test.c -o pal/iov_test
 alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/uc_test.c -o pal/uc_test
 alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/restart_test.c -o pal/restart_test
-./rv64_core -f pal/phase1_pal --palcode pal/toy_pal
-./rv64_core -f pal/itb_test --palcode pal/toy_pal
-./rv64_core -f pal/dtb_test --palcode pal/toy_pal
-./rv64_core -f pal/intr_test --palcode pal/toy_pal
-./rv64_core -f pal/arith_test --palcode pal/toy_pal
-./rv64_core -f pal/iov_test --palcode pal/toy_pal
-./rv64_core -f pal/uc_test --palcode pal/toy_pal
-./rv64_core -f pal/restart_test --palcode pal/toy_pal
+alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/es40_test.c -o pal/es40_test
+./axpcore -f pal/phase1_pal --palcode pal/toy_pal
+./axpcore -f pal/itb_test --palcode pal/toy_pal
+./axpcore -f pal/dtb_test --palcode pal/toy_pal
+./axpcore -f pal/intr_test --palcode pal/toy_pal
+./axpcore -f pal/arith_test --palcode pal/toy_pal
+./axpcore -f pal/iov_test --palcode pal/toy_pal
+./axpcore -f pal/uc_test --palcode pal/toy_pal
+./axpcore -f pal/restart_test --palcode pal/toy_pal
+./axpcore -f pal/es40_test --palcode pal/toy_pal --es40 true
 ```
 
 

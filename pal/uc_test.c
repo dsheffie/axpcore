@@ -1,5 +1,5 @@
 /* uncached I/O space test (PALCODE.md phase 2e S5) : runs under pal/toy_pal
- * on the RTL with the checker (rv64_core --palcode).
+ * on the RTL with the checker (axpcore --palcode).
  *
  * the harness puts a test device at PA 1 << 43 (uc_dev_t in top.cc) : 256
  * bytes of scratch, then a read counter at +0x100 that returns its count and

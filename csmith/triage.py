@@ -75,7 +75,7 @@ if __name__ == '__main__':
         for test in failedtests:
             t = test.split('.out')
             job =t[0]
-            o.write('../rv64_core -f %s --maxicnt %d &> %s\n' % (job, 8*1024*1024, test)) 
+            o.write('../axpcore -f %s --maxicnt %d &> %s\n' % (job, 8*1024*1024, test)) 
 
     
     with open('timeout.txt', 'w') as o:
@@ -95,4 +95,4 @@ if __name__ == '__main__':
         for test in timeout:
             t = test.split('.')
             job =t[0] +'.' + t[1]
-            o.write('../rv64_core -f %s --maxicnt %d &> %s\n' % (job, 32*1024*1024, test)) 
+            o.write('../axpcore -f %s --maxicnt %d &> %s\n' % (job, 32*1024*1024, test)) 

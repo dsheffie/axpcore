@@ -1,5 +1,5 @@
 /* integer /V overflow trap test (PALCODE.md phase 2d) : runs under
- * pal/toy_pal on the RTL with the checker (rv64_core --palcode).
+ * pal/toy_pal on the RTL with the checker (axpcore --palcode).
  *
  * addl/v addq/v subl/v subq/v mull/v mulq/v at an overflowing and a
  * non-overflowing operand pair (boundaries : 0x7fffffff + 1, INT64_MIN - 1,

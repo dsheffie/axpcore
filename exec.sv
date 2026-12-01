@@ -2143,11 +2143,31 @@ module exec(clk,
 	     r_mq_next_tail_ptr <= n_mq_next_tail_ptr;
 	  end
      end // always_ff@ (posedge clk)
+`ifdef ENABLE_L1D_SKID
+   /* skid (r9999 dd0f734): bypass the FIFO when it is empty and a fresh AGU'd
+    * request is ready this cycle -- drive t_mem_tail straight to the L1D (which
+    * accepts combinationally and registers it into r_req2), saving the
+    * enqueue->dequeue cycle.  Not accepted -> it is enqueued as usual. */
+   wire w_skid_bypass = (r_mq_head_ptr == r_mq_tail_ptr) & r_mem_ready;
+`endif
    always_comb
      begin
 	n_mq_head_ptr = r_mq_head_ptr;
 	n_mq_tail_ptr = r_mq_tail_ptr;
 	n_mq_next_tail_ptr = r_mq_next_tail_ptr;
+`ifdef ENABLE_L1D_SKID
+	/* enqueue a fresh request only if it was NOT bypassed-and-accepted this
+	 * cycle; advance head only for requests that actually came from the FIFO */
+	if(r_mem_ready & !(w_skid_bypass & mem_req_ack))
+	  begin
+	     n_mq_tail_ptr = r_mq_tail_ptr + 'd1;
+	     n_mq_next_tail_ptr = r_mq_next_tail_ptr + 'd1;
+	  end
+	if(mem_req_ack & !w_skid_bypass)
+	  begin
+	     n_mq_head_ptr = r_mq_head_ptr + 'd1;
+	  end
+`else
 	if(r_mem_ready)
 	  begin
 	     n_mq_tail_ptr = r_mq_tail_ptr + 'd1;
@@ -2157,6 +2177,7 @@ module exec(clk,
 	  begin
 	     n_mq_head_ptr = r_mq_head_ptr + 'd1;
 	  end
+`endif
 	mem_q_empty = (r_mq_head_ptr == r_mq_tail_ptr);
 	mem_q_full = (r_mq_head_ptr != r_mq_tail_ptr) &&
 		     (r_mq_head_ptr[`LG_MQ_ENTRIES-1:0] == r_mq_tail_ptr[`LG_MQ_ENTRIES-1:0]);
@@ -2165,13 +2186,22 @@ module exec(clk,
      end // always_comb
    always_ff@(posedge clk)
      begin
+`ifdef ENABLE_L1D_SKID
+	if(r_mem_ready & !(w_skid_bypass & mem_req_ack))
+`else
 	if(r_mem_ready)
+`endif
 	  begin
 	     r_mem_q[r_mq_tail_ptr[`LG_MQ_ENTRIES-1:0]] <= t_mem_tail;
 	  end
      end
+`ifdef ENABLE_L1D_SKID
+   assign mem_req = w_skid_bypass ? t_mem_tail : r_mem_q[r_mq_head_ptr[`LG_MQ_ENTRIES-1:0]];
+   assign mem_req_valid = !mem_q_empty | r_mem_ready;
+`else
    assign mem_req = r_mem_q[r_mq_head_ptr[`LG_MQ_ENTRIES-1:0]];
    assign mem_req_valid = !mem_q_empty;
+`endif
    assign uq_wait = r_uq_wait;
    assign mq_wait = r_mq_wait;
    assign paging_active = r_paging_active;
@@ -4771,10 +4801,57 @@ always_ff@(negedge clk)
 	  end
 	if(r_start_int2)
 	  begin
-	     pt_complete(r_cycle, 
+	     pt_complete(r_cycle,
 			 {{ (32-`LG_ROB_ENTRIES){1'b0}}, int_uop2.rob_ptr});
 	  end
      end
+`endif
+
+`ifdef PIPETRACE
+   /* pipetrace memory-pipe stage events (letters in gen_html.cc), joined by
+    * rob index in top.cc.  sched_cycle of a memory op is its LSU entry (Q);
+    * S here is each address pass, again after a wake. */
+   import "DPI-C" function void pt_event(input int rob_ptr, input int letter, input longint cycle);
+   function int pt_rob(logic [`LG_ROB_ENTRIES-1:0] p);
+      return {{(32-`LG_ROB_ENTRIES){1'b0}}, p};
+   endfunction
+   always_ff@(negedge clk)
+     begin
+	if(!reset)
+	  begin
+	     if(t_pop_mem_uq)
+	       begin
+		  pt_event(pt_rob(t_mem_uq.rob_ptr), "Q", r_cycle);
+	       end
+	     if(t_mem_issue_addr)
+	       begin
+		  pt_event(pt_rob(t_picked_mem_uop.rob_ptr), "S", r_cycle);
+	       end
+	     if(mem_blk_valid)
+	       begin
+		  pt_event(pt_rob(mem_rsp_rob_ptr),
+			   (mem_blk_code == BLK_MISS) ? "B" :
+			   (mem_blk_code == BLK_ST_CONFLICT) ? "X" :
+			   (mem_blk_code == BLK_SB_CONFLICT) ? "W" :
+			   (mem_blk_code == BLK_UNCACHEABLE) ? "U" : "D", r_cycle);
+	       end
+	     if(mem_wake_valid && r_mem_sched_valid[mem_rsp_lsu_idx])
+	       begin
+		  pt_event(pt_rob(r_mem_sched_uops[mem_rsp_lsu_idx].rob_ptr), "K", r_cycle);
+	       end
+	     for(integer i = 0; i < N_MEM_SCHED_ENTRIES; i = i + 1)
+	       begin
+		  if(t_blk_release[i] && r_mem_sched_valid[i])
+		    begin
+		       pt_event(pt_rob(r_mem_sched_uops[i].rob_ptr), "K", r_cycle);
+		    end
+	       end
+	     if(r_sd_go)
+	       begin
+		  pt_event(pt_rob(r_sd_rob), "Z", r_cycle);
+	       end
+	  end
+     end // always_ff@ (negedge clk)
 `endif
 
 endmodule

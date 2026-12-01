@@ -1,6 +1,8 @@
 
 #include "top.hh"
 #include "alpha_interp.hh"
+#include "es40_board.hh"
+#include <deque>
 #include <queue>
 #include <signal.h>
 #include <setjmp.h>
@@ -69,7 +71,7 @@ static std::map<int,uint64_t> fault_to_restart_distribution;
 static std::map<int,uint64_t> mmu_walk_lat;
 
 static uint64_t l1d_stall_reasons[8] = {0};
-static bool enable_checker = true, use_checkpoint = false;
+static bool enable_checker = true, use_checkpoint = false, use_es40 = false;
 
 static long long mispred_cycle = -1L;
 void record_exec_mispred(long long curr_cycle) {
@@ -281,6 +283,115 @@ static bool uc_logs_equal() {
   }
   return ok;
 }
+/* --es40 : the ES40 platform behind the RTL - the core is RTL, the platform
+ * is C++ (es40_board_t, the board alpha_iss boots SRM + Linux on).  there is
+ * ONE board and the RTL owns it : its uncached beats become device accesses
+ * (the byte enables give offset and size, for loads too, so side-effecting
+ * reads see their real width).  the checker models no devices : its device
+ * reads replay the values the RTL's reads got, in order (uncached loads wait
+ * for the ROB head, so the RTL's reads are in program order and land before
+ * the checker retires them), and its device writes are compared with the
+ * RTL's in order (the RTL's land after retirement, so either side may lead).
+ * the board's view of the CPU (g_plat_s) carries its time base, the
+ * interrupt lines and the pc for its diagnostics. */
+static alpha_state_t g_plat_s;
+static es40_board_t *g_plat = nullptr;
+struct io_op_t {
+  uint64_t pa;
+  int bytes;
+  uint64_t v;
+};
+static std::deque<io_op_t> g_rtl_io_rd, g_rtl_io_wr, g_chk_io_wr;
+static uint64_t g_io_reads = 0, g_io_writes = 0;
+
+static void io_mismatch(const char *what, const io_op_t *chk, const io_op_t *rtl) {
+  std::cout << "device " << what << " differs :";
+  if(chk) {
+    std::cout << std::hex << " checker pa " << chk->pa << " (" << std::dec << chk->bytes << ")" << std::hex << " v " << chk->v;
+  }
+  else {
+    std::cout << " checker none";
+  }
+  if(rtl) {
+    std::cout << std::hex << " rtl pa " << rtl->pa << " (" << std::dec << rtl->bytes << ")" << std::hex << " v " << rtl->v;
+  }
+  else {
+    std::cout << " rtl none";
+  }
+  std::cout << std::dec << std::endl;   /* abort() drops buffered output */
+  abort();
+}
+
+/* match the oldest unmatched device writes of each side */
+static void io_writes_match() {
+  while(not(g_rtl_io_wr.empty()) and not(g_chk_io_wr.empty())) {
+    const io_op_t &a = g_chk_io_wr.front(), &b = g_rtl_io_wr.front();
+    if((a.pa != b.pa) or (a.bytes != b.bytes) or (a.v != b.v)) {
+      io_mismatch("write", &a, &b);
+    }
+    g_chk_io_wr.pop_front();
+    g_rtl_io_wr.pop_front();
+    ++g_io_writes;
+  }
+}
+
+/* one RTL uncached beat : 16-byte aligned addr, mask = byte enables */
+static void plat_beat(uint64_t addr, bool st, uint8_t *data, uint16_t mask) {
+  int off = (mask == 0) ? 0 : __builtin_ctz(mask);
+  int bytes = __builtin_popcount(mask);
+  bool ok = (mask != 0) && ((mask >> off) == ((1U << bytes) - 1)) &&
+    ((bytes == 1) || (bytes == 2) || (bytes == 4) || (bytes == 8)) && ((off % bytes) == 0);
+  if(not(ok)) {
+    std::cerr << "es40 : uncached beat " << std::hex << addr << " mask " << mask << std::dec
+	      << " is not one aligned 1/2/4/8-byte access\n";
+    abort();
+  }
+  io_op_t op;
+  op.pa = addr + off;
+  op.bytes = bytes;
+  op.v = 0;
+  if(st) {
+    memcpy(&op.v, data + off, bytes);
+    g_plat->io_write(op.pa, op.v, bytes);
+    g_rtl_io_wr.push_back(op);
+    io_writes_match();
+  }
+  else {
+    op.v = g_plat->io_read(op.pa, bytes);
+    memcpy(data + off, &op.v, bytes);
+    g_rtl_io_rd.push_back(op);
+  }
+}
+
+/* the checker's board : no devices, the RTL's results */
+struct replay_board_t : public board_t {
+  uint64_t io_read(uint64_t pa, int bytes) override {
+    io_op_t chk;
+    chk.pa = pa;
+    chk.bytes = bytes;
+    chk.v = 0;
+    if(g_rtl_io_rd.empty()) {
+      io_mismatch("read", &chk, nullptr);
+    }
+    io_op_t rtl = g_rtl_io_rd.front();
+    if((rtl.pa != pa) or (rtl.bytes != bytes)) {
+      io_mismatch("read", &chk, &rtl);
+    }
+    g_rtl_io_rd.pop_front();
+    ++g_io_reads;
+    return rtl.v;
+  }
+  void io_write(uint64_t pa, uint64_t v, int bytes) override {
+    io_op_t op;
+    op.pa = pa;
+    op.bytes = bytes;
+    op.v = v & ((bytes == 8) ? ~0UL : ((1UL << (8*bytes)) - 1));
+    g_chk_io_wr.push_back(op);
+    io_writes_match();
+  }
+};
+static replay_board_t g_replay_board;
+
 static bool g_pal_en = false;
 static uint64_t g_pal_base = 0;
 static uint64_t g_i_ctl = 0;
@@ -803,7 +914,7 @@ static void pmu_report() {
 }
 static uint64_t record_insns_retired = 0;
 
-static int pl_regs[64] = {0};
+static int64_t pl_regs[64] = {0};
 
 struct pt_ {
   static const uint64_t NI = (~0UL);
@@ -813,19 +924,11 @@ struct pt_ {
   uint64_t sched;
   uint64_t complete;
   uint64_t retire;
-  uint64_t l1d_p1_hit;
-  uint64_t l1d_p1_miss;
-  uint64_t l1d_replay;
-  bool maybe_alias;
-  std::list<uint64_t> l1d_blocks;
-  std::list<uint64_t> l1d_sd;
+  std::list<std::pair<uint64_t, char>> events;
   void clear() {
     fetch = alloc = sched = NI;
     complete = retire = NI;
-    maybe_alias = false;
-    l1d_p1_hit = l1d_p1_miss = l1d_replay = NI;
-    l1d_blocks.clear();
-    l1d_sd.clear();
+    events.clear();
   }
 };
 
@@ -855,49 +958,12 @@ void pt_sched(long long cycle, int rob_id) {
   }
 }
 
-void pt_l1d_pass1_hit(long long cycle, int rob_id) {
+/* pipetrace stage events (+define+PIPETRACE hooks in exec.sv / l1d.sv, letters
+ * in gen_html.cc), appended to the rob slot's record, cleared at allocation */
+extern "C" void pt_event(int rob_id, int letter, long long cycle) {
   if(pl != nullptr) {
     auto &r = records[rob_id & (ROB_ENTRIES-1)];
-    r.l1d_p1_hit = cycle;
-  }
-}
-
-void pt_l1d_pass1_miss(long long cycle, int rob_id, int maybe_alias,
-		       unsigned long long va,
-		       unsigned long long pa) {
-  if(pl != nullptr) {
-    auto &r = records[rob_id & (ROB_ENTRIES-1)];
-    r.l1d_p1_miss = cycle;
-    r.maybe_alias = maybe_alias;
-    // if(maybe_alias) {
-    //   std::cout << "op at " << std::hex << r.pc
-    // 		<< std::dec
-    // 		<<" could alias\n";
-    //   uint64_t m = (1UL<<14)-1;
-    //   std::cout << "va = " << std::hex << (va & m) << " , pa "
-    // 		<<  (pa & m) << std::dec << "\n";
-    // }
-  }
-}
-
-void pt_l1d_blocked(long long cycle, int rob_id, int why) {
-  if(pl != nullptr) {
-    auto &r = records[rob_id & (ROB_ENTRIES-1)];
-    r.l1d_blocks.push_back(cycle);
-  }
-}
-
-void pt_l1d_replay(long long cycle, int rob_id) {
-  if(pl != nullptr) {
-    auto &r = records[rob_id & (ROB_ENTRIES-1)];
-    r.l1d_replay = cycle;
-  }
-}
-
-void pt_l1d_store_data_ready(long long cycle, int rob_id) {
-  if(pl != nullptr) {
-    auto &r = records[rob_id & (ROB_ENTRIES-1)];
-    r.l1d_sd.push_back(cycle);
+    r.events.emplace_back(static_cast<uint64_t>(cycle), static_cast<char>(letter));
   }
 }
 
@@ -940,24 +1006,16 @@ void pt_retire(long long cycle,
       else {
 	insn = get_insn(r.pc, s);
       }
-      opcode = insn & 127;
+      opcode = insn >> 26;
       auto disasm = getAsmString(r.pc, page_table_root, paging_active);
-      riscv_t m(insn);
-      if(opcode == 0x3 ) {
+      /* alpha memory format loads/stores (not lda/ldah) : EA = Rb + disp16.
+       * pl_regs holds the retired integer GPRs, so this is the
+       * architectural Rb at retirement - wrong when the op overwrote its
+       * own base (ldq rX, d(rX)). */
+      if(((opcode >= 0x0a) && (opcode <= 0x0f)) || ((opcode >= 0x20) && (opcode <= 0x2f))) {
 	std::stringstream ss;
-	int32_t disp = m.l.imm11_0;
-	if((insn>>31)&1) {
-	  disp |= 0xfffff000;
-	}
-	uint32_t ea = disp + pl_regs[m.l.rs1];
-	ss << std::hex << ea << std::dec;
-	disasm += " EA :  " + ss.str();
-      }
-      else if(opcode == 0x23) {
-	std::stringstream ss;
-	int32_t disp = m.s.imm4_0 | (m.s.imm11_5 << 5);
-	disp |= ((insn>>31)&1) ? 0xfffff000 : 0x0;
-	uint32_t ea = disp + pl_regs[m.s.rs1];
+	int64_t disp = static_cast<int16_t>(insn & 0xffff);
+	uint64_t ea = disp + static_cast<uint64_t>(pl_regs[(insn >> 16) & 31]);
 	ss << std::hex << ea << std::dec;
 	disasm += " EA :  " + ss.str();
       }
@@ -969,12 +1027,8 @@ void pt_retire(long long cycle,
 		 r.sched,
 		 r.complete,
 		 r.retire,
-		 r.l1d_p1_hit,
-		 r.l1d_p1_miss,
-		 r.l1d_replay,
-		 r.l1d_blocks,
-		 r.l1d_sd,
-		 false);
+		 false,
+		 r.events);
     }
   }
   ++record_insns_retired;  
@@ -1154,6 +1208,7 @@ int main(int argc, char **argv) {
       ("isdump,d", po::value<bool>(&use_checkpoint)->default_value(false), "is a dump")
       ("file,f", po::value<std::string>(&rv32_binary), "mips binary")
       ("palcode", po::value<std::string>(&palimage), "alpha PAL image (ELF, 32KB-aligned entry = PAL_BASE) : real CALL_PAL / OPCDEC dispatch")
+      ("es40", po::value<bool>(&use_es40)->default_value(false), "with --palcode : the ES40 platform (es40_board_t) on the uncached port, not the test device")
       ("heartbeat,h", po::value<uint64_t>(&heartbeat)->default_value(1UL<<24), "heartbeat for stats")
       ("memlat,m", po::value<uint64_t>(&mem_lat)->default_value(4), "memory latency")
       ("pipelog,p", po::value<std::string>(&pipelog), "log for pipeline tracing")
@@ -1218,7 +1273,6 @@ int main(int argc, char **argv) {
   std::string tip_name = rv32_binary + "-tip.txt";
   std::string branch_name = rv32_binary + "-branch_info.txt";
   
-  initCapstone();
   tb = new Vcore_l1d_l1i;
   uint64_t last_match_pc = 0;
   uint64_t last_retire = 0, last_check = 0, last_restart = 0;
@@ -1263,6 +1317,10 @@ int main(int argc, char **argv) {
       ssa->board_mode = true;
       ssa->ram_size = 1UL << 32;
       ssa->board = &g_iss_dev;
+      if(use_es40) {
+	g_plat = new es40_board_t(&g_plat_s, 28);
+	ssa->board = &g_replay_board;
+      }
       ssa->dtb_identity = false;
       /* the l1d answers a load to R31 (prefetch) before any fault check;
        * the 21264 "may" fault it (HRM 2.6) - keep the checker with the RTL */
@@ -1939,7 +1997,13 @@ int main(int argc, char **argv) {
       //req.addr, req.tag);
 
       if(req.uncached) {
-	g_rtl_dev.beat(req.addr, req.is_store, reinterpret_cast<uint8_t*>(req.data), req.mask);
+	if(g_plat) {
+	  g_plat_s.icnt = cycle;
+	  plat_beat(req.addr, req.is_store, reinterpret_cast<uint8_t*>(req.data), req.mask);
+	}
+	else {
+	  g_rtl_dev.beat(req.addr, req.is_store, reinterpret_cast<uint8_t*>(req.data), req.mask);
+	}
 	if(not(req.is_store)) {
 	  memcpy(tb->mem_rsp_load_data, req.data, 16);
 	}
@@ -2031,6 +2095,17 @@ int main(int argc, char **argv) {
 	std::cout << "checker I/O equal rtl I/O (" << g_rtl_dev.log.size() << " ops)\n";
       }
       else {
+	mem_eq = 1;
+      }
+    }
+    if(g_plat) {
+      /* every RTL device read was replayed and every write matched */
+      if(g_rtl_io_rd.empty() and g_rtl_io_wr.empty() and g_chk_io_wr.empty()) {
+	std::cout << "checker device ops equal rtl device ops (" << g_io_reads << " reads, " << g_io_writes << " writes)\n";
+      }
+      else {
+	std::cout << "device ops left unmatched : rtl reads " << g_rtl_io_rd.size() << ", rtl writes "
+		  << g_rtl_io_wr.size() << ", checker writes " << g_chk_io_wr.size() << "\n";
 	mem_eq = 1;
       }
     }
@@ -2372,7 +2447,6 @@ int main(int argc, char **argv) {
     delete pl;
   }
   //delete tb;
-  stopCapstone();
   delete tb;
   exit(EXIT_SUCCESS);
 }

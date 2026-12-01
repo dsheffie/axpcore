@@ -1,5 +1,5 @@
 /* DTB / D-stream trap test (PALCODE.md phase 2c, D side) : runs under
- * pal/toy_pal on the RTL with the checker (rv64_core --palcode), where both
+ * pal/toy_pal on the RTL with the checker (axpcore --palcode), where both
  * translate data through the 21264 DTB that toy_pal refills.
  *
  *  - every data page is reached through DTB misses (identity map)

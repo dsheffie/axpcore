@@ -318,3 +318,9 @@ pal_set_ast:
 	/* ASTER and ASTRR <- a0 (both fields, PCTX index | 0x06) */
 	hw_mtpr	16, EV6_PCTX | 0x06
 	hw_ret	23
+
+	.org	PAL_CALLPAL_UNPRIV + (0x1d << 6)
+pal_set_mctl:
+	/* M_CTL <- a0 (SPE<3:1> : D-stream superpages, es40_test) */
+	hw_mtpr	16, EV6_M_CTL
+	hw_ret	23

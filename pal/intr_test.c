@@ -1,5 +1,5 @@
 /* FEN / interrupt test (PALCODE.md phase 2d) : runs under pal/toy_pal on
- * the RTL with the checker (rv64_core --palcode).
+ * the RTL with the checker (axpcore --palcode).
  *
  *  - FEN : with PCTX[FPE] clear an FP instruction traps; toy_pal enables FP
  *    and re-runs it, so the result is still right and exactly one FEN is taken

@@ -41,7 +41,7 @@ LIBS =  $(EXTRA_LD) -lpthread
 
 DEP = $(OBJ:.o=.d)
 
-EXE = rv64_core
+EXE = axpcore
 
 .PHONY : all clean
 

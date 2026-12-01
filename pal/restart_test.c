@@ -1,5 +1,5 @@
 /* color-based restart test (PALCODE.md phase 2e S4) : runs under pal/toy_pal
- * on the RTL with the checker (rv64_core --palcode).
+ * on the RTL with the checker (axpcore --palcode).
  *
  * a restart no longer waits for the memory system to go quiet : dead loads
  * of the flushed color stay in flight and their answers are dropped as

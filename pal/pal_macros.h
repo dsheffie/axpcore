@@ -67,6 +67,7 @@
 .equ	EV6_IC_FLUSH,  0x13
 .equ	EV6_I_CTL,     0x11
 .equ	EV6_PCTX,      0x40	/* | field select : 1 ASN, 2 ASTER, 4 ASTRR, 8 PPCE, 0x10 FPE */
+.equ	EV6_M_CTL,     0x28
 .equ	EV6_DTB_TAG0,  0x20
 .equ	EV6_DTB_PTE0,  0x21
 .equ	EV6_DTB_IA,    0xa3

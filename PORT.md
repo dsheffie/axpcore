@@ -111,7 +111,7 @@ qemu-alpha ./alpha_test > a.txt ; ./alpha_iss -f alpha_test > b.txt ; diff a.txt
 ## THE SWITCHOVER IS DONE : alpha RTL runs compiled code in co-sim
 
 `make` with `` `define ALPHA `` (machine.vh, now on) builds the alpha
-core.  first co-sim milestone: `./rv64_core -f alpha_cosim_test` runs
+core.  first co-sim milestone: `./axpcore -f alpha_cosim_test` runs
 42302 instructions in lockstep with execAlpha - all four checksums
 identical to the ISS/qemu reference, **zero checker mismatches,
 final 4GB memory-image compare clean**.
@@ -140,7 +140,7 @@ what the switchover added:
 
 - rv64 : comment out `` `define ALPHA `` in machine.vh and rebuild;
   cmov_test + csmith test-0 were green at the switchover commit
-- alpha : ./rv64_core -f alpha_cosim_test (checker on by default)
+- alpha : ./axpcore -f alpha_cosim_test (checker on by default)
 - 0x83-convention binaries (alpha_test, csmith/glibc) are for
   ISS-vs-qemu only - on RTL the callsys registers are invisible to
   the monitor path
@@ -168,7 +168,7 @@ all of L2).  the core itself is healthy.
 ## csmith-on-RTL fuzzing (LIVE BUG UNDER INVESTIGATION)
 
 pipeline : csmith -> host gcc run (checksum oracle) -> alpha_iss
-(golden) -> rv64_core co-sim (checker on).  needs the freestanding
+(golden) -> axpcore co-sim (checker on).  needs the freestanding
 shim (shim/ : mini printf/string/assert + htif crt) and the
 **integer division helpers in the alpha division ABI**
 (shim/alpha_div.S : dividend $24, divisor $25, result $27, ra $23 -
@@ -356,7 +356,7 @@ G=1024, PDP-11 16-bit word swap in memory, ties-away rounding,
 reserved-operand traps) wrapped around softfloat.  deferred - Linux
 userland is IEEE.  this is the FPU piece FIX/full-EV6 does NOT need.
 
-build : `make alpha_iss` (standalone engine) or `make` (rv64_core
+build : `make alpha_iss` (standalone engine) or `make` (axpcore
 co-sim); both link softfloat.a (auto-built via the SF_LIB rule).
 
 ## conventions

@@ -827,6 +827,8 @@ endfunction
    logic [N_LSU-1:0] 	 r_sb_scok;       /* STx_C: lock flag held at the address pass */
    logic [63:0] 	 r_sb_data[N_LSU-1:0];
    logic 		 t_sb_wr;
+   /* pipetrace: the port-2 / port-1 outcome for this cycle's op (0 = none) */
+   logic [7:0] 		 t_pt2, t_pt1;
    logic 		 t_p2_ok, t_p2_accept;
    /* hit-under-miss: the port-2 request was read from the set being filled */
    logic 		 r_fill_conflict2;
@@ -1104,6 +1106,39 @@ endfunction
 	  begin
 	     $display("cycle %0d : current restart color is %0d but ingesting %0d", r_cycle, restart_color, core_mem_req.restart_id);
 	     $stop();
+	  end
+     end // always_ff@ (negedge clk)
+`endif
+
+`ifdef PIPETRACE
+   import "DPI-C" function void pt_event(input int rob_ptr, input int letter, input longint cycle);
+   always_ff@(negedge clk)
+     begin
+	if(!reset && (t_pt2 != 8'd0))
+	  begin
+	     pt_event({{(32-`LG_ROB_ENTRIES){1'b0}}, r_req2.rob_ptr}, {24'd0, t_pt2}, {32'd0, r_cycle});
+	  end
+	if(!reset && (t_pt1 != 8'd0))
+	  begin
+	     pt_event({{(32-`LG_ROB_ENTRIES){1'b0}}, r_req.rob_ptr}, {24'd0, t_pt1}, {32'd0, r_cycle});
+	  end
+	/* L1D-miss path of a load (the owner is r_req; stores/commits are skipped --
+	 * a commit's rob_ptr is stale) */
+	if(!reset && t_pop_mq && !t_mem_head.is_store && !t_mem_head.commit)
+	  begin
+	     pt_event({{(32-`LG_ROB_ENTRIES){1'b0}}, t_mem_head.rob_ptr}, "O", {32'd0, r_cycle});
+	  end
+	if(!reset && t_direct_fill)
+	  begin
+	     pt_event({{(32-`LG_ROB_ENTRIES){1'b0}}, r_req2.rob_ptr}, "E", {32'd0, r_cycle});
+	  end
+	if(!reset && n_mem_req_valid && !r_mem_req_valid && !r_req.is_store && !t_direct_fill)
+	  begin
+	     pt_event({{(32-`LG_ROB_ENTRIES){1'b0}}, r_req.rob_ptr}, (n_mem_req_opcode == MEM_LW) ? "E" : "Y", {32'd0, r_cycle});
+	  end
+	if(!reset && (r_state == HANDLE_RELOAD) && !r_req.is_store)
+	  begin
+	     pt_event({{(32-`LG_ROB_ENTRIES){1'b0}}, r_req.rob_ptr}, "J", {32'd0, r_cycle});
 	  end
      end // always_ff@ (negedge clk)
 `endif
@@ -1954,6 +1989,8 @@ endfunction
 	n_core_mem_st_done_valid = 1'b0;
 	n_core_mem_st_done_idx = r_req.lsu_idx;
 	t_sb_wr = 1'b0;
+	t_pt2 = 8'd0;
+	t_pt1 = 8'd0;
 	t_p2_accept = 1'b0;
 	/* port-2 accept conditions shared by ACTIVE and hit-under-miss */
 	t_req_stale = core_mem_req_valid && !core_mem_req.commit && (core_mem_req.restart_id != restart_color);
@@ -2142,6 +2179,7 @@ endfunction
 		    else if(r_req2.lsu_hold && !r_req2.is_store && !t_remapped_req2.cached && !w_req2_nonspec)
 		      begin
 			 /* uncached simple load, still speculative: back to the LSU */
+			 t_pt2 = "U";
 			 n_core_mem_blk_valid = 1'b1;
 			 n_core_mem_rsp.blk = BLK_UNCACHEABLE;
 		      end
@@ -2154,6 +2192,7 @@ endfunction
 		    else if(t_sb_fwd && r_req2.lsu_hold)
 		      begin
 			 /* store->load forward (t_data2 already merged) */
+			 t_pt2 = "V";
 			 n_core_mem_rsp.data = t_rsp_data2[`M_WIDTH-1:0];
 			 n_core_mem_rsp.dst_valid = r_req2.dst_valid;
 			 n_core_mem_rsp.bad_addr = r_req2.bad_addr;
@@ -2181,6 +2220,7 @@ endfunction
 			 $display("cycle %d port2 hit for uuid %d, addr %x, data %x", 
 				  r_cycle, r_req2.uuid, r_req2.addr, t_rsp_data2);
 `endif
+			 t_pt2 = "H";
 			 n_core_mem_rsp.data = t_rsp_data2[`M_WIDTH-1:0];
                          n_core_mem_rsp.dst_valid = t_rsp_dst_valid2;
 			 if(!r_req2.is_store)
@@ -2224,6 +2264,7 @@ endfunction
 			   begin
 			      n_cache_accesses = r_cache_accesses + 'd1;
 			   end
+			 t_pt2 = r_req2.is_store ? 8'd0 : "M";
 			 /* cacheable simple load: hand it back to the LSU with a block
 			  * code; the MQ entry only fetches the line and sends the wakeup */
 			 if(r_req2.lsu_hold && t_remapped_req2.cached)
@@ -2328,6 +2369,7 @@ endfunction
 			   end
 			 else
 			   begin
+			      t_pt1 = "P";
 			      n_core_mem_rsp.data = t_rsp_data[`M_WIDTH-1:0];
 			      n_core_mem_rsp.dst_valid = t_rsp_dst_valid;
 			      n_core_mem_rsp_valid = 1'b1;
@@ -2562,6 +2604,7 @@ endfunction
 		  begin
 		     if(w_fill_bypass)
 		       begin
+			  t_pt1 = "P";
 			  if(r_got_req2)
 			    begin
 			       n_fill_rsp_pend = 1'b1;
@@ -2601,6 +2644,7 @@ endfunction
 	       if(mem_rsp_valid)
 		 begin
 		    //$display("data returns for uncached load");
+		    t_pt1 = "P";
 		    n_core_mem_rsp.data = t_rsp_data[`M_WIDTH-1:0];
                     n_core_mem_rsp.dst_valid = r_req.dst_valid & !mem_rsp_bad;
 		    n_core_mem_rsp.bad_addr = r_req.bad_addr;		    

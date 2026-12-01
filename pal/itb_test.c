@@ -1,5 +1,5 @@
 /* ITB substrate test (PALCODE.md phase 2c, I-side) : runs under
- * pal/toy_pal on the RTL with the checker (rv64_core --palcode), where
+ * pal/toy_pal on the RTL with the checker (axpcore --palcode), where
  * the checker takes the real 21264 path (ITB, superpages, traps).
  *
  *  - every page is reached through ITB misses that toy_pal fills with

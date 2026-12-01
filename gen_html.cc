@@ -166,23 +166,15 @@ int main(int argc, char *argv[]) {
        << "\"" << rec.fetch_cycle << "\":\"F\","
        << "\"" << rec.alloc_cycle << "\":\"A\","
        << "\"" << rec.sched_cycle << "\":\"S\",";
-
-    for(uint64_t c : rec.l1d_blocks) {
-      ss << "\"" << c << "\":\"B\",";
-    }
-    
-    for(uint64_t c : rec.l1d_sd) {
-      ss << "\"" << c << "\":\"Z\",";
-    }
-
-    if(rec.p1_hit_cycle != (~0UL)) {
-      ss << "\"" << rec.p1_hit_cycle << "\":\"H\",";
-    }
-    if(rec.p1_miss_cycle != (~0UL)) {
-      ss << "\"" << rec.p1_miss_cycle << "\":\"M\",";
-    }
-    if(rec.l1d_replay != (~0UL)) {
-      ss << "\"" << rec.l1d_replay << "\":\"L\",";
+    /* memory-pipe stage events (a later event in the same cycle wins the cell):
+     *   Q LSU entry   S LSU issue (address pass; again after a wake)
+     *   H port-2 hit  V port-2 store->load forward  M port-2 miss (to the MQ)
+     *   B blocked: miss   X blocked: MQ store   W blocked: LSU store   D blocked: LSU store data
+     *   U blocked: uncached, not yet at the ROB head
+     *   K wakeup      O MQ head pops the load   E / Y line fill / uncached load sent
+     *   J fill reload pass   P port-1 (MQ) data return   Z store data captured */
+    for(const auto &e : rec.events) {
+      ss << "\"" << e.first << "\":\"" << e.second << "\",";
     }
     ss << "\"" << rec.complete_cycle << "\":\"C\","
        << "\"" << rec.retire_cycle << "\":\"R\""                  

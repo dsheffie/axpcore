@@ -27,7 +27,12 @@
 
 `define LG_INT_SCHED0_ENTRIES 3
 `define LG_INT_SCHED1_ENTRIES 2
-`define LG_MEM_SCHED_ENTRIES 2
+`define LG_MEM_SCHED_ENTRIES 3
+/* L1D request skid (r9999 ENABLE_L1D_SKID, dd0f734): exec's request FIFO is
+ * bypassed when empty and the L1D can accept -- the AGU'd request goes to the
+ * L1D the same cycle (-1 cycle load-to-use); it enqueues as before when the L1D
+ * is busy.  Comment out for the plain enqueue-then-dequeue path. */
+`define ENABLE_L1D_SKID 1
 
 
 //direction predictor: gshare, or (ENABLE_TAGE) r9999's mini-TAGE -- the PHT becomes a

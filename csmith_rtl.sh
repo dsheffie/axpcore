@@ -2,7 +2,7 @@
 # csmith co-sim on the alpha RTL.  three-way chain per seed :
 #   host gcc x86 run        = checksum oracle
 #   alpha_iss               = golden model (validates shim/div/codegen)
-#   rv64_core (alpha co-sim)= device under test, checker on
+#   axpcore (alpha co-sim)= device under test, checker on
 # usage: ./csmith_rtl.sh [count] [first_seed]
 N=${1:-20}
 SEED0=${2:-1000}
@@ -45,7 +45,7 @@ for ((i=0; i<N; i++)); do
 	cp $DIR/t.c $DIR/issfail_$seed.c
 	continue
     fi
-    rtl_raw=$(timeout 600 ./rv64_core -f $DIR/t_axp 2>&1)
+    rtl_raw=$(timeout 600 ./axpcore -f $DIR/t_axp 2>&1)
     rtl=$(echo "$rtl_raw" | grep "^checksum")
     memok=$(echo "$rtl_raw" | grep -c "checker mem equal rtl mem")
     bad=$(echo "$rtl_raw" | grep -c "mismatch")

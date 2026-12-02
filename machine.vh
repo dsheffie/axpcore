@@ -56,8 +56,10 @@
  `define GBL_HIST_LEN 16
 `endif
 
-//page size
-`define LG_PG_SZ 12
+/* page size : the 21264's 8KB base page (granularity hints only make bigger
+ * pages).  the VIPT caches take their tag down to it and alias on the index
+ * bits above it (l1d, l1i_2way, l2 probe colours) */
+`define LG_PG_SZ 13
 
 /* 8: 64 arch registers (r0-r31, f0-f31), each of the 128 rename names
  * has an ALU-bank and a MEM-bank copy */

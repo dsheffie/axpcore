@@ -129,9 +129,19 @@ module l1i_2way(clk,
    localparam L1I_CL_LEN_BITS = 1 << (`LG_L1D_CL_LEN + 3);
    localparam LG_WORDS_PER_CL = `LG_L1D_CL_LEN - 2;
    localparam WORDS_PER_CL = 1<<LG_WORDS_PER_CL;
-   localparam N_TAG_BITS = `PA_WIDTH - `LG_L1I_NUM_SETS - `LG_L1D_CL_LEN;
    localparam IDX_START = `LG_L1D_CL_LEN;
    localparam IDX_STOP  = `LG_L1D_CL_LEN + `LG_L1I_NUM_SETS;
+   /* VIPT alias handling (r9999 l1i.sv): a way can be bigger than a page (32KB
+    * ways, 8KB Alpha pages), so the index bits above the page offset are VA bits
+    * that translation changes.  The tag starts at LG_PG_SZ, so it carries those
+    * alias bits and an aliased lookup MISSES; the refill is written at the miss's
+    * VA index (r_miss_pc), where the re-lookup reads.  Indexing the refill by PA
+    * instead put it in a set the lookup never reads: the fetch missed for ever
+    * (Linux's aboot on the ES40, 12-01).  Read-only cache : a synonym is a
+    * harmless duplicate line, and IMB / IC_FLUSH invalidate the whole cache.
+    * Cache way <= page : TAG_LSB == IDX_STOP, the old tag. */
+   localparam TAG_LSB = (IDX_STOP < `LG_PG_SZ) ? IDX_STOP : `LG_PG_SZ;
+   localparam N_TAG_BITS = `PA_WIDTH - TAG_LSB;
    localparam WORD_START = 2;
    localparam WORD_STOP = WORD_START+LG_WORDS_PER_CL;
    localparam N_FQ_ENTRIES = 1 << `LG_FQ_ENTRIES;
@@ -610,8 +620,8 @@ endfunction
      end
 
 
-   wire w_hit0 = w_valid_out0 ? w_tag_out0 == w_tlb_pc[`PA_WIDTH-1:IDX_STOP] : 1'b0;
-   wire	w_hit1 = w_valid_out1 ? w_tag_out1 == w_tlb_pc[`PA_WIDTH-1:IDX_STOP] : 1'b0;   
+   wire w_hit0 = w_valid_out0 ? w_tag_out0 == w_tlb_pc[`PA_WIDTH-1:TAG_LSB] : 1'b0;
+   wire	w_hit1 = w_valid_out1 ? w_tag_out1 == w_tlb_pc[`PA_WIDTH-1:TAG_LSB] : 1'b0;   
    wire	w_hit = w_hit0 | w_hit1;
    wire [127:0]	w_array = w_hit0 ? w_array_out0 : w_array_out1;
    wire [(`N_PD_BITS*WORDS_PER_CL)-1:0] w_jump = w_hit0 ? w_jump_out0 : w_jump_out1;
@@ -817,7 +827,7 @@ endfunction
 	  ACTIVE:
 	    begin
 	       t_cache_idx = r_pc[IDX_STOP-1:IDX_START];
-	       t_cache_tag = r_pc[(`PA_WIDTH-1):IDX_STOP];
+	       t_cache_tag = r_pc[(`PA_WIDTH-1):TAG_LSB];
 	       /* accessed with this address */
 	       n_cache_pc = r_pc;
 	       n_req = 1'b1;
@@ -990,7 +1000,7 @@ endfunction
 			      t_push_insn4 = 1'b1;
 			      t_cache_idx = r_cache_idx + 'd1;
 			      n_cache_pc = w_cache_pc16;
-			      t_cache_tag = n_cache_pc[(`PA_WIDTH-1):IDX_STOP];
+			      t_cache_tag = n_cache_pc[(`PA_WIDTH-1):TAG_LSB];
 			      n_pc = w_cache_pc20;
 			      t_update_spec_hist = |t_any_branch;
 			   end
@@ -999,7 +1009,7 @@ endfunction
 			      t_push_insn3 = 1'b1;
 			      n_cache_pc = w_cache_pc12;
 			      n_pc = w_cache_pc16;
-			      t_cache_tag = n_cache_pc[(`PA_WIDTH-1):IDX_STOP];
+			      t_cache_tag = n_cache_pc[(`PA_WIDTH-1):TAG_LSB];
 			      t_update_spec_hist = |t_any_branch;			      
 			      if(t_insn_idx != 0)
 				begin
@@ -1011,7 +1021,7 @@ endfunction
 			   begin
 			      t_push_insn2 = 1'b1;
 			      n_cache_pc = w_cache_pc8;
-			      t_cache_tag = n_cache_pc[(`PA_WIDTH-1):IDX_STOP];
+			      t_cache_tag = n_cache_pc[(`PA_WIDTH-1):TAG_LSB];
 			      n_pc = w_cache_pc12;
 			      t_update_spec_hist = |t_any_branch;
 			      if(t_insn_idx == 2)
@@ -1053,7 +1063,7 @@ endfunction
 	  RELOAD_TURNAROUND:
 	    begin
 	       t_cache_idx = r_miss_pc[IDX_STOP-1:IDX_START];
-	       t_cache_tag = r_miss_pc[(`PA_WIDTH-1):IDX_STOP];
+	       t_cache_tag = r_miss_pc[(`PA_WIDTH-1):TAG_LSB];
 	       if(n_flush_req)
 		 begin
 		    n_flush_req = 1'b0;
@@ -1101,7 +1111,7 @@ endfunction
 	  WAIT_FOR_NOT_FULL:
 	    begin
 	       t_cache_idx = r_miss_pc[IDX_STOP-1:IDX_START];
-	       t_cache_tag = r_miss_pc[(`PA_WIDTH-1):IDX_STOP];
+	       t_cache_tag = r_miss_pc[(`PA_WIDTH-1):TAG_LSB];
 	       n_cache_pc = r_miss_pc;
 	       if(n_flush_req)
 		 begin
@@ -1150,7 +1160,7 @@ endfunction
 	    begin
 	       n_cache_pc = r_miss_pc;
 	       t_cache_idx = r_miss_pc[IDX_STOP-1:IDX_START];
-	       t_cache_tag = r_miss_pc[(`PA_WIDTH-1):IDX_STOP];
+	       t_cache_tag = r_miss_pc[(`PA_WIDTH-1):TAG_LSB];
 	       n_state = ACTIVE;
 	       n_req = 1'b1;
 	    end
@@ -1449,7 +1459,7 @@ endfunction
 	t_valid_ram_value0 = (r_state != FLUSH_CACHE);
 	t_valid_ram_value1 = (r_state != FLUSH_CACHE);
 	
-	t_valid_ram_idx = mem_rsp_valid ? r_mem_req_addr[IDX_STOP-1:IDX_START] : r_cache_idx;
+	t_valid_ram_idx = mem_rsp_valid ? r_miss_pc[IDX_STOP-1:IDX_START] : r_cache_idx;
      end
 
    always_comb
@@ -1717,8 +1727,8 @@ endfunction
    tag_array0 (
 	   .clk(clk),
 	   .rd_addr(t_cache_idx),
-	   .wr_addr(r_mem_req_addr[IDX_STOP-1:IDX_START]),
-	   .wr_data(r_mem_req_addr[`PA_WIDTH-1:IDX_STOP]),
+	   .wr_addr(r_miss_pc[IDX_STOP-1:IDX_START]),
+	   .wr_data(r_mem_req_addr[`PA_WIDTH-1:TAG_LSB]),
 	   .wr_en(mem_rsp_valid & (r_reload == 1'b0)),
 	   .rd_data(w_tag_out0)
 	   );
@@ -1727,7 +1737,7 @@ endfunction
    insn_array0 (
 	   .clk(clk),
 	   .rd_addr(t_cache_idx),
-	   .wr_addr(r_mem_req_addr[IDX_STOP-1:IDX_START]),
+	   .wr_addr(r_miss_pc[IDX_STOP-1:IDX_START]),
 	   .wr_data({mem_rsp_load_data[127:96],
 		     mem_rsp_load_data[95:64],
 		     mem_rsp_load_data[63:32], 
@@ -1753,8 +1763,8 @@ endfunction
    tag_array1 (
     	       .clk(clk),
 	       .rd_addr(t_cache_idx),
-	       .wr_addr(r_mem_req_addr[IDX_STOP-1:IDX_START]),
-	       .wr_data(r_mem_req_addr[`PA_WIDTH-1:IDX_STOP]),
+	       .wr_addr(r_miss_pc[IDX_STOP-1:IDX_START]),
+	       .wr_data(r_mem_req_addr[`PA_WIDTH-1:TAG_LSB]),
 	       .wr_en(mem_rsp_valid & (r_reload == 1'b1)),
 	       .rd_data(w_tag_out1)
 	       );
@@ -1763,7 +1773,7 @@ endfunction
    insn_array1 (
 	   .clk(clk),
 	   .rd_addr(t_cache_idx),
-		.wr_addr(r_mem_req_addr[IDX_STOP-1:IDX_START]),
+		.wr_addr(r_miss_pc[IDX_STOP-1:IDX_START]),
 		.wr_data({mem_rsp_load_data[127:96],
 			  mem_rsp_load_data[95:64],
 			  mem_rsp_load_data[63:32], 
@@ -1786,7 +1796,7 @@ endfunction
    pd_data0 (
 	    .clk(clk),
 	    .rd_addr(t_cache_idx),
-	    .wr_addr(r_mem_req_addr[IDX_STOP-1:IDX_START]),
+	    .wr_addr(r_miss_pc[IDX_STOP-1:IDX_START]),
 	    .wr_data({w_pd3,w_pd2,w_pd1,w_pd0}),
 	    .wr_en(mem_rsp_valid & (r_reload == 1'b0)),
 	    .rd_data(w_jump_out0)
@@ -1796,7 +1806,7 @@ endfunction
    pd_data1 (
 	    .clk(clk),
 	    .rd_addr(t_cache_idx),
-	    .wr_addr(r_mem_req_addr[IDX_STOP-1:IDX_START]),
+	    .wr_addr(r_miss_pc[IDX_STOP-1:IDX_START]),
 	    .wr_data({w_pd3,w_pd2,w_pd1,w_pd0}),
 	    .wr_en(mem_rsp_valid & (r_reload == 1'b1)),
 	    .rd_data(w_jump_out1)

@@ -395,20 +395,8 @@ static replay_board_t g_replay_board;
 static bool g_pal_en = false;
 static uint64_t g_pal_base = 0;
 static uint64_t g_i_ctl = 0;
-int load_pal_en() {
-  return g_pal_en ? 1 : 0;
-}
-long long load_pal_base() {
-  return g_pal_base;
-}
-long long load_i_ctl() {
-  return g_i_ctl;
-}
 /* --srm : the RTL resets in PALmode at the SROM stub (pal/srom_stub) */
 static bool g_reset_palmode = false;
-int load_reset_palmode() {
-  return g_reset_palmode ? 1 : 0;
-}
 
 uint64_t schedules[2] = {0};
 uint64_t schedules_alloc[2] = {0};
@@ -1409,6 +1397,12 @@ int main(int argc, char **argv) {
     load_elf(rv32_binary.c_str(), s);
     load_elf(rv32_binary.c_str(), ss);
   }
+  /* the PAL substrate's reset state : core_l1d_l1i's reset_* ports (the FPGA
+   * drives them from its control registers) */
+  tb->reset_pal_en = g_pal_en;
+  tb->reset_palmode = g_reset_palmode;
+  tb->reset_pal_base = g_pal_base;
+  tb->reset_i_ctl = g_i_ctl;
   reset_core(tb, cycle, s->pc);
 
   

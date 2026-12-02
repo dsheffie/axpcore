@@ -1,6 +1,7 @@
-/* ev6_tb : naive 21264 ITB / DTB array (Alpha 21264/EV67 HRM section 5.2.1-5.2.5, 5.3.1-5.3.6; plan in
+`include "machine.vh"
+/* ev6_tlb : naive 21264 ITB / DTB array (Alpha 21264/EV67 HRM section 5.2.1-5.2.5, 5.3.1-5.3.6; plan in
  * PALCODE.md).  Copy-exact semantics, no timing work yet : flop arrays, combinational fully-associative
- * lookup, lowest-index hit wins.  128 entries, round-robin allocation, 8-bit ASN, ASM, GH honoured
+ * lookup, lowest-index hit wins.  EV6_TB_ENTRIES (machine.vh) entries, round-robin allocation, 8-bit ASN, ASM, GH honoured
  * (8K * 8^GH), VA[47:13] tags, PA[43:13] PFNs.  No readback : ITB_PTE / DTB_PTE are write-only on EV6.
  *
  * One instance = one array.  The ITB is one instance (ISIDE=1).  The DTB is TWO instances (ISIDE=0),
@@ -18,7 +19,7 @@
  *
  * Superpages and the mode/protection check are the caller's.
  */
-module ev6_tb(clk,
+module ev6_tlb(clk,
 	      reset,
 	      asn,
 	      va,
@@ -40,7 +41,7 @@ module ev6_tb(clk,
 	      op_data);
 
    parameter ISIDE = 0;
-   parameter N = 128;
+   parameter N = `EV6_TB_ENTRIES;
    localparam LG_N = $clog2(N);
    localparam logic IS_I = (ISIDE != 0);
    localparam logic [LG_N-1:0] LAST = LG_N'(N-1);
@@ -221,4 +222,4 @@ module ev6_tb(clk,
 	  end
      end // always_ff
 
-endmodule // ev6_tb
+endmodule // ev6_tlb

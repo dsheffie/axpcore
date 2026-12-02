@@ -38,6 +38,10 @@ module
 		   page_table_root,
 		   extern_irq,
 		   alpha_eir,
+		   reset_pal_en,
+		   reset_palmode,
+		   reset_pal_base,
+		   reset_i_ctl,
 		   in_flush_mode,
 		   resume,
 		   resume_pc,
@@ -124,6 +128,12 @@ module
    input logic extern_irq;
    /* the board's irq_h<5:0> (ES40 : es40_board_t in top.cc) -> ISUM EI<38:33> */
    input logic [5:0] alpha_eir;
+   /* the reset state of the PAL substrate : sim drives it from the
+    * harness (--palcode / --srm), the FPGA from its control registers */
+   input logic reset_pal_en;
+   input logic reset_palmode;
+   input logic [63:0] reset_pal_base;
+   input logic [63:0] reset_i_ctl;
    input logic resume;
    input logic [(`M_WIDTH-1):0] resume_pc;
    output logic 		in_flush_mode;
@@ -1202,6 +1212,10 @@ module
 	     .mtimecmp(w_mtimecmp),
 	     .mtimecmp_val(w_mtimecmp_val),
 	     .alpha_eir(alpha_eir),
+	     .reset_pal_en(reset_pal_en),
+	     .reset_palmode(reset_palmode),
+	     .reset_pal_base(reset_pal_base),
+	     .reset_i_ctl(reset_i_ctl),
 	     .took_irq(took_irq),
 	     .got_break(got_break),
 	     .got_ud(got_ud),
@@ -1408,6 +1422,10 @@ module core_l1d_l1i(clk,
 		     .page_table_root(page_table_root),
                      .extern_irq(extern_irq),
                      .alpha_eir(6'd0),
+                     .reset_pal_en(1'b0),
+                     .reset_palmode(1'b0),
+                     .reset_pal_base(64'd0),
+                     .reset_i_ctl(64'd0),
                      .in_flush_mode(in_flush_mode),
                      .resume(resume),
                      .resume_pc(w_resume_pc64),

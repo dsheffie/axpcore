@@ -3,9 +3,9 @@
 
 #include <cstdint>
 
-/* 21264 ITB / DTB array, ISS side.  same contract as ev6_tb.sv and the
- * lockstep model in tb_ev6_tb.cc (21264/EV67 HRM 5.2.1-5.2.5,
- * 5.3.1-5.3.6) : 128 entries, round-robin allocation, 8-bit ASN, ASM,
+/* 21264 ITB / DTB array, ISS side.  same contract as ev6_tlb.sv and the
+ * lockstep model in tb_ev6_tlb.cc (21264/EV67 HRM 5.2.1-5.2.5,
+ * 5.3.1-5.3.6) : N_HW entries, round-robin allocation, 8-bit ASN, ASM,
  * GH honoured (8K * 8^GH), tag VA[47:13], PFN PA[43:13].  the tag is
  * latched outside the array (ITB_TAG / DTB_TAGn) and the PTE write
  * commits the entry.  lowest matching index wins. */
@@ -22,7 +22,7 @@ struct ev6_tbe_t {
 };
 
 struct ev6_tb_t {
-  static const int N_HW = 128;    /* the 21264 */
+  static const int N_HW = 32;     /* machine.vh EV6_TB_ENTRIES (the 21264 has 128) */
   static const int N_MAX = 1024;  /* ES40-Emu's software TB (lockstep compat) */
   ev6_tbe_t e[N_MAX];
   int rr;
@@ -43,7 +43,7 @@ struct ev6_tb_t {
   mutable int last = 0;
   int lookup(uint64_t va, uint32_t asn) const {
     /* compat mode : ES40-Emu tries its last hit first; the 21264 mode keeps
-     * the exact lowest-index-wins scan of ev6_tb.sv */
+     * the exact lowest-index-wins scan of ev6_tlb.sv */
     if(replace_match && match(e[last], va, asn)) {
       return last;
     }

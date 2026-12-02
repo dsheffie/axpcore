@@ -63,7 +63,8 @@ implementing) :
 - **no PAL_TEMP IPRs** : PAL scratch is in memory (hw_ldq/stq/p) plus
   **8 PALshadow registers** (r4-r7, r20-r23; enabled by I_CTL SDE) - RTL :
   extra arch-register names in the RAT, selected by PALmode
-- TBs : 128-entry ITB and DTB on the chip, round-robin allocation, 8-bit
+- TBs : 128-entry ITB and DTB on the chip (axpcore : `EV6_TB_ENTRIES` = 32,
+  machine.vh - the size is invisible to software), round-robin allocation, 8-bit
   ASN, ASM, GH honoured; **ITB_PTE / DTB_PTE are write-only (no readback)**;
   PAL writes ITB_TAG explicitly; the DTB is written as two copies
   (TAG0/PTE0, TAG1/PTE1, one per load pipe) - one array is fine if the
@@ -125,7 +126,7 @@ against ES40-Emu running the same ROM/disk.
   without field select, 0x50 accepted, no shadow swap : all caught)
 - 8 KB pages : the user ABI already reports AT_PAGESZ 8192; the ISS
   has no TB yet, so page size becomes real with the PAL TB fill in
-  phase 1 (ev6_tb.sv is the RTL side)
+  phase 1 (ev6_tlb.sv is the RTL side)
 
 ### phase 1 - Linux on SRM's OSF PAL, in the ISS
 - boot the ES40 SRM ROM (cl67srmrom) in the ISS board model, as
@@ -151,7 +152,7 @@ against ES40-Emu running the same ROM/disk.
   store queue with forwarding (supersedes the nu_l1d forwarding).
   strip the MIPS-only parts or map them to Alpha equivalents (uncached
   = one fixed high PA bit, never a range compare)
-- TBs filled by PAL (ev6_tb); delete mmu.sv
+- TBs filled by PAL (ev6_tlb); delete mmu.sv
 - traps : unaligned, /V overflow, interrupts
 - exit : directed PAL tests then the phase-1 Linux boot in lockstep
   RTL vs ISS; area re-measured (target : fits the ZU3EG at 100 MHz)
@@ -188,12 +189,12 @@ against ES40-Emu running the same ROM/disk.
 on r9999's software-refilled TLB path, so the D side is built once.
 - ev6_ixlate.sv (new) replaces l1i_2way's tlb.sv instance : palmode (or
   no PAL image) is physical, non-canonical pc = IACV, I_CTL[SPE]
-  superpages (kernel only), else ev6_tb (ISIDE=1).  an ITB miss is no
+  superpages (kernel only), else ev6_tlb (ISIDE=1).  an ITB miss is no
   page walk : the fetch is flagged page_fault (-> FETCH_PF -> ITB_MISS
   0x580); a hit without read enable for IER_CM is IACV (0x480, EXC_SUM
   cleared).  same registered timing as tlb.sv.
 - exec drives ev6_itb_ctl_t (ev6.vh) : mode bits + the ITB_TAG / PTE /
-  IAP / IA / IS writes as ev6_tb ops, registered.
+  IAP / IA / IS writes as ev6_tlb ops, registered.
 - checker (--palcode) now runs alpha_interp in board_mode (the real
   21264 path) over the 4 GB image with a stub board; dtb_identity keeps
   data untranslated until the RTL has a DTB.  the RTL looks the ITB up

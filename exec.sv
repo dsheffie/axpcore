@@ -39,13 +39,6 @@ import "DPI-C" function longint load_sscratch();
 import "DPI-C" function longint load_mepc();
 import "DPI-C" function longint load_mtval();
 import "DPI-C" function longint load_icnt();
-/* 21264 PAL substrate reset state (PALCODE.md phase 2) : the harness
- * stands in for the reset PAL, as alpha_iss's loader does */
-import "DPI-C" function int load_pal_en();
-import "DPI-C" function longint load_pal_base();
-import "DPI-C" function longint load_i_ctl();
-/* reset in PALmode (an SROM hand-off : the ES40 SRM boot) */
-import "DPI-C" function int load_reset_palmode();
 
 
 import "DPI-C" function void report_exec(input int int_valid, 
@@ -96,6 +89,10 @@ module exec(clk,
 	    fen,
 	    alpha_irq,
 	    alpha_eir,
+	    reset_pal_en,
+	    reset_palmode,
+	    reset_pal_base,
+	    reset_i_ctl,
 	    fp_retired,
 	    fpcr,
 	    exc_fpsum,
@@ -196,6 +193,11 @@ module exec(clk,
    output logic       alpha_irq;
    /* the board's irq_h<5:0> (level) : ISUM EI<38:33> */
    input logic [5:0]  alpha_eir;
+   /* the PAL substrate's reset state (sampled while reset is high) */
+   input logic        reset_pal_en;
+   input logic        reset_palmode;
+   input logic [63:0] reset_pal_base;
+   input logic [63:0] reset_i_ctl;
    /* an FP instruction retired (core) : EXC_SUM clears */
    input logic 	      fp_retired;
    /* FPCR, for the FP trap decision at retire (core) */
@@ -496,11 +498,11 @@ module exec(clk,
    wire [6:0]	       w_mul_fx;   /* mul / FP unit exceptions with t_mul_result */
    wire 	       w_mul_iov;  /* mull/v, mulq/v overflow with t_mul_result */
    logic [63:0]	       r_fpcr;
-   /* 21264 PAL substrate (PALCODE.md phase 2a) : the IPR file
-    * (21264/EV67 HRM Table 5-1), indexed like alpha_iss's ipr[] - a
-    * raw 256 x 64 store plus the side effects the substrate needs.
-    * written only by serializing hw_mtpr (nothing younger in flight)
-    * and by exception entry */
+   /* 21264 PAL substrate (PALCODE.md phase 2a) : the IPRs (21264/EV67
+    * HRM Table 5-1), one register each, as rv64core's CSRs - only the
+    * IPRs that hold state; the TB, flush and cycle-counter IPRs act
+    * through their side effects.  written only by serializing hw_mtpr
+    * (nothing younger in flight) and by exception entry */
    localparam IPR_EXC_ADDR = 8'h06;
    localparam IPR_IVA_FORM = 8'h07;
    localparam IPR_IER_CM = 8'h0b;
@@ -509,9 +511,11 @@ module exec(clk,
    localparam IPR_EXC_SUM = 8'h0f;
    localparam IPR_PAL_BASE = 8'h10;
    localparam IPR_I_CTL = 8'h11;
+   localparam IPR_PCTR_CTL = 8'h14;
    localparam IPR_I_STAT = 8'h16;
    localparam IPR_MM_STAT = 8'h27;
    localparam IPR_DC_STAT = 8'h2a;
+   localparam IPR_C_DATA = 8'h2b;
    localparam IPR_PCTX = 8'h40;
    localparam IPR_CC = 8'hc0;
    localparam IPR_VA_FORM = 8'hc3;
@@ -524,7 +528,9 @@ module exec(clk,
    localparam [63:0] CM_MASK = 64'h18;                       /* IER_CM[4:3] */
    localparam [63:0] IER_MASK = 64'h7fffffe000;              /* IER_CM[38:13] */
    localparam [7:0] CHIP_ID = 8'h21;                         /* I_CTL[29:24] : EV68CB */
-   logic [63:0]	       r_ipr[255:0];
+   logic [63:0]	       r_exc_addr, r_ier_cm, r_sirr, r_exc_sum, r_pal_base, r_i_ctl;
+   logic [63:0]	       r_pctr_ctl, r_i_stat, r_dtb_asn0, r_dtb_altmode, r_mm_stat, r_m_ctl;
+   logic [63:0]	       r_dc_stat, r_c_data, r_pctx, r_va, r_va_ctl;
    logic	       r_palmode, n_palmode;
    logic	       r_pal_en;
    logic	       t_wr_ipr, t_hw_ret, t_call_pal;
@@ -2893,7 +2899,7 @@ module exec(clk,
 	       t_call_pal = r_start_int;
 	       t_result = {w_pc4[63:1], r_palmode};
 	       t_wr_int_prf = 1'b1;
-	       t_pc = (r_ipr[IPR_PAL_BASE] & PAL_BASE_MASK) | 64'h2000 |
+	       t_pc = (r_pal_base & PAL_BASE_MASK) | 64'h2000 |
 		      {51'd0, int_uop.imm[7], 12'd0} | {52'd0, int_uop.imm[5:0], 6'd0};
 	       t_alu_valid = 1'b1;
 	    end
@@ -3065,7 +3071,7 @@ module exec(clk,
 	  begin
 	     /* 21264 PAL entry (HRM Table 6-8) : PAL_BASE[43:15] + the
 	      * vector for the cause.  phase 2a routes OPCDEC only */
-	     exc_pc = (r_ipr[IPR_PAL_BASE] & PAL_BASE_MASK) |
+	     exc_pc = (r_pal_base & PAL_BASE_MASK) |
 		      ((cause == ILLEGAL_INSTRUCTION) ? 64'h400 :   /* OPCDEC */
 		       (cause == FETCH_PAGE_FAULT) ? 64'h580 :      /* ITB_MISS */
 		       (cause == FAULT_FETCH) ? 64'h480 :           /* IACV */
@@ -3075,7 +3081,7 @@ module exec(clk,
 		       (cause == ALPHA_ARITH) ? 64'h600 :           /* ARITH */
 		       (cause == ALPHA_DFAULT) ? 64'h380 :          /* DFAULT */
 		       ((cause == ALPHA_DTBM) & w_exc_vpte) ?
-		       (r_ipr[IPR_I_CTL][15] ? 64'h180 : 64'h100) : /* DTBM_DOUBLE_4 / _3 */
+		       (r_i_ctl[15] ? 64'h180 : 64'h100) : /* DTBM_DOUBLE_4 / _3 */
 		       (cause == ALPHA_DTBM) ? 64'h300 :            /* DTBM_SINGLE */
 		       64'h780);
 	  end
@@ -3095,19 +3101,19 @@ module exec(clk,
    always_comb
      begin
 	logic [63:0] t_ier;
-	t_ier = r_ipr[IPR_IER_CM];
+	t_ier = r_ier_cm;
 	w_isum = ({25'd0, alpha_eir, 33'd0} & t_ier) |
-		 (r_ipr[IPR_SIRR] & t_ier & 64'h1fffc000);
+		 (r_sirr & t_ier & 64'h1fffc000);
 	t_ast = 4'd0;
 	if(t_ier[13])
 	  begin
-	     t_ast = ((4'd1 << ({2'd0, r_ipr[IPR_IER_CM][4:3]} + 4'd1)) - 4'd1) &
-		     r_ipr[IPR_PCTX][8:5] & r_ipr[IPR_PCTX][12:9];
+	     t_ast = ((4'd1 << ({2'd0, r_ier_cm[4:3]} + 4'd1)) - 4'd1) &
+		     r_pctx[8:5] & r_pctx[12:9];
 	  end
 	w_isum = w_isum | {53'd0, t_ast[3:2], 4'd0, t_ast[1:0], 3'd0};
      end
    assign alpha_irq = r_pal_en & !r_palmode & (w_isum != 64'd0);
-   assign fen = r_pal_en & !r_ipr[IPR_PCTX][2];
+   assign fen = r_pal_en & !r_pctx[2];
 
    /* VA_FORM / IVA_FORM (HRM 5.1.5, alpha_interp.cc ev6_va_form) */
    function automatic logic [63:0] ev6_va_form(input logic [63:0] vptb, input logic va48,
@@ -3169,7 +3175,7 @@ module exec(clk,
 `endif
 
    /* D-stream controls for the l1d (ev6_dxlate) : the DTB0 IPR writes as
-    * ev6_tb ops, registered (DTB_TAG0 -> OP_TAG, PTE0 -> OP_PTE, IS0 -> OP_IS,
+    * ev6_tlb ops, registered (DTB_TAG0 -> OP_TAG, PTE0 -> OP_PTE, IS0 -> OP_IS,
     * DTB_IAP -> OP_IAP, DTB_IA -> OP_IA).  array 1 is never looked up */
    logic r_dtb_op_valid;
    logic [2:0] r_dtb_op;
@@ -3190,11 +3196,11 @@ module exec(clk,
    always_comb
      begin
 	dtb_ctl.en = r_pal_en;
-	dtb_ctl.cm = r_ipr[IPR_IER_CM][4:3];
-	dtb_ctl.altmode = r_ipr[IPR_DTB_ALTMODE][1:0];
-	dtb_ctl.spe = r_ipr[IPR_M_CTL][3:1];
-	dtb_ctl.va48 = r_ipr[IPR_VA_CTL][1];
-	dtb_ctl.asn = r_ipr[IPR_DTB_ASN0][63:56];
+	dtb_ctl.cm = r_ier_cm[4:3];
+	dtb_ctl.altmode = r_dtb_altmode[1:0];
+	dtb_ctl.spe = r_m_ctl[3:1];
+	dtb_ctl.va48 = r_va_ctl[1];
+	dtb_ctl.asn = r_dtb_asn0[63:56];
 	dtb_ctl.op_valid = r_dtb_op_valid;
 	dtb_ctl.op = r_dtb_op;
 	dtb_ctl.op_data = r_dtb_op_data;
@@ -3203,47 +3209,111 @@ module exec(clk,
    /* ---- 21264 PAL substrate ---- */
    assign pal_en = r_pal_en;
    assign palmode = r_palmode;
-   assign shadow_en = r_palmode & r_ipr[IPR_I_CTL][7];          /* SDE[1] */
-   assign cm_kernel = ((r_ipr[IPR_IER_CM] & CM_MASK) == 64'd0);
-   assign hw_ok = r_palmode | (r_ipr[IPR_I_CTL][12] & cm_kernel);  /* HWE */
+   assign shadow_en = r_palmode & r_i_ctl[7];          /* SDE[1] */
+   assign cm_kernel = ((r_ier_cm & CM_MASK) == 64'd0);
+   assign hw_ok = r_palmode | (r_i_ctl[12] & cm_kernel);  /* HWE */
 
    /* hw_mfpr (alpha_interp.cc ipr_read) */
    always_comb
      begin
-	t_ipr_rd = r_ipr[int_uop.imm[7:0]];
+	t_ipr_rd = 64'd0;
 	t_ipr_unimpl = 1'b0;
 	if(int_uop.imm[7:6] == 2'b01)
 	  begin
-	     t_ipr_rd = r_ipr[IPR_PCTX];
+	     t_ipr_rd = r_pctx;
 	  end
 	else if(int_uop.imm[7:2] == 6'b000010)
 	  begin
-	     t_ipr_rd = r_ipr[IPR_IER_CM];
+	     t_ipr_rd = r_ier_cm;
 	  end
-	else if(int_uop.imm[7:0] == IPR_I_CTL)
+	else
 	  begin
-	     /* CHIP_ID [29:24] RO, BIST_FAIL / SL_RCV read 0, VPTB [47:30]
-	      * sign-extended; SL_XMIT [13] reads back what was written */
-	     t_ipr_rd = (r_ipr[IPR_I_CTL] & 64'h0000ffffc07fbfff) | {34'd0, CHIP_ID[5:0], 24'd0};
-	     t_ipr_rd[63:48] = {16{t_ipr_rd[47]}};
-	  end
-	else if(int_uop.imm[7:0] == IPR_IVA_FORM)
-	  begin
-	     /* from EXC_ADDR and I_CTL VPTB / VA_48 / VA_FORM_32 */
-	     t_ipr_rd = ev6_va_form(r_ipr[IPR_I_CTL], r_ipr[IPR_I_CTL][15], r_ipr[IPR_I_CTL][16], r_ipr[IPR_EXC_ADDR]);
-	  end
-	else if(int_uop.imm[7:0] == IPR_VA_FORM)
-	  begin
-	     /* from the last D-stream fault VA and VA_CTL VPTB / VA_48 / VA_FORM_32 */
-	     t_ipr_rd = ev6_va_form(r_ipr[IPR_VA_CTL], r_ipr[IPR_VA_CTL][1], r_ipr[IPR_VA_CTL][2], r_va_form_va);
-	  end
-	else if(int_uop.imm[7:0] == IPR_ISUM)
-	  begin
-	     t_ipr_rd = w_isum;
-	  end
-	else if(int_uop.imm[7:0] == IPR_CC)
-	  begin
-	     t_ipr_unimpl = 1'b1;   /* computed IPRs : later phase 2 steps */
+	     case(int_uop.imm[7:0])
+	       IPR_EXC_ADDR:
+		 begin
+		    t_ipr_rd = r_exc_addr;
+		 end
+	       IPR_IVA_FORM:
+		 begin
+		    /* from EXC_ADDR and I_CTL VPTB / VA_48 / VA_FORM_32 */
+		    t_ipr_rd = ev6_va_form(r_i_ctl, r_i_ctl[15], r_i_ctl[16], r_exc_addr);
+		 end
+	       IPR_SIRR:
+		 begin
+		    t_ipr_rd = r_sirr;
+		 end
+	       IPR_ISUM:
+		 begin
+		    t_ipr_rd = w_isum;
+		 end
+	       IPR_EXC_SUM:
+		 begin
+		    t_ipr_rd = r_exc_sum;
+		 end
+	       IPR_PAL_BASE:
+		 begin
+		    t_ipr_rd = r_pal_base;
+		 end
+	       IPR_I_CTL:
+		 begin
+		    /* CHIP_ID [29:24] RO, BIST_FAIL / SL_RCV read 0, VPTB [47:30]
+		     * sign-extended; SL_XMIT [13] reads back what was written */
+		    t_ipr_rd = (r_i_ctl & 64'h0000ffffc07fbfff) | {34'd0, CHIP_ID[5:0], 24'd0};
+		    t_ipr_rd[63:48] = {16{t_ipr_rd[47]}};
+		 end
+	       IPR_PCTR_CTL:
+		 begin
+		    t_ipr_rd = r_pctr_ctl;
+		 end
+	       IPR_I_STAT:
+		 begin
+		    t_ipr_rd = r_i_stat;
+		 end
+	       IPR_DTB_ASN0:
+		 begin
+		    t_ipr_rd = r_dtb_asn0;
+		 end
+	       IPR_DTB_ALTMODE:
+		 begin
+		    t_ipr_rd = r_dtb_altmode;
+		 end
+	       IPR_MM_STAT:
+		 begin
+		    t_ipr_rd = r_mm_stat;
+		 end
+	       IPR_M_CTL:
+		 begin
+		    t_ipr_rd = r_m_ctl;
+		 end
+	       IPR_DC_STAT:
+		 begin
+		    t_ipr_rd = r_dc_stat;
+		 end
+	       IPR_C_DATA:
+		 begin
+		    t_ipr_rd = r_c_data;
+		 end
+	       IPR_VA:
+		 begin
+		    t_ipr_rd = r_va;
+		 end
+	       IPR_VA_FORM:
+		 begin
+		    /* from the last D-stream fault VA and VA_CTL VPTB / VA_48 / VA_FORM_32 */
+		    t_ipr_rd = ev6_va_form(r_va_ctl, r_va_ctl[1], r_va_ctl[2], r_va_form_va);
+		 end
+	       IPR_VA_CTL:
+		 begin
+		    t_ipr_rd = r_va_ctl;
+		 end
+	       default:
+		 begin
+		    /* CC (a later phase 2 step) and the write-only IPRs, which
+		     * hold no state here : the ISS keeps every index, so the
+		     * lockstep checker catches a read of one */
+		    t_ipr_unimpl = 1'b1;
+		 end
+	     endcase
 	  end
      end
 
@@ -3270,18 +3340,13 @@ module exec(clk,
 	     t_ipr_widx = IPR_IER_CM;
 	     t_ipr_wmask = (int_uop.imm[0] ? CM_MASK : 64'd0) | (int_uop.imm[1] ? IER_MASK : 64'd0);
 	  end
-	else if((int_uop.imm[7:0] == IPR_EXC_ADDR) || (int_uop.imm[7:0] == IPR_EXC_SUM) ||
-		(int_uop.imm[7:0] == IPR_MM_STAT))
-	  begin
-	     t_ipr_wmask = 64'd0;   /* hardware-written */
-	  end
 	else if(int_uop.imm[7:0] == IPR_SIRR)
 	  begin
 	     t_ipr_wval = t_srcA & 64'h1fffc000;   /* SIR[28:14] */
 	  end
 	else if((int_uop.imm[7:0] == IPR_I_STAT) || (int_uop.imm[7:0] == IPR_DC_STAT))
 	  begin
-	     t_ipr_wval = r_ipr[int_uop.imm[7:0]] & ~t_srcA;   /* W1C */
+	     t_ipr_wval = ((int_uop.imm[7:0] == IPR_I_STAT) ? r_i_stat : r_dc_stat) & ~t_srcA;   /* W1C */
 	  end
      end
 
@@ -3312,56 +3377,121 @@ module exec(clk,
      begin
 	if(reset)
 	  begin
-	     for(integer i = 0; i < 256; i = i + 1)
-	       begin
-		  r_ipr[i] <= 64'd0;
-	       end
-`ifdef VERILATOR
-	     r_pal_en <= (load_pal_en() != 0);
-	     r_ipr[IPR_PAL_BASE] <= load_pal_base();
-	     r_ipr[IPR_I_CTL] <= load_i_ctl();
-`else
-	     r_pal_en <= 1'b0;
-`endif
+	     r_exc_addr <= 64'd0;
+	     r_ier_cm <= 64'd0;
+	     r_sirr <= 64'd0;
+	     r_exc_sum <= 64'd0;
+	     r_pctr_ctl <= 64'd0;
+	     r_i_stat <= 64'd0;
+	     r_dtb_asn0 <= 64'd0;
+	     r_dtb_altmode <= 64'd0;
+	     r_mm_stat <= 64'd0;
+	     r_m_ctl <= 64'd0;
+	     r_dc_stat <= 64'd0;
+	     r_c_data <= 64'd0;
+	     r_pctx <= 64'd0;
+	     r_va <= 64'd0;
+	     r_va_ctl <= 64'd0;
+	     r_pal_en <= reset_pal_en;
+	     r_pal_base <= reset_pal_base;
+	     r_i_ctl <= reset_i_ctl;
 	  end
 	else if(update_csr_exc & r_pal_en)
 	  begin
 	     /* exception entry (HRM 6.8.2) : EXC_ADDR <- pc | old palmode;
 	      * IACV clears EXC_SUM (alpha_interp.cc ev6_ixlate) */
-	     r_ipr[IPR_EXC_ADDR] <= {epc[63:2], 1'b0, r_palmode};
+	     r_exc_addr <= {epc[63:2], 1'b0, r_palmode};
 	     if(cause == FAULT_FETCH)
 	       begin
-		  r_ipr[IPR_EXC_SUM] <= 64'd0;
+		  r_exc_sum <= 64'd0;
 	       end
 	     if(cause == ALPHA_ARITH)
 	       begin
-		  r_ipr[IPR_EXC_SUM] <= exc_fpsum;
+		  r_exc_sum <= exc_fpsum;
 	       end
 	     if(w_exc_dstream)
 	       begin
 		  /* alpha_interp.cc ev6_dfault : VA, MM_STAT {opcode, FOW, FOR,
 		   * ACV, WR}, EXC_SUM REG = Ra.  a VPTE double miss leaves VA
 		   * and MM_STAT alone (HRM 5.3.8) */
-		  r_ipr[IPR_EXC_SUM] <= {51'd0, exc_mminfo[4:0], 8'd0};
+		  r_exc_sum <= {51'd0, exc_mminfo[4:0], 8'd0};
 		  if(!w_exc_double)
 		    begin
-		       r_ipr[IPR_VA] <= tval;
-		       r_ipr[IPR_MM_STAT] <= {54'd0, w_exc_mm_opc, exc_mmbits, w_exc_wr};
+		       r_va <= tval;
+		       r_mm_stat <= {54'd0, w_exc_mm_opc, exc_mmbits, w_exc_wr};
 		    end
 	       end
 	  end
 	else if(t_wr_ipr)
 	  begin
-	     r_ipr[t_ipr_widx] <= (r_ipr[t_ipr_widx] & ~t_ipr_wmask) | (t_ipr_wval & t_ipr_wmask);
+	     /* EXC_ADDR, EXC_SUM, MM_STAT and VA are hardware-written; the
+	      * write-only IPRs act through their side effects */
+	     case(t_ipr_widx)
+	       IPR_PCTX:
+		 begin
+		    r_pctx <= (r_pctx & ~t_ipr_wmask) | (t_ipr_wval & t_ipr_wmask);
+		 end
+	       IPR_IER_CM:
+		 begin
+		    r_ier_cm <= (r_ier_cm & ~t_ipr_wmask) | (t_ipr_wval & t_ipr_wmask);
+		 end
+	       IPR_SIRR:
+		 begin
+		    r_sirr <= t_ipr_wval;
+		 end
+	       IPR_PAL_BASE:
+		 begin
+		    r_pal_base <= t_ipr_wval;
+		 end
+	       IPR_I_CTL:
+		 begin
+		    r_i_ctl <= t_ipr_wval;
+		 end
+	       IPR_PCTR_CTL:
+		 begin
+		    r_pctr_ctl <= t_ipr_wval;
+		 end
+	       IPR_I_STAT:
+		 begin
+		    r_i_stat <= t_ipr_wval;
+		 end
+	       IPR_DTB_ASN0:
+		 begin
+		    r_dtb_asn0 <= t_ipr_wval;
+		 end
+	       IPR_DTB_ALTMODE:
+		 begin
+		    r_dtb_altmode <= t_ipr_wval;
+		 end
+	       IPR_M_CTL:
+		 begin
+		    r_m_ctl <= t_ipr_wval;
+		 end
+	       IPR_DC_STAT:
+		 begin
+		    r_dc_stat <= t_ipr_wval;
+		 end
+	       IPR_C_DATA:
+		 begin
+		    r_c_data <= t_ipr_wval;
+		 end
+	       IPR_VA_CTL:
+		 begin
+		    r_va_ctl <= t_ipr_wval;
+		 end
+	       default:
+		 begin
+		 end
+	     endcase
 	  end
 	else if(fp_retired & r_pal_en)
 	  begin
-	     r_ipr[IPR_EXC_SUM] <= 64'd0;
+	     r_exc_sum <= 64'd0;
 	  end
      end // always_ff@ (posedge clk)
 
    /* I-stream controls for l1i_2way (ev6_ixlate) : the ITB IPR writes
-    * (HRM 5.2.1-5.2.5) as ev6_tb ops, registered.  ITB_IAP (idx 2) is
+    * (HRM 5.2.1-5.2.5) as ev6_tlb ops, registered.  ITB_IAP (idx 2) is
     * OP_IAP (3), ITB_IA (idx 3) is OP_IA (2) */
    logic r_itb_op_valid;
    logic [2:0] r_itb_op;
@@ -3378,10 +3508,10 @@ module exec(clk,
      begin
 	/* no PAL image (the syscall-emulated co-sim) : fetch stays physical */
 	itb_ctl.palmode = r_palmode | !r_pal_en;
-	itb_ctl.cm = r_ipr[IPR_IER_CM][4:3];
-	itb_ctl.spe = r_ipr[IPR_I_CTL][5:3];
-	itb_ctl.va48 = r_ipr[IPR_I_CTL][15];
-	itb_ctl.asn = r_ipr[IPR_PCTX][46:39];
+	itb_ctl.cm = r_ier_cm[4:3];
+	itb_ctl.spe = r_i_ctl[5:3];
+	itb_ctl.va48 = r_i_ctl[15];
+	itb_ctl.asn = r_pctx[46:39];
 	itb_ctl.op_valid = r_itb_op_valid;
 	itb_ctl.op = r_itb_op;
 	itb_ctl.op_data = r_itb_op_data;
@@ -3404,17 +3534,10 @@ module exec(clk,
 	  end
      end
 
-`ifdef VERILATOR
    always_ff@(posedge clk)
      begin
-	r_palmode <= reset ? (load_reset_palmode() != 0) : n_palmode;
+	r_palmode <= reset ? reset_palmode : n_palmode;
      end
-`else
-   always_ff@(posedge clk)
-     begin
-	r_palmode <= reset ? 1'b0 : n_palmode;
-     end
-`endif
 
    logic r_priv_update0, r_priv_update;
    assign priv_update = r_priv_update;

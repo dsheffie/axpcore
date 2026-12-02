@@ -108,6 +108,7 @@ struct board_t {
 struct alpha_state_t;
 /* board-mode memory path (alpha_interp.cc) : translate + RAM / I/O */
 uint64_t ev6_load(alpha_state_t *s, uint64_t va, int bytes);
+extern uint64_t g_n_itb_miss, g_n_dtb_miss;
 void ev6_store(alpha_state_t *s, uint64_t va, uint64_t v, int bytes);
 
 /* user-mode alpha (EV4 integer subset + BWX) interpreter state.

@@ -9,7 +9,7 @@
  *   palmode           : physical, pa = va[43:0]
  *   non-canonical va  : IACV (I_CTL[VA_48] picks 48 or 43 bits)
  *   I_CTL[SPE] match  : superpage, kernel only (else IACV)
- *   otherwise         : the ITB (ev6_tb, ISIDE=1).  no entry = ITB miss
+ *   otherwise         : the ITB (ev6_tlb, ISIDE=1).  no entry = ITB miss
  *                       (hit = 0); an entry without read enable for the
  *                       current mode = IACV
  *
@@ -34,7 +34,7 @@ module ev6_ixlate(clk,
    wire [43:0] w_tb_pa;
    wire w_kre, w_ere, w_sre, w_ure;
 
-   ev6_tb #(.ISIDE(1)) itb(
+   ev6_tlb #(.ISIDE(1)) itb(
 			   .clk(clk),
 			   .reset(reset),
 			   .asn(itb_ctl.asn),

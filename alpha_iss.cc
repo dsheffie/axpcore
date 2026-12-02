@@ -554,6 +554,7 @@ int main(int argc, char *argv[]) {
   std::string binary, palimage, kernel, initrd, srm, golden;
   uint32_t mem_bits = 28;
   bool es40_tb = false;
+  int tb_entries = 0;
   bool es40_prefetch = false;
   bool es40_fpcr = false;
   bool es40_shadow = false;
@@ -582,7 +583,8 @@ int main(int argc, char *argv[]) {
       ("es40-bmide", po::bool_switch(&es40_bmide), "BM IDE status as ES40-Emu has it (DMA capable = attached disks; interrupt bit only from DMA) instead of the datasheet's software-set bits and IDE interrupt edge : keeps lockstep")
       ("es40-shadow", po::bool_switch(&es40_shadow), "M1543C 6Fh reads the 8254/8259 shadows as 0, as ES40-Emu does, instead of the written ICW/OCW/count values (datasheet 6Eh/6Fh) : keeps lockstep")
       ("es40-fpcr", po::bool_switch(&es40_fpcr), "FP exceptions set the FPCR status bits in hardware, as ES40-Emu does, instead of leaving them to the ARITH PALcode (HRM 6.7.1) : keeps lockstep")
-      ("es40-tb", po::bool_switch(&es40_tb), "TBs as ES40-Emu models them (1024 entries, replace on match, one DTB) instead of the 21264's 128-entry round-robin : keeps TB misses in lockstep")
+      ("es40-tb", po::bool_switch(&es40_tb), "TBs as ES40-Emu models them (1024 entries, replace on match, one DTB) instead of the 21264's round-robin : keeps TB misses in lockstep")
+      ("tb-entries", po::value<int>(&tb_entries)->default_value(0), "ITB and DTB entries (default ev6_tb_t::N_HW, machine.vh EV6_TB_ENTRIES) : software never sees the size, so this only moves TB-miss counts")
       ("maxicnt,m", po::value<uint64_t>(&maxicnt)->default_value(~0UL), "maximum icnt")
       ("icnt,i", po::value<bool>(&dump_icnt)->default_value(false), "report icnt at exit");
     po::variables_map vm;
@@ -636,6 +638,15 @@ int main(int argc, char *argv[]) {
 	t->replace_match = true;
       }
       s->dtb_unified = true;
+    }
+    if(tb_entries > 0) {
+      if(tb_entries > ev6_tb_t::N_MAX) {
+	fprintf(stderr, "alpha_iss: --tb-entries %d over %d\n", tb_entries, ev6_tb_t::N_MAX);
+	return -1;
+      }
+      for(ev6_tb_t *t : {&s->itb, &s->dtb[0], &s->dtb[1]}) {
+	t->N = tb_entries;
+      }
     }
     s->prefetch_nop = es40_prefetch;
     s->fpcr_hw_sticky = es40_fpcr;
@@ -730,6 +741,7 @@ int main(int argc, char *argv[]) {
   if(dump_icnt) {
     fprintf(stderr, "alpha_iss: %lu insns retired, exit code %d\n",
 	    s->icnt, s->exit_code);
+    fprintf(stderr, "alpha_iss: %lu ITB misses, %lu DTB misses\n", g_n_itb_miss, g_n_dtb_miss);
   }
   return s->exit_code;
 }

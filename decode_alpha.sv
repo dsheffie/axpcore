@@ -130,6 +130,10 @@ module decode_alpha(
    localparam PP = (`M_WIDTH-16);
    wire [`M_WIDTH-1:0]	w_disp16 = {{PP{insn[15]}}, insn[15:0]};
    wire [`M_WIDTH-1:0]	w_lit64 = {{(`M_WIDTH-8){1'b0}}, w_lit};
+   /* ctpop of the literal, folded at decode.  a plain sum, not 4'($countones()) :
+    * sv2v passes the size cast through, and the FPGA IP reads its netlist as Verilog */
+   wire [3:0]		w_lit_pop = {3'd0, w_lit[0]} + {3'd0, w_lit[1]} + {3'd0, w_lit[2]} + {3'd0, w_lit[3]} +
+			    {3'd0, w_lit[4]} + {3'd0, w_lit[5]} + {3'd0, w_lit[6]} + {3'd0, w_lit[7]};
 
    logic [`M_WIDTH-1:0]	t_imm;
    wire [`M_WIDTH-1:0]	w_pc_imm;
@@ -1144,7 +1148,7 @@ module decode_alpha(
 		 7'h30: /* ctpop */
 		   begin
 		      uop.op = w_is_lit ? ADDI : CPOP;
-		      uop.rvimm = {{(`M_WIDTH-4){1'b0}}, 4'($countones(w_lit))};
+		      uop.rvimm = {{(`M_WIDTH-4){1'b0}}, w_lit_pop};
 		   end
 		 7'h32: /* ctlz */
 		   begin

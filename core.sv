@@ -167,6 +167,10 @@ module core(clk,
 	    core_mark_dirty_rsp_valid,
 	    pending_irq,
 	    alpha_eir,
+	    reset_pal_en,
+	    reset_palmode,
+	    reset_pal_base,
+	    reset_i_ctl,
 	    counters
 	    );
    input logic clk;
@@ -315,6 +319,11 @@ module core(clk,
    output logic				  pending_irq;
    /* the board's irq_h<5:0> -> ISUM EI<38:33> */
    input logic [5:0]			  alpha_eir;
+   /* the PAL substrate's reset state (core_l1d_l1i) */
+   input logic 				  reset_pal_en;
+   input logic 				  reset_palmode;
+   input logic [63:0]			  reset_pal_base;
+   input logic [63:0]			  reset_i_ctl;
    
    
    input	      counters_t counters;
@@ -1367,17 +1376,26 @@ module core(clk,
 		 begin
 		    if(t_uop.serializing_op & t_rob_empty)
 		      begin
-			 /* hw_mtpr IC_FLUSH (0x13) / IC_FLUSH_ASM (0x12) : the L1I has
-			  * no ASM bit, so both flush everything; the L1D writes back
-			  * first so the refetch sees new code */
-			 if(t_uop.op == MONITOR | t_uop.op == FENCEI | t_uop.op == WB_CACHES |
-			    ((t_uop.op == HW_MTPR) & (t_uop.imm[7:1] == 7'h09)))
+			 if(t_uop.op == MONITOR | t_uop.op == WB_CACHES)
 			   begin
 			      n_flush_req_l1i = 1'b1;
 			      n_flush_req_l1d = 1'b1;
 			      n_wb_no_inv = t_uop.op == WB_CACHES;
 			      n_state = FLUSH_CACHE;
 			   end // if (t_uop.op == MONITOR)
+			 else if(t_uop.op == FENCEI |
+				 ((t_uop.op == HW_MTPR) & (t_uop.imm[7:1] == 7'h09)))
+			   begin
+			      /* imb, hw_mtpr IC_FLUSH (0x13) / IC_FLUSH_ASM (0x12) :
+			       * invalidate the L1I only, as the 21264 does (the L1I has
+			       * no ASM bit, so both flush everything).  The L1D and L2
+			       * stay put -- an L1I fill probes a dirty L1D copy out
+			       * (L2_IFILL_PROBE), so the refetch sees new code; the L2
+			       * skips its walk for an L1I-only flush. */
+			      n_flush_req_l1i = 1'b1;
+			      n_l1d_flush_complete = 1'b1;
+			      n_state = FLUSH_CACHE;
+			   end
 			 else
 			   begin
 			      n_state =  ALLOC_FOR_SERIALIZE;
@@ -2715,6 +2733,10 @@ module core(clk,
 	   .fen(w_fen),
 	   .alpha_irq(w_alpha_irq),
 	   .alpha_eir(alpha_eir),
+	   .reset_pal_en(reset_pal_en),
+	   .reset_palmode(reset_palmode),
+	   .reset_pal_base(reset_pal_base),
+	   .reset_i_ctl(reset_i_ctl),
 	   .fp_retired(r_fp_retired),
 	   .fpcr(w_fpcr),
 	   .exc_fpsum(r_exc_fpsum),

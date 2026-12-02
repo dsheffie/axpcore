@@ -5,7 +5,7 @@
 
 /* I-stream translation : exec -> l1i_2way (ev6_ixlate).  the mode
  * fields only change in serializing ops followed by a restart, so fetch
- * reads them directly; op is the ITB IPR write (ev6_tb OP_*),
+ * reads them directly; op is the ITB IPR write (ev6_tlb OP_*),
  * registered one cycle after the hw_mtpr executes */
 typedef struct packed {
    logic       palmode;   /* fetch is physical (palmode, or no PAL image) */
@@ -20,7 +20,7 @@ typedef struct packed {
 
 /* D-stream translation : exec -> l1d (ev6_dxlate).  mode bits change only in
  * serializing hw_mtpr (followed by a restart); op is the DTB0 IPR write
- * (DTB_TAG0 / PTE0 / IS0 and DTB_IAP / IA) as an ev6_tb op, registered.
+ * (DTB_TAG0 / PTE0 / IS0 and DTB_IAP / IA) as an ev6_tlb op, registered.
  * array 1 (DTB_TAG1 / PTE1 / IS1) is never looked up, as in alpha_interp */
 typedef struct packed {
    logic       en;        /* a PAL image is loaded : translate (else VA = PA) */

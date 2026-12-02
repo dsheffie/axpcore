@@ -51,7 +51,7 @@ module ev6_dxlate(clk,
    wire w_kwe, w_ewe, w_swe, w_uwe;
    wire w_for, w_fow;
 
-   ev6_tb #(.ISIDE(0)) dtb0(
+   ev6_tlb #(.ISIDE(0)) dtb0(
 			    .clk(clk),
 			    .reset(reset),
 			    .asn(dtb_ctl.asn),

@@ -127,6 +127,14 @@
  * I/O high bits, the memory port - never in a tag */
 `define IO_PA_WIDTH 44
 
+/* ITB and DTB entries (ev6_tlb).  the 21264 has 128; software never sees
+ * the size (no IPR reports it, nothing is wired, the HWRPB does not carry
+ * it), so fewer entries only add TB misses - and 128-entry CAMs do not fit
+ * the FPGA.  NT4 (ES40-Emu TB_ENTRIES=32) and Linux (alpha_iss
+ * --tb-entries 8..128) boot unchanged.  the ISS's ev6_tb_t::N_HW and
+ * tb_ev6_tlb.cc's N must match for lockstep */
+`define EV6_TB_ENTRIES 32
+
 `define LG_BTB_SZ 7
 
 `define UC_START (64'h40500000)
@@ -161,10 +169,11 @@
 `endif
 
 /* L2_IFILL_PROBE: on an L1I fill of a line the L1D may hold, probe it out of the
- * L1D first so the L1I sees dirty data.  OFF: the 21264 Icache is not coherent
- * with stores -- software (IMB / PALcode) makes code visible -- so the L2 serves
- * the L1I its own copy, exactly as a 21264 Bcache would. */
-//`define L2_IFILL_PROBE 1
+ * L1D first so the L1I sees dirty data.  ON: the 21264 Icache is not coherent
+ * with stores, but IMB only flushes the Icache (the EV6 PAL IMB is an
+ * hw_mtpr IC_FLUSH, no Dcache flush), so an Icache fill must see a dirty
+ * Dcache line.  IMB / IC_FLUSH flush only the L1I (core.sv). */
+`define L2_IFILL_PROBE 1
 
 /* r9999's 6-bit memory op.  The numeric codes the L2 compares on are r9999's and
  * MUST NOT move: MEM_LW (4) = line fill / uncached load, MEM_SW (7) = writeback /

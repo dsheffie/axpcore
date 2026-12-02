@@ -501,7 +501,16 @@ static void ipr_write(alpha_state_t *s, uint32_t idx, uint64_t v) {
 
 /* exception entry (HRM 6.8.2) : EXC_ADDR <- faulting pc | old palmode,
  * enter palmode at PAL_BASE + off.  returns the new pc. */
+/* TB-miss PAL entries, for sizing the TBs (alpha_iss --tb-entries) */
+uint64_t g_n_itb_miss = 0, g_n_dtb_miss = 0;
+
 static uint64_t enter_pal(alpha_state_t *s, uint64_t pc, uint64_t off) {
+  if(off == PAL_ITB_MISS) {
+    ++g_n_itb_miss;
+  }
+  else if((off == PAL_DTBM_SINGLE) || (off == PAL_DTBM_DOUBLE_3) || (off == PAL_DTBM_DOUBLE_4)) {
+    ++g_n_dtb_miss;
+  }
   /* a delivered trap or interrupt force-fails a pending STx_C (the
    * force-fail lock state of HRM D.23, Restriction 27); the transparent
    * TB-miss flows leave the lock alone, as the reference does */

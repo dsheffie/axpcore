@@ -1,10 +1,10 @@
-/* ev6_tb unit test : random IPR ops + lookups, lockstep against a C++ model written from the
+/* ev6_tlb unit test : random IPR ops + lookups, lockstep against a C++ model written from the
  * 21264/EV67 HRM (section 5.2.1-5.2.5, 5.3.1-5.3.6).  Built once per side :
  *   ITB : verilator -GISIDE=1 -CFLAGS -DTB_ISIDE      DTB : verilator -GISIDE=0
  * usage : tb_ev6_itb|tb_ev6_dtb [iters] [seed]
  * build (from a dir WITHOUT axpcore's LTO verilated.o on make's VPATH, i.e. copy both files out):
  *   verilator --cc --exe --build -Wall -Wno-DECLFILENAME -Wno-UNUSED -GISIDE=1 -CFLAGS -DTB_ISIDE \
- *     --Mdir obj_itb -o tb_ev6_itb ev6_tb.sv tb_ev6_tb.cc -CFLAGS -O2 -MAKEFLAGS "CXX=g++ LINK=g++"
+ *     --Mdir obj_itb -o tb_ev6_itb ev6_tlb.sv tb_ev6_tlb.cc -CFLAGS -O2 -MAKEFLAGS "CXX=g++ LINK=g++"
  * mutation-checked 11-28 : IS ignoring ASN, GH2 PA bits, GH3 mask, ITB_IA resetting the pointer,
  * IAP no-op, ITB PFN field position all FAIL (the ITB-only ones pass on the DTB build, as they should).
  */
@@ -12,11 +12,11 @@
 #include <cstdint>
 #include <cstdlib>
 #include <random>
-#include "Vev6_tb.h"
+#include "Vev6_tlb.h"
 #include "verilated.h"
 
 enum { OP_TAG = 0, OP_PTE, OP_IA, OP_IAP, OP_IS };
-static const int N = 128;
+static const int N = 32;   /* machine.vh EV6_TB_ENTRIES */
 
 struct ent_t {
   bool valid = false;
@@ -107,7 +107,7 @@ int main(int argc, char **argv) {
   long iters = argc > 1 ? atol(argv[1]) : 2000000;
   uint32_t seed = argc > 2 ? atoi(argv[2]) : 1;
   std::mt19937_64 rng(seed);
-  Vev6_tb *t = new Vev6_tb;
+  Vev6_tlb *t = new Vev6_tlb;
   model_t m;
 #ifdef TB_ISIDE
   m.iside = true;

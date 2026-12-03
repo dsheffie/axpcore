@@ -1228,8 +1228,8 @@ module core(clk,
 	t_enough_next_iprfs = !((t_uop2.dst_valid) && t_gpr_ffs2_full);
 
 	
-	t_fold_uop = (t_uop.op == NOP | t_uop.op == II | t_uop.op == FETCH_PF | t_uop.op == IRQ | t_uop.op == J | t_uop.op == FETCH_NOT_EXEC | t_uop.op == FEN);
-	t_fold_uop2 = (t_uop2.op == NOP | t_uop2.op == II | t_uop2.op == FETCH_PF | t_uop2.op == IRQ | t_uop2.op == J | t_uop2.op == FETCH_NOT_EXEC | t_uop2.op == FEN);
+	t_fold_uop = (t_uop.op == NOP | t_uop.op == MB | t_uop.op == II | t_uop.op == FETCH_PF | t_uop.op == IRQ | t_uop.op == J | t_uop.op == FETCH_NOT_EXEC | t_uop.op == FEN);
+	t_fold_uop2 = (t_uop2.op == NOP | t_uop2.op == MB | t_uop2.op == II | t_uop2.op == FETCH_PF | t_uop2.op == IRQ | t_uop2.op == J | t_uop2.op == FETCH_NOT_EXEC | t_uop2.op == FEN);
 
 	n_ds_done = r_ds_done;
 	n_flush_req_l1d = 1'b0;
@@ -1455,9 +1455,13 @@ module core(clk,
 		* signal (it includes drain_ds_complete) and would never assert here.
 		* the ROB is already empty; atomics are admitted only with the l1d MQ
 		* empty, and a flush waits for the l1d to drain in its own sequence */
+	       /* mb also waits for the l1d to finish what it has accepted
+		* (retired stores still draining) : the ROB-empty wait alone
+		* orders loads, mem_quiet orders the stores (ARM 5.5.4) */
 	       t_alloc = !t_rob_full 
 			 & !t_uq_full 
 			 & (r_prf_free != 'd0)
+			 & ((t_uop.op == MB) ? mem_quiet : 1'b1)
 			 & !t_dq_empty;
 	       
 	       if(t_alloc)

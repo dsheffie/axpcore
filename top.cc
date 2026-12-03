@@ -198,6 +198,214 @@ LOAD(icnt);
 /* 21264 PAL substrate reset state for exec (--palcode) : the harness
  * plays the reset PAL, as alpha_iss's loader does */
 
+/* --palcode DMA master on the L2 snoop port (pal/dma_snoop_test) : the
+ * harness plays a DMA device the way henry's dma_snoop_shim drives the port
+ * (INCLUSIVE_L2_PROTOCOL.md D1-D5) : per 16-byte line, PRE WBINV snoop, the
+ * access straight at DRAM (s->mem), and for a write a POST WBINV snoop.  one
+ * snoop at a time : snoop_req_valid held until snoop_req_ack, then wait for
+ * snoop_done.  the program drives it through the test device (uc_dev_t,
+ * +0x200) :
+ *   +0x200 ADDR (PA of the first line)  +0x208 NLINES  +0x210 SEED
+ *   +0x218 DOIT = op | flags              +0x220 STATUS (0 busy, else 1 | errors << 8)
+ * ops : 1 READ  : after PRE, DRAM must hold what the checker's memory holds
+ *                 (the CPU's stores, wherever they were cached) - a differing
+ *                 line counts an error;
+ *       2 WRITE : write dma_pattern() into DRAM between PRE and POST;
+ *       3 CODE  : write `lda v0, seed+line(zero) ; ret ; nop ; nop` per line.
+ * flags : 0x10 D3 : before each line's PRE, keep the L2 busy with back-to-back
+ *                   snoops of an unused line (a snoop wins IDLE over the L1s,
+ *                   D5) so a CPU writeback of the line is latched, unaccepted,
+ *                   when the PRE probes the L1D (the in-transit case);
+ *         0x20 D2 : after PRE, hold the line until the L2 refills it from DRAM
+ *                   (a CPU refill inside the window, here a wrong-path load),
+ *                   then write - the POST must remove that stale copy.
+ * the checker has no device : its STATUS reads replay the RTL's, and the
+ * read that sees a write op done applies the op's lines to its memory - the
+ * program touches the buffer only after it sees done. */
+static uint64_t dma_pattern(uint64_t seed, uint64_t pa8) {
+  return seed ^ (pa8 * 0x9e3779b97f4a7c15UL);
+}
+struct dma_line_t {
+  uint64_t pa;
+  uint8_t d[16];
+};
+struct dma_status_t {
+  uint64_t value;
+  std::vector<dma_line_t> writes;
+};
+static std::deque<dma_status_t> g_dma_status;
+struct dma_eng_t {
+  enum class st_t { IDLE, BURST, PRE, WIN, POST };
+  static const uint64_t DUMMY_PA = 0xffff0000UL;   /* never cached by the test */
+  static const int BURST_SNOOPS = 64;
+  static const uint64_t WIN_MAX = 4000;
+  uint64_t reg[4] = {0};   /* ADDR, NLINES, SEED, DOIT */
+  st_t st = st_t::IDLE;
+  uint64_t line = 0, errors = 0, win_cycles = 0, win_seen = 0;
+  int burst_left = 0;
+  bool snp_valid = false, snp_wait = false;
+  uint64_t snp_addr = 0;
+  std::vector<dma_line_t> writes;
+  /* stats */
+  uint64_t n_cmds = 0, n_pre = 0, n_post = 0, n_dummy = 0, n_d2_hit = 0, n_d2_miss = 0, n_rd_bad = 0;
+  uint64_t op() const {
+    return reg[3] & 0xf;
+  }
+  uint64_t line_pa() const {
+    return (reg[0] & ~15UL) + 16 * line;
+  }
+  bool busy() const {
+    return st != st_t::IDLE;
+  }
+  void issue(uint64_t pa) {
+    snp_valid = true;
+    snp_addr = pa;
+  }
+  void start_line() {
+    if(reg[3] & 0x10) {
+      burst_left = BURST_SNOOPS;
+      issue(DUMMY_PA);
+      st = st_t::BURST;
+    }
+    else {
+      issue(line_pa());
+      st = st_t::PRE;
+    }
+  }
+  void go() {
+    n_cmds++;
+    line = 0;
+    errors = 0;
+    writes.clear();
+    if(reg[1] == 0) {
+      st = st_t::IDLE;
+    }
+    else {
+      start_line();
+    }
+  }
+  void next_line() {
+    line++;
+    if(line == reg[1]) {
+      st = st_t::IDLE;
+    }
+    else {
+      start_line();
+    }
+  }
+  void dram_write(uint8_t *mem) {
+    dma_line_t l;
+    l.pa = line_pa();
+    if(op() == 3) {
+      uint32_t w[4] = {0x201f0000U | static_cast<uint32_t>((reg[2] + line) & 0x7fff),
+		       0x6bfa8001U, 0x47ff041fU, 0x47ff041fU};
+      memcpy(l.d, w, 16);
+    }
+    else {
+      uint64_t q[2] = {dma_pattern(reg[2], l.pa), dma_pattern(reg[2], l.pa + 8)};
+      memcpy(l.d, q, 16);
+    }
+    memcpy(mem + l.pa, l.d, 16);
+    writes.push_back(l);
+  }
+  /* once per cycle, after the posedge : the snoop handshake, then the op */
+  void step(Vcore_l1d_l1i *tb, uint8_t *mem, const uint8_t *chk_mem) {
+    static const bool no_post = getenv("DMA_NO_POST") != nullptr;   /* negative control */
+    bool done = false;
+    if(snp_valid) {
+      if(tb->snoop_req_ack) {
+	snp_valid = false;
+	snp_wait = true;
+      }
+    }
+    else if(snp_wait and tb->snoop_done) {
+      snp_wait = false;
+      done = true;
+    }
+    switch(st)
+      {
+      case st_t::IDLE:
+	break;
+      case st_t::BURST:
+	if(done) {
+	  n_dummy++;
+	  if(--burst_left > 0) {
+	    issue(DUMMY_PA);
+	  }
+	  else {
+	    issue(line_pa());
+	    st = st_t::PRE;
+	  }
+	}
+	break;
+      case st_t::PRE:
+	if(done) {
+	  n_pre++;
+	  if(op() == 1) {
+	    if(memcmp(mem + line_pa(), chk_mem + line_pa(), 16) != 0) {
+	      errors++;
+	      n_rd_bad++;
+	      fprintf(stderr, "[dma] READ pa %lx : DRAM after the WBINV snoop is not the CPU's data\n", line_pa());
+	    }
+	    next_line();
+	  }
+	  else if(reg[3] & 0x20) {
+	    win_cycles = 0;
+	    win_seen = 0;
+	    st = st_t::WIN;
+	  }
+	  else {
+	    dram_write(mem);
+	    if(no_post) {
+	      next_line();
+	    }
+	    else {
+	      issue(line_pa());
+	      st = st_t::POST;
+	    }
+	  }
+	}
+	break;
+      case st_t::WIN:
+	win_cycles++;
+	if((win_seen == 0) and tb->mem_req_valid and not(tb->mem_req_uncached) and
+	   (tb->mem_req_opcode != 7) and ((tb->mem_req_addr & ~15UL) == line_pa())) {
+	  win_seen = win_cycles;
+	}
+	/* the refill reads DRAM when it is answered : let it, then write */
+	if(((win_seen != 0) and (win_cycles > win_seen + 32)) or (win_cycles > WIN_MAX)) {
+	  if(win_seen != 0) {
+	    n_d2_hit++;
+	  }
+	  else {
+	    n_d2_miss++;
+	  }
+	  dram_write(mem);
+	  if(no_post) {
+	    next_line();
+	  }
+	  else {
+	    issue(line_pa());
+	    st = st_t::POST;
+	  }
+	}
+	break;
+      case st_t::POST:
+	if(done) {
+	  n_post++;
+	  next_line();
+	}
+	break;
+      default:
+	break;
+      }
+    tb->snoop_req_valid = snp_valid;
+    tb->snoop_req_addr = snp_addr;
+    tb->snoop_req_wbinv = 1;
+  }
+};
+static dma_eng_t g_dma;
+
 /* --palcode I/O space (PA<43>) test device (PALCODE.md 2e S5) : 256 bytes
  * of scratch at UC_DEV_BASE and a read-counter beat at +0x100 (each read
  * returns the count, then bumps it, so a duplicated or speculative read
@@ -213,25 +421,82 @@ struct uc_dev_t : public board_t {
     uint16_t mask;
   };
   const char *who;
+  const bool rtl;
   uint8_t scratch[256] = {0};
   uint64_t count = 0;
   std::vector<op_t> log;
-  explicit uc_dev_t(const char *w) : who(w) {}
+  uc_dev_t(const char *w, bool r) : who(w), rtl(r) {}
   uint64_t offset(uint64_t pa) const {
     uint64_t off = pa - BASE;
-    if((pa < BASE) || (off >= 0x110)) {
+    if((pa < BASE) || ((off >= 0x110) && ((off < 0x200) || (off >= 0x228)))) {
       std::cerr << who << " : I/O access pa " << std::hex << pa << std::dec << " outside the test device\n";
       abort();
     }
     return off;
   }
   /* one 16-byte beat : data[] in, mask = byte enables (0 for a load) */
+  /* the DMA master's registers (dma_eng_t) : 8-byte registers, whole */
+  void dma_beat(uint64_t off, bool st, uint8_t *data, uint16_t mask) {
+    for(int h = 0; h < 2; h++) {
+      uint64_t r = (off - 0x200) / 8 + h;
+      uint16_t hm = (mask >> (8 * h)) & 0xff;
+      if(st and (hm == 0xff) and (r < 4)) {
+	if(rtl) {
+	  memcpy(&g_dma.reg[r], data + 8 * h, 8);
+	  if(r == 3) {
+	    g_dma.go();
+	  }
+	}
+      }
+      else if(st and (hm != 0)) {
+	std::cerr << who << " : partial store to DMA register " << r << "\n";
+	abort();
+      }
+      else if(not(st) and (r == 4)) {
+	uint64_t v = 0;
+	if(rtl) {
+	  dma_status_t ds;
+	  ds.value = g_dma.busy() ? 0 : (1 | (g_dma.errors << 8));
+	  if(not(g_dma.busy())) {
+	    ds.writes.swap(g_dma.writes);
+	  }
+	  v = ds.value;
+	  g_dma_status.push_back(ds);
+	}
+	else {
+	  /* replay the RTL's read; a finished write op lands in this memory now */
+	  if(g_dma_status.empty()) {
+	    std::cerr << who << " : DMA status read the RTL did not make\n";
+	    abort();
+	  }
+	  dma_status_t &ds = g_dma_status.front();
+	  v = ds.value;
+	  for(const dma_line_t &l : ds.writes) {
+	    memcpy(ssa->mem + l.pa, l.d, 16);
+	  }
+	  g_dma_status.pop_front();
+	}
+	memcpy(data + 8 * h, &v, 8);
+      }
+      else if(not(st)) {
+	memset(data + 8 * h, 0, 8);
+      }
+    }
+  }
   void beat(uint64_t pa16, bool st, uint8_t *data, uint16_t mask) {
     uint64_t off = offset(pa16);
     op_t op;
     op.beat = pa16;
     op.st = st;
     op.mask = st ? mask : 0;
+    if(off >= 0x200) {
+      for(int b = 0; b < 16; b++) {
+	op.data[b] = (st and ((mask >> b) & 1)) ? data[b] : 0;
+      }
+      dma_beat(off, st, data, mask);
+      log.push_back(op);
+      return;
+    }
     for(int b = 0; b < 16; b++) {
       bool en = st && ((mask >> b) & 1);
       op.data[b] = en ? data[b] : 0;
@@ -265,7 +530,7 @@ struct uc_dev_t : public board_t {
     beat(pa & ~15UL, true, d, ((1U << bytes) - 1) << (pa & 15));
   }
 };
-static uc_dev_t g_rtl_dev("rtl"), g_iss_dev("checker");
+static uc_dev_t g_rtl_dev("rtl", true), g_iss_dev("checker", false);
 
 static bool uc_logs_equal() {
   const auto &a = g_iss_dev.log, &b = g_rtl_dev.log;
@@ -2109,6 +2374,8 @@ int main(int argc, char **argv) {
     }
 
     
+    g_dma.step(tb, s->mem, ssa ? ssa->mem : s->mem);
+
     tb->clk = 0;
     tb->eval();
 
@@ -2146,6 +2413,11 @@ int main(int argc, char **argv) {
 
   tb->final();
   t0 = timestamp() - t0;
+  if(g_dma.n_cmds != 0) {
+    std::cout << "[dma] cmds " << g_dma.n_cmds << " pre " << g_dma.n_pre << " post " << g_dma.n_post
+	      << " busy-snoops " << g_dma.n_dummy << " d2-refills " << g_dma.n_d2_hit << " d2-none " << g_dma.n_d2_miss
+	      << " read-errors " << g_dma.n_rd_bad << "\n";
+  }
 
   if(enable_checker) {
     int mem_eq = memcmp(globals::is_alpha ? ssa->mem : ss->mem, s->mem, 1UL<<32);

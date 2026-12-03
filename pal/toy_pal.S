@@ -110,6 +110,9 @@ dtbm_body:
 	 *   0x5xxxxxxx -> pa - 0x30000000, read / write in every mode
 	 *   0x6xxxxxxx -> pa - 0x40000000, no read or write enables (DFAULT)
 	 *   0x7xxxxxxx -> I/O space, pa (1 << 43) + (va - 0x70000000) (uc_test)
+	 *   0x8xxxxxxx -> pa - 0x5fffe000, read / write in every mode : one 8 KB
+	 *                 page off, so VA<15:13> != PA<15:13> (a 64 KB L1D line at
+	 *                 another colour than its PA's, dma_snoop_test)
 	 * the PTE has PFN in [62:32], read enables [11:8], write [15:12] */
 	hw_mfpr	4, EV6_VA
 	srl	$4, 13, $5
@@ -131,12 +134,19 @@ dtbm_body:
 	br	$31, 2f
 3:	srl	$5, 28, $6
 	cmpeq	$6, 7, $6
-	beq	$6, 2f
+	beq	$6, 4f
 	ldah	$6, 0x7000($31)
 	subq	$5, $6, $5
 	lda	$6, 1($31)
 	sll	$6, 43, $6
 	bis	$5, $6, $5
+	br	$31, 2f
+4:	srl	$5, 28, $6
+	cmpeq	$6, 8, $6
+	beq	$6, 2f
+	ldah	$6, 0x6000($31)
+	lda	$6, -0x2000($6)
+	subq	$5, $6, $5
 2:	srl	$5, 13, $5
 	sll	$5, 32, $5		/* PFN -> [62:32] */
 	bis	$5, $7, $5

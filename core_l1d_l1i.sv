@@ -57,6 +57,11 @@ module
 		   mem_req_gnt,
 		   mem_rsp_tag,
 		   mem_rsp_load_data,
+		   snoop_req_valid,
+		   snoop_req_addr,
+		   snoop_req_ack,
+		   snoop_req_wbinv,
+		   snoop_done,
 		   alloc_valid,
 		   alloc_two_valid,
 		   iq_one_valid,
@@ -178,6 +183,16 @@ module
    
    input logic [`LG_L2_REQ_TAGS-1:0]		 mem_rsp_tag;
    input logic [(1 << (`LG_L2_CL_LEN+3)) - 1:0]	 mem_rsp_load_data;
+
+   /* DMA coherence: the L2's snoop port (l2.sv; INCLUSIVE_L2_PROTOCOL.md D1-D5).  A DMA
+    * master (henry's dma_snoop_shim) holds snoop_req_valid until snoop_req_ack, one snoop
+    * at a time, then waits for snoop_done.  WBINV probes the L1D at pidx, writes back the
+    * dirty copy and invalidates; 0 discards.  The L1I is not snooped (IMB). */
+   input logic 					 snoop_req_valid;
+   input logic [`PA_WIDTH-1:0] 			 snoop_req_addr;
+   output logic 				 snoop_req_ack;
+   input logic 					 snoop_req_wbinv;
+   output logic 				 snoop_done;
    
    output logic					 alloc_valid;
    output logic					 alloc_two_valid;
@@ -633,7 +648,7 @@ module
    wire w_l1d_mem_req_cacheable;
    wire [15:0] w_l1d_mem_req_mask;
    wire [`IO_PA_WIDTH-1:0] w_l1d_mem_req_addr;
-   wire w_probe_req, w_probe_ack, w_probe_dirty;
+   wire w_probe_req, w_probe_ack, w_probe_dirty, w_probe_wbif;
    wire [`PA_WIDTH-1:0] w_probe_addr;
    wire [`L1D_N_COLOUR-1:0] w_probe_colour;
    wire [127:0] w_probe_data;
@@ -797,17 +812,18 @@ module
 	       .mem_rsp_load_data(mem_rsp_load_data),
 	       .cache_hits(l2_cache_hits),
 	       .cache_accesses(l2_cache_accesses),
-	       .snoop_req_valid(1'b0),
-	       .snoop_req_addr('d0),
-	       .snoop_req_ack(),
-	       .snoop_req_wbinv(1'b0),
-	       .snoop_done(),
+	       .snoop_req_valid(snoop_req_valid),
+	       .snoop_req_addr(snoop_req_addr),
+	       .snoop_req_ack(snoop_req_ack),
+	       .snoop_req_wbinv(snoop_req_wbinv),
+	       .snoop_done(snoop_done),
 	       .probe_req(w_probe_req),
 	       .probe_addr(w_probe_addr),
 	       .probe_colour(w_probe_colour),
 	       .probe_ack(w_probe_ack),
 	       .probe_dirty(w_probe_dirty),
-	       .probe_data(w_probe_data)
+	       .probe_data(w_probe_data),
+	       .probe_wbif(w_probe_wbif)
 	       );
    
 
@@ -838,6 +854,7 @@ module
 	       .probe_ack(w_probe_ack),
 	       .probe_dirty(w_probe_dirty),
 	       .probe_data(w_probe_data),
+	       .probe_wbif(w_probe_wbif),
 	       .core_mem_req_valid(core_mem_req_valid),
 	       .core_mem_req(core_mem_req),
 	       .core_mem_req_ack(core_mem_req_ack),
@@ -1470,6 +1487,11 @@ module core_l1d_l1i(clk,
 		     .l1d_tlb_hits(),		     		     
 		     .pmu_sel(5'd0),
 		     .pmu_value(),
+		     .snoop_req_valid(1'b0),
+		     .snoop_req_addr('d0),
+		     .snoop_req_ack(),
+		     .snoop_req_wbinv(1'b0),
+		     .snoop_done(),
                      .monitor_ack(monitor_ack),
 		     .took_irq(took_irq),
                      .got_break(got_break),

@@ -202,7 +202,8 @@ typedef enum logic [7:0]
    CALL_PAL, //enter PAL at PAL_BASE + imm offset, link -> PALshadow r23 (HRM 6.8.1)
    FEN, //FP instruction with PCTX[FPE] clear : FEN trap (HRM 6.8.2)
    II, //illegal instruction
-   RCRS //rc / rs : Ra <- intr_flag, intr_flag <- imm[0] (ARM 4.12), serializing
+   RCRS, //rc / rs : Ra <- intr_flag, intr_flag <- imm[0] (ARM 4.12), serializing
+   MB //mb : serializing, and waits for the l1d to go quiet (ARM 5.5.4)
    } opcode_t;
 
 function logic uses_mul(opcode_t op);

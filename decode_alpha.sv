@@ -1051,10 +1051,18 @@ module decode_alpha(
 		      uop.op = NOP;
 		      uop.is_int = 1'b1;
 		   end
-		 16'h4000: /* mb */
+		 16'h4000: /* mb : orders every older load and store before every
+			    * younger one (ARM 5.5.4).  serializing, so it waits for the
+			    * ROB to empty and nothing younger issues before it retires
+			    * (a cached load can no longer pass an older uncached
+			    * device-status load), and core waits for the l1d to go quiet
+			    * so retired stores are done too : rv64core's drain-before-
+			    * serialize barrier.  wmb stays a nop : stores already drain
+			    * in order. */
 		   begin
-		      uop.op = NOP;
+		      uop.op = MB;
 		      uop.is_int = 1'b1;
+		      uop.serializing_op = 1'b1;
 		   end
 		 16'h4400: /* wmb */
 		   begin

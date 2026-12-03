@@ -221,7 +221,16 @@ LOAD(icnt);
  *                   then write - the POST must remove that stale copy.
  * the checker has no device : its STATUS reads replay the RTL's, and the
  * read that sees a write op done applies the op's lines to its memory - the
- * program touches the buffer only after it sees done. */
+ * program touches the buffer only after it sees done.
+ *
+ * --dma-seq LINE:PERIOD (hex; pal/ldld_dma_test) : the load->load ordering
+ * test's DMA writer.  about every PERIOD cycles, when the engine is idle, the
+ * next sequence number N goes into the first quadword of the line at LINE by
+ * a DMA write (PRE, DRAM write, POST), and only once that is done into +0x228
+ * SEQ, which the program reads uncached - as a device raises its done bit after
+ * the data.  a cached load of LINE that is younger than an uncached SEQ load
+ * and returns a smaller number performed before it (superdupersparc's
+ * sparc_tests/ldld_dma.S).  RTL memory only : run with -c 0. */
 static uint64_t dma_pattern(uint64_t seed, uint64_t pa8) {
   return seed ^ (pa8 * 0x9e3779b97f4a7c15UL);
 }
@@ -248,11 +257,17 @@ struct dma_eng_t {
   std::vector<dma_line_t> writes;
   /* stats */
   uint64_t n_cmds = 0, n_pre = 0, n_post = 0, n_dummy = 0, n_d2_hit = 0, n_d2_miss = 0, n_rd_bad = 0;
+  /* --dma-seq */
+  uint64_t seq_line = 0, seq_period = 0, seq_n = 0, seq_pub = 0, seq_rng = 0x2545f4914f6cdd1dUL;
+  bool seq_mode = false;
   uint64_t op() const {
-    return reg[3] & 0xf;
+    return seq_mode ? 2 : (reg[3] & 0xf);
+  }
+  uint64_t flags() const {
+    return seq_mode ? 0 : (reg[3] & 0xf0);
   }
   uint64_t line_pa() const {
-    return (reg[0] & ~15UL) + 16 * line;
+    return seq_mode ? seq_line : ((reg[0] & ~15UL) + 16 * line);
   }
   bool busy() const {
     return st != st_t::IDLE;
@@ -262,7 +277,7 @@ struct dma_eng_t {
     snp_addr = pa;
   }
   void start_line() {
-    if(reg[3] & 0x10) {
+    if(flags() & 0x10) {
       burst_left = BURST_SNOOPS;
       issue(DUMMY_PA);
       st = st_t::BURST;
@@ -285,6 +300,12 @@ struct dma_eng_t {
     }
   }
   void next_line() {
+    if(seq_mode) {
+      seq_pub = seq_n;   /* the done bit, after the data */
+      seq_mode = false;
+      st = st_t::IDLE;
+      return;
+    }
     line++;
     if(line == reg[1]) {
       st = st_t::IDLE;
@@ -296,7 +317,11 @@ struct dma_eng_t {
   void dram_write(uint8_t *mem) {
     dma_line_t l;
     l.pa = line_pa();
-    if(op() == 3) {
+    if(seq_mode) {
+      memcpy(l.d, mem + l.pa, 16);
+      memcpy(l.d, &seq_n, 8);
+    }
+    else if(op() == 3) {
       uint32_t w[4] = {0x201f0000U | static_cast<uint32_t>((reg[2] + line) & 0x7fff),
 		       0x6bfa8001U, 0x47ff041fU, 0x47ff041fU};
       memcpy(l.d, w, 16);
@@ -306,7 +331,9 @@ struct dma_eng_t {
       memcpy(l.d, q, 16);
     }
     memcpy(mem + l.pa, l.d, 16);
-    writes.push_back(l);
+    if(not(seq_mode)) {
+      writes.push_back(l);
+    }
   }
   /* once per cycle, after the posedge : the snoop handshake, then the op */
   void step(Vcore_l1d_l1i *tb, uint8_t *mem, const uint8_t *chk_mem) {
@@ -321,6 +348,17 @@ struct dma_eng_t {
     else if(snp_wait and tb->snoop_done) {
       snp_wait = false;
       done = true;
+    }
+    if((st == st_t::IDLE) and (seq_period != 0) and not(snp_valid) and not(snp_wait)) {
+      seq_rng ^= seq_rng << 13;
+      seq_rng ^= seq_rng >> 7;
+      seq_rng ^= seq_rng << 17;
+      if((seq_rng % seq_period) == 0) {
+	seq_mode = true;
+	seq_n++;
+	issue(line_pa());
+	st = st_t::PRE;
+      }
     }
     switch(st)
       {
@@ -349,7 +387,7 @@ struct dma_eng_t {
 	    }
 	    next_line();
 	  }
-	  else if(reg[3] & 0x20) {
+	  else if(flags() & 0x20) {
 	    win_cycles = 0;
 	    win_seen = 0;
 	    st = st_t::WIN;
@@ -428,7 +466,7 @@ struct uc_dev_t : public board_t {
   uc_dev_t(const char *w, bool r) : who(w), rtl(r) {}
   uint64_t offset(uint64_t pa) const {
     uint64_t off = pa - BASE;
-    if((pa < BASE) || ((off >= 0x110) && ((off < 0x200) || (off >= 0x228)))) {
+    if((pa < BASE) || ((off >= 0x110) && ((off < 0x200) || (off >= 0x230)))) {
       std::cerr << who << " : I/O access pa " << std::hex << pa << std::dec << " outside the test device\n";
       abort();
     }
@@ -476,6 +514,11 @@ struct uc_dev_t : public board_t {
 	  }
 	  g_dma_status.pop_front();
 	}
+	memcpy(data + 8 * h, &v, 8);
+      }
+      else if(not(st) and (r == 5)) {
+	/* --dma-seq SEQ : the checker has no copy (run with -c 0) */
+	uint64_t v = rtl ? g_dma.seq_pub : 0;
 	memcpy(data + 8 * h, &v, 8);
       }
       else if(not(st)) {
@@ -1445,7 +1488,7 @@ int main(int argc, char **argv) {
   //std::fesetround(FE_TOWARDZERO);
   namespace po = boost::program_options; 
   // Initialize Verilators variables
-  std::string sysArgs, pipelog;
+  std::string sysArgs, pipelog, dma_seq_s;
   std::string rv32_binary = "dhrystone3";
   std::string palimage;
   std::string srm_rom, flash_img, toy_img, dpr_img, disk0, console_in, console_prompt;
@@ -1469,6 +1512,7 @@ int main(int argc, char **argv) {
       ("help", "Print help messages")
       ("args,a", po::value<std::string>(&sysArgs), "arguments to mips binary")
       ("checker,c", po::value<bool>(&enable_checker)->default_value(true), "use checker")
+      ("dma-seq", po::value<std::string>(&dma_seq_s), "hex LINE:PERIOD : the load->load ordering test's DMA writer (pal/ldld_dma_test, -c 0)")
       ("isdump,d", po::value<bool>(&use_checkpoint)->default_value(false), "is a dump")
       ("file,f", po::value<std::string>(&rv32_binary), "mips binary")
       ("palcode", po::value<std::string>(&palimage), "alpha PAL image (ELF, 32KB-aligned entry = PAL_BASE) : real CALL_PAL / OPCDEC dispatch")
@@ -1501,6 +1545,11 @@ int main(int argc, char **argv) {
     po::variables_map vm;
     po::store(po::parse_command_line(argc, argv, desc), vm);
     po::notify(vm); 
+    if(not(dma_seq_s.empty())) {
+      const size_t c = dma_seq_s.find(':');
+      g_dma.seq_line = std::stoull(dma_seq_s.substr(0, c), nullptr, 16) & ~15UL;
+      g_dma.seq_period = std::stoull(dma_seq_s.substr(c + 1), nullptr, 16);
+    }
   }
   catch(po::error &e) {
     std::cerr <<"command-line error : " << e.what() << "\n";
@@ -2413,6 +2462,9 @@ int main(int argc, char **argv) {
 
   tb->final();
   t0 = timestamp() - t0;
+  if(g_dma.seq_period != 0) {
+    std::cout << "[dma-seq] " << g_dma.seq_n << " sequence writes, last published " << g_dma.seq_pub << "\n";
+  }
   if(g_dma.n_cmds != 0) {
     std::cout << "[dma] cmds " << g_dma.n_cmds << " pre " << g_dma.n_pre << " post " << g_dma.n_post
 	      << " busy-snoops " << g_dma.n_dummy << " d2-refills " << g_dma.n_d2_hit << " d2-none " << g_dma.n_d2_miss

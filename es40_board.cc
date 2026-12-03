@@ -1,6 +1,7 @@
 /* ES40 platform model : see es40_board.hh.  register semantics follow
  * ES40-Emu (golden), with its Tsunami HRM citations kept. */
 #include "es40_board.hh"
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -10,7 +11,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+/* SYM810_TRACE=1 : host accesses to the 53C810's registers (sym810.cc traces
+ * its SCRIPTS side under the same knob) */
+static const bool g_sym_trace = getenv("SYM810_TRACE") != nullptr;
+
 es40_board_t::es40_board_t(alpha_state_t *s_, uint32_t mem_bits_) : s(s_), mem_bits(mem_bits_) {
+  sym.host = this;
   /* Tsunami::reset_chipset */
   cchip.csc = 0x3142444014157803UL;
   cchip.misc = 0x0000000800000000UL;
@@ -1107,6 +1113,200 @@ void es40_board_t::pci_reset() {
   put32(ide.mask, 0x20, 0xfffffff0);
   put32(ide.mask, 0x3c, 0x000000ff);
   put32(ide.mask, 0x50, 0x08000000);
+  if(sym_present) {
+    sym_cfg_reset();
+  }
+}
+
+/* 53C810 configuration header (Data Manual chapter 3, Table 3-2) : vendor
+ * 1000h, device 0001h, revision 01h, class code 000000h (the manual's value :
+ * a pre-class-code device), header type 0, BAR0 I/O and BAR1 memory each 256
+ * bytes, interrupt pin 01h (INTA/), Min_Gnt / Max_Lat 0.  writable : command
+ * bits 8,6,2,1,0 (3-4), latency timer, the BARs, interrupt line; status bits
+ * 15,14,13,12,8 are write-one-to-clear and DEVSEL timing reads 01b */
+void es40_board_t::sym_cfg_reset() {
+  pci_fn_t &f = pci[SYM_SLOT];
+  memset(&f, 0, sizeof(f));
+  f.present = true;
+  put32(f.cfg, 0x00, 0x00011000);
+  put32(f.cfg, 0x04, 0x02000000);
+  put32(f.cfg, 0x08, 0x00000001);
+  put32(f.cfg, 0x10, 0x00000001);
+  put32(f.cfg, 0x3c, 0x00000100);
+  put32(f.mask, 0x04, 0x00000147);
+  put32(f.mask, 0x0c, 0x0000ff00);
+  put32(f.mask, 0x10, 0xffffff00);
+  put32(f.mask, 0x14, 0xffffff00);
+  put32(f.mask, 0x3c, 0x000000ff);
+  sym.pci_cmd = 0;
+}
+
+uint32_t es40_board_t::cfg32(int dev, uint32_t off) const {
+  const uint8_t *c = pci[dev].cfg + off;
+  return static_cast<uint32_t>(c[0]) | (static_cast<uint32_t>(c[1]) << 8) |
+    (static_cast<uint32_t>(c[2]) << 16) | (static_cast<uint32_t>(c[3]) << 24);
+}
+
+/* the operating registers answer in both halves of the 256-byte BAR (3-1) */
+bool es40_board_t::sym_io_hit(uint32_t port) const {
+  uint32_t base = cfg32(SYM_SLOT, 0x10) & 0xffffff00;
+  return sym_present && (pci[SYM_SLOT].cfg[0x04] & 1) && (base != 0) && ((port & 0xffffff00) == base);
+}
+
+bool es40_board_t::sym_mem_hit(uint32_t addr) const {
+  uint32_t base = cfg32(SYM_SLOT, 0x14) & 0xffffff00;
+  return sym_present && (pci[SYM_SLOT].cfg[0x04] & 2) && (base != 0) && ((addr & 0xffffff00) == base);
+}
+
+/* byte lanes in ascending order : a wide read of DSTAT/SIST clears them, a
+ * write ending in DSP<31:24> starts SCRIPTS with the whole new DSP */
+uint64_t es40_board_t::sym_read(uint32_t off, int bytes) {
+  uint64_t v = 0;
+  for(int i = 0; i < bytes; i++) {
+    v |= static_cast<uint64_t>(sym.read8(off + i)) << (8*i);
+  }
+  if(g_sym_trace) {
+    fprintf(stderr, "sym810: rd %02x/%d = %llx icnt %llu\n", off & 0x7f, bytes,
+	    static_cast<unsigned long long>(v), static_cast<unsigned long long>(s->icnt));
+  }
+  return v;
+}
+
+void es40_board_t::sym_write(uint32_t off, uint64_t v, int bytes) {
+  if(g_sym_trace) {
+    fprintf(stderr, "sym810: wr %02x/%d = %llx icnt %llu\n", off & 0x7f, bytes,
+	    static_cast<unsigned long long>(v), static_cast<unsigned long long>(s->icnt));
+  }
+  for(int i = 0; i < bytes; i++) {
+    sym.write8(off + i, v >> (8*i));
+  }
+}
+
+bool es40_board_t::attach_scsi(int id, const char *fn) {
+  scsi_disk_t *d = new scsi_disk_t;
+  if(!d->attach(fn)) {
+    delete d;
+    return false;
+  }
+  sym.disk[id] = d;
+  if(!sym_present) {
+    sym_present = true;
+    sym_cfg_reset();
+  }
+  return true;
+}
+
+/* ---- PCI bus master cycles (the 53C810's DMA) ---- */
+
+/* Pchip DMA windows (Tsunami HRM 10.1.4) : WSBAn<31:20> against the PCI
+ * address above the WSMn mask; direct mapped (10.1.4.2) TBA<34:n> : ad<n-1:0>,
+ * scatter-gather (10.1.4.3) through the 8-byte PTE at TBA<34:n-10> :
+ * ad<n-1:13>, PTE<22:1> = PA<34:13>, PTE<0> valid.  lim : bytes left before
+ * the translation changes (window end / 8KB page) */
+bool es40_board_t::pci_window(int hose, uint32_t addr, uint64_t &pa, uint32_t &lim) {
+  for(int w = 0; w < 4; w++) {
+    uint64_t wsba = pchip[hose].wsba[w];
+    if(!(wsba & 1)) {
+      continue;
+    }
+    uint32_t m = static_cast<uint32_t>(pchip[hose].wsm[w] & 0xfff00000) | 0xfffff;
+    if(((addr ^ static_cast<uint32_t>(wsba)) & ~m) != 0) {
+      continue;
+    }
+    uint64_t tba = pchip[hose].tba[w];
+    if(wsba & 2) {
+      uint64_t pte_pa = (tba & ~static_cast<uint64_t>(m >> 10)) | (((addr & m) >> 13) << 3);
+      if(pte_pa + 8 > s->ram_size) {
+	return false;
+      }
+      uint64_t pte;
+      memcpy(&pte, s->mem + pte_pa, 8);
+      if(!(pte & 1)) {
+	return false;
+      }
+      pa = (((pte >> 1) & 0x3fffff) << 13) | (addr & 0x1fff);
+      lim = 0x2000 - (addr & 0x1fff);
+    }
+    else {
+      pa = (tba & ~static_cast<uint64_t>(m)) | (addr & m);
+      lim = m - (addr & m) + 1;
+    }
+    return true;
+  }
+  return false;
+}
+
+/* hose 0 : the 53C810's own BARs first (a Memory Move to its own registers,
+ * 6-21), then the Pchip windows into memory.  a write clears the CPU's
+ * LDx_L lock when it touches the locked block.  a failed cycle is a master
+ * abort : status<13> */
+bool es40_board_t::pci_master(uint32_t addr, uint8_t *buf, uint32_t n, bool wr, bool io) {
+  while(n != 0) {
+    uint32_t c;
+    if(io ? sym_io_hit(addr) : sym_mem_hit(addr)) {
+      c = std::min<uint32_t>(n, 0x100 - (addr & 0xff));
+      for(uint32_t i = 0; i < c; i++) {
+	if(wr) {
+	  sym.write8((addr + i) & 0xff, buf[i]);
+	}
+	else {
+	  buf[i] = sym.read8((addr + i) & 0xff);
+	}
+      }
+    }
+    else {
+      uint64_t pa;
+      uint32_t lim;
+      if(io || !pci_window(0, addr, pa, lim)) {
+	pci[SYM_SLOT].cfg[0x07] |= 0x20;
+	return false;
+      }
+      c = std::min(n, lim);
+      if(pa + c > s->ram_size) {
+	pci[SYM_SLOT].cfg[0x07] |= 0x20;
+	return false;
+      }
+      if(wr) {
+	memcpy(s->mem + pa, buf, c);
+	if(s->lock_valid && ((s->lock_addr & ~63UL) < pa + c) && ((s->lock_addr | 63UL) >= pa)) {
+	  s->lock_valid = false;
+	}
+      }
+      else {
+	memcpy(buf, s->mem + pa, c);
+      }
+    }
+    addr += c;
+    buf += c;
+    n -= c;
+  }
+  return true;
+}
+
+bool es40_board_t::pci_master_read(uint32_t addr, uint8_t *buf, uint32_t n, bool io) {
+  return pci_master(addr, buf, n, false, io);
+}
+
+bool es40_board_t::pci_master_write(uint32_t addr, const uint8_t *buf, uint32_t n, bool io) {
+  return pci_master(addr, const_cast<uint8_t *>(buf), n, true, io);
+}
+
+void es40_board_t::pci_intr(bool level) {
+  if(g_sym_trace) {
+    fprintf(stderr, "sym810: INTA %d dim0 %016llx icnt %llu\n", level ? 1 : 0,
+	    static_cast<unsigned long long>(cchip.dim[0]), static_cast<unsigned long long>(s->icnt));
+  }
+  if(level) {
+    cchip.drir |= 1UL << SYM_DRIR_BIT;
+  }
+  else {
+    cchip.drir &= ~(1UL << SYM_DRIR_BIT);
+  }
+  recompute_irqs();
+}
+
+uint64_t es40_board_t::guest_ns() const {
+  return now_ns();
 }
 
 /* hose 1 (Pchip1) has no devices */
@@ -1133,6 +1333,9 @@ uint64_t es40_board_t::pci_cfg_read(int hose, uint32_t a, int bytes) {
     }
     if((dev == 7) && (r == 0x6f)) {
       b = ali_shadow_read(f.cfg[0x6e]);
+    }
+    if((dev == SYM_SLOT) && (r >= 0x80)) {
+      b = sym.read8(r - 0x80);   /* the operating registers (3-2) */
     }
     v |= static_cast<uint64_t>(b) << (8*i);
   }
@@ -1166,7 +1369,18 @@ void es40_board_t::pci_cfg_write(int hose, uint32_t a, uint64_t v, int bytes) {
   for(int i = 0; i < bytes; i++) {
     uint32_t r = (reg + i) & 0xff;
     uint8_t b = v >> (8*i);
+    if((dev == SYM_SLOT) && (r >= 0x80)) {
+      sym.write8(r - 0x80, b);
+      continue;
+    }
+    if((dev == SYM_SLOT) && ((r == 0x06) || (r == 0x07))) {
+      f.cfg[r] &= ~(b & ((r == 0x06) ? 0x01 : 0xf1));   /* status : write one to clear */
+      continue;
+    }
     f.cfg[r] = (f.cfg[r] & ~f.mask[r]) | (b & f.mask[r]);
+  }
+  if(dev == SYM_SLOT) {
+    sym.pci_cmd = f.cfg[0x04];
   }
 }
 
@@ -1445,14 +1659,14 @@ bool es40_board_t::attach_disk(int ch, int unit, const char *fn) {
   }
   struct stat st;
   fstat(fd, &st);
-  void *p = mmap(nullptr, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+  void *p = mmap(nullptr, st.st_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_NORESERVE, fd, 0);
   close(fd);
   if(p == MAP_FAILED) {
     return false;
   }
   ide_drive_t &d = ide[ch].drv[unit];
   d.present = true;
-  d.img = static_cast<const uint8_t *>(p);
+  d.img = static_cast<uint8_t *>(p);
   const char *base = strrchr(fn, '/');
   snprintf(d.model, sizeof(d.model), "%s", base ? base + 1 : fn);
   d.sectors = st.st_size / 512;
@@ -1507,7 +1721,7 @@ void es40_board_t::ide_irq(int ch, bool level) {
  * command pending is reported */
 bool es40_board_t::bm_claims(uint32_t port) const {
   const uint8_t *cfg = pci[15].cfg;
-  uint32_t base = ((static_cast<uint32_t>(cfg[0x21]) << 8) | cfg[0x20]) & 0xfff0;
+  uint32_t base = ((static_cast<uint32_t>(cfg[0x23]) << 24) | (static_cast<uint32_t>(cfg[0x22]) << 16) | (static_cast<uint32_t>(cfg[0x21]) << 8) | cfg[0x20]) & 0xfffffff0;
   return (cfg[0x04] & 1) && (cfg[0x20] & 1) && (base != 0) && (port >= base) && (port < base + 16);
 }
 
@@ -1594,7 +1808,10 @@ void es40_board_t::ide_identify(int ch) {
   str(23, 4, "0.0");
   str(27, 20, d.model);
   w[47] = 0x8000 | 128;      /* READ/WRITE MULTIPLE up to 128 */
-  w[49] = 0x0300;            /* LBA, DMA */
+  /* no bus master engine (a DMA into DDR from the ARM would bypass the
+   * core's caches), so the drive reports PIO only and the OS stays on
+   * PIO.  the lockstep mode keeps the reference's DMA capable block */
+  w[49] = bm_es40 ? 0x0300 : 0x0200;   /* LBA, DMA */
   w[50] = 0x4000;
   w[51] = 0x0300;            /* PIO timing mode */
   w[53] = 7;                 /* words 54-58, 64-70, 88 valid */
@@ -1606,7 +1823,7 @@ void es40_board_t::ide_identify(int ch) {
   w[59] = d.multiple ? (0x0100 | d.multiple) : 0;
   w[60] = d.sectors & 0xffff;
   w[61] = d.sectors >> 16;
-  w[63] = (c.mdma << 8) | 1; /* MDMA 0 supported; the selected mode as the
+  w[63] = bm_es40 ? ((c.mdma << 8) | 1) : 0; /* MDMA 0 supported; the selected mode as the
 			      * reference reports it (a mode number, not ATA's
 			      * one-hot select bits) */
   w[64] = 0x0002;            /* PIO 4 */
@@ -1643,8 +1860,17 @@ bool es40_board_t::ide_load_block(int ch) {
   c.ptr = 0;
   c.size = n * 256;
   c.remaining -= n;
-  /* advance the task file past this block */
-  uint64_t nx = lba + n;
+  ide_set_lba(ch, lba + n);
+  c.count = c.remaining & 0xff;
+  c.status = ATA_DRDY | ATA_DSC | ATA_DRQ;
+  ide_irq(ch, true);
+  return true;
+}
+
+/* advance the task file to the sector after a block */
+void es40_board_t::ide_set_lba(int ch, uint64_t nx) {
+  ide_chan_t &c = ide[ch];
+  const ide_drive_t &d = c.drv[c.selected];
   if(c.lba) {
     c.sector = nx & 0xff;
     c.cyl_lo = (nx >> 8) & 0xff;
@@ -1659,10 +1885,49 @@ bool es40_board_t::ide_load_block(int ch) {
     c.head = (c.head & 0xf0) | (rem / d.spt);
     c.sector = (rem % d.spt) + 1;
   }
-  c.count = c.remaining & 0xff;
+}
+
+/* data-out (WRITE SECTORS / WRITE MULTIPLE) : open the next block for the
+ * host to fill.  PIO out protocol (ATA-4 9.7) : the first block is asked
+ * for with DRQ alone, every later one with an interrupt as well */
+void es40_board_t::ide_begin_out(int ch, bool irq) {
+  ide_chan_t &c = ide[ch];
+  const ide_drive_t &d = c.drv[c.selected];
+  uint32_t n = (c.cmd == 0xc5) ? ((c.remaining < d.multiple) ? c.remaining : d.multiple) : 1;
+  c.ptr = 0;
+  c.size = n * 256;
   c.status = ATA_DRDY | ATA_DSC | ATA_DRQ;
+  if(irq) {
+    ide_irq(ch, true);
+  }
+}
+
+/* the host filled a data-out block : write it to the image, then ask for
+ * the next one or complete with an interrupt */
+void es40_board_t::ide_store_block(int ch) {
+  ide_chan_t &c = ide[ch];
+  ide_drive_t &d = c.drv[c.selected];
+  uint32_t n = c.size / 256;
+  uint64_t lba = ide_lba(ch);
+  if(lba + n > d.sectors) {
+    c.status = ATA_DRDY | ATA_DSC | ATA_ERR;
+    c.error = 0x10;   /* IDNF */
+    c.cmd = 0;
+    ide_irq(ch, true);
+    return;
+  }
+  memcpy(d.img + lba * 512, c.buf, n * 512);
+  c.remaining -= n;
+  ide_set_lba(ch, lba + n);
+  c.count = c.remaining & 0xff;
+  if(c.remaining > 0) {
+    ide_begin_out(ch, true);
+    return;
+  }
+  c.cmd = 0;
+  c.ptr = c.size = 0;
+  c.status = ATA_DRDY | ATA_DSC;
   ide_irq(ch, true);
-  return true;
 }
 
 void es40_board_t::ide_command(int ch, uint8_t cmd) {
@@ -1713,6 +1978,23 @@ void es40_board_t::ide_command(int ch, uint8_t cmd) {
       c.error = 0;
       ide_load_block(ch);
       return;
+    case 0x30: /* WRITE SECTORS (with / without retries) */
+    case 0x31:
+      c.cmd = 0x30;
+      c.remaining = c.count ? c.count : 256;
+      c.error = 0;
+      ide_begin_out(ch, false);
+      return;
+    case 0xc5: /* WRITE MULTIPLE */
+      if(d.multiple == 0) {
+	abort_cmd();
+	return;
+      }
+      c.cmd = 0xc5;
+      c.remaining = c.count ? c.count : 256;
+      c.error = 0;
+      ide_begin_out(ch, false);
+      return;
     case 0xc6: /* SET MULTIPLE MODE : power of two up to 128, 0 disables */
       if((c.count > 128) || (c.count & (c.count - 1))) {
 	abort_cmd();
@@ -1729,6 +2011,10 @@ void es40_board_t::ide_command(int ch, uint8_t cmd) {
 	done();      /* any PIO mode */
       }
       else if((c.count >= 0x20) && (c.count <= 0x22)) {
+	if(!bm_es40) {
+	  abort_cmd();   /* no DMA (IDENTIFY word 49) */
+	  return;
+	}
 	c.mdma = c.count & 3;
 	done();
       }
@@ -1824,7 +2110,6 @@ uint64_t es40_board_t::ide_read(int ch, uint32_t off, int bytes, bool ctl) {
 }
 
 void es40_board_t::ide_write(int ch, uint32_t off, uint64_t v, int bytes, bool ctl) {
-  (void)bytes;
   ide_chan_t &c = ide[ch];
   if(ctl) {
     if(off == 0) {   /* device control : SRST <2>, nIEN <1> */
@@ -1843,7 +2128,18 @@ void es40_board_t::ide_write(int ch, uint32_t off, uint64_t v, int bytes, bool c
   }
   switch(off)
     {
-    case 0: /* data out : no write commands yet */
+    case 0: /* data out */
+      if(!(c.status & ATA_DRQ) || ((c.cmd != 0x30) && (c.cmd != 0xc5))) {
+	return;
+      }
+      for(int i = 0; i < bytes; i += 2) {
+	if(c.ptr < c.size) {
+	  c.buf[c.ptr++] = (v >> (8*i)) & 0xffff;
+	}
+      }
+      if(c.ptr >= c.size) {
+	ide_store_block(ch);
+      }
       return;
     case 1: c.feature = v; return;
     case 2: c.count = v; return;
@@ -1930,7 +2226,7 @@ uint64_t es40_board_t::isa_read(uint32_t port, int bytes) {
   }
   if(bm_claims(port)) {
     const uint8_t *cfg = pci[15].cfg;
-    uint32_t base = ((static_cast<uint32_t>(cfg[0x21]) << 8) | cfg[0x20]) & 0xfff0;
+    uint32_t base = ((static_cast<uint32_t>(cfg[0x23]) << 24) | (static_cast<uint32_t>(cfg[0x22]) << 16) | (static_cast<uint32_t>(cfg[0x21]) << 8) | cfg[0x20]) & 0xfffffff0;
     uint64_t v = 0;
     for(int i = 0; i < bytes; i++) {
       v |= static_cast<uint64_t>(bm_read8((port - base + i) & 15)) << (8*i);
@@ -2003,7 +2299,7 @@ void es40_board_t::isa_write(uint32_t port, uint64_t v, int bytes) {
   }
   if(bm_claims(port)) {
     const uint8_t *cfg = pci[15].cfg;
-    uint32_t base = ((static_cast<uint32_t>(cfg[0x21]) << 8) | cfg[0x20]) & 0xfff0;
+    uint32_t base = ((static_cast<uint32_t>(cfg[0x23]) << 24) | (static_cast<uint32_t>(cfg[0x22]) << 16) | (static_cast<uint32_t>(cfg[0x21]) << 8) | cfg[0x20]) & 0xfffffff0;
     for(int i = 0; i < bytes; i++) {
       bm_write8((port - base + i) & 15, (v >> (8*i)) & 0xff);
     }
@@ -2182,6 +2478,9 @@ void es40_board_t::cchip_write(uint32_t a, uint64_t v) {
 }
 
 void es40_board_t::board_tick() {
+  if(sym_present) {
+    sym.tick();
+  }
   uint64_t ns = now_ns();
   if(ns < next_tick_ns) {
     return;
@@ -2269,7 +2568,10 @@ void es40_board_t::pchip_write(int n, uint32_t a, uint64_t v) {
     case 0x480: /* TLBIV / TLBIA : no scatter-gather TLB modelled */
     case 0x4c0:
       return;
-    case 0x800: /* PCI reset (Tsunami HRM 8.7) : resets this hose's devices - none yet */
+    case 0x800: /* PCI reset (Tsunami HRM 8.7) : resets this hose's devices (the 53C810's chip state) */
+      if((n == 0) && sym_present) {
+	sym.reset();
+      }
       return;
     default:
       unmodelled("pchip", (n ? 0x80380000000UL : 0x80180000000UL) | a, 8, true, v);
@@ -2407,8 +2709,17 @@ uint64_t es40_board_t::io_read(uint64_t pa, int bytes) {
   if((pa >= 0x80130000000UL) && (pa <= 0x8013fffffffUL)) {
     return tig_read(pa & 0x3fffffff);
   }
-  if((pa >= 0x801fc000000UL) && (pa < 0x801fc010000UL)) {
-    return isa_read(pa & 0xffff, bytes);
+  /* hose 0 PCI I/O, 32MB at 801.fc00.0000 : below 64K the M1543C's ISA
+   * ports; above it only a PCI BAR (SRM puts the M5229 bus master at
+   * 0x10010 when booting Tru64) */
+  if((pa >= 0x801fc000000UL) && (pa < 0x801fe000000UL)) {
+    uint32_t port = pa & 0x1ffffff;
+    if(sym_io_hit(port)) {
+      return sym_read(port & 0xff, bytes);
+    }
+    if((port < 0x10000) || bm_claims(port)) {
+      return isa_read(port, bytes);
+    }
   }
   if((pa >= 0x801fe000000UL) && (pa < 0x801ff000000UL)) {
     return pci_cfg_read(0, pa & 0xffffff, bytes);
@@ -2418,6 +2729,10 @@ uint64_t es40_board_t::io_read(uint64_t pa, int bytes) {
   }
   if(pa == 0x801f8000000UL) {
     return pic_iack();   /* PCI interrupt acknowledge (Tsunami HRM 10.1.3) */
+  }
+  /* hose 0 PCI memory (dense, 800.0000.0000 + PCI address) : the 53C810 BAR1 */
+  if((pa >= 0x80000000000UL) && (pa < 0x80100000000UL) && sym_mem_hit(static_cast<uint32_t>(pa))) {
+    return sym_read(pa & 0xff, bytes);
   }
   if((pa >= 0x80000000000UL) && (pa < 0x80001000000UL)) {
     /* hose 0 memory below 16MB with no PCI target : the M1543C claims it
@@ -2453,8 +2768,17 @@ void es40_board_t::io_write(uint64_t pa, uint64_t v, int bytes) {
     tig_write(pa & 0x3fffffff, v);
     return;
   }
-  if((pa >= 0x801fc000000UL) && (pa < 0x801fc010000UL)) {
-    isa_write(pa & 0xffff, v, bytes);
+  if((pa >= 0x801fc000000UL) && (pa < 0x801fe000000UL) && sym_io_hit(pa & 0x1ffffff)) {
+    sym_write(pa & 0xff, v, bytes);
+    return;
+  }
+  if((pa >= 0x80000000000UL) && (pa < 0x80100000000UL) && sym_mem_hit(static_cast<uint32_t>(pa))) {
+    sym_write(pa & 0xff, v, bytes);
+    return;
+  }
+  if((pa >= 0x801fc000000UL) && (pa < 0x801fe000000UL) &&
+     (((pa & 0x1ffffff) < 0x10000) || bm_claims(pa & 0x1ffffff))) {
+    isa_write(pa & 0x1ffffff, v, bytes);
     return;
   }
   if((pa >= 0x801fe000000UL) && (pa < 0x801ff000000UL)) {

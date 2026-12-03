@@ -559,7 +559,7 @@ int main(int argc, char *argv[]) {
   bool es40_fpcr = false;
   bool es40_shadow = false;
   bool es40_bmide = false;
-  std::string flash_img, toy_img, dpr_img, disk0, console_in, console_prompt;
+  std::string flash_img, toy_img, dpr_img, disk0, dka0, console_in, console_prompt;
   uint64_t maxicnt = ~0UL;
   bool dump_icnt = false;
   try {
@@ -575,7 +575,8 @@ int main(int argc, char *argv[]) {
       ("golden", po::value<std::string>(&golden), "ES40-Emu golden trace (file or fifo) to lockstep against")
       ("console-input", po::value<std::string>(&console_in), "typed into COM1 at the first P00>>> prompt (\\r appended)")
       ("console-prompt", po::value<std::string>(&console_prompt), "COM1 output that triggers --console-input (default P00>>>)")
-      ("dqa0", po::value<std::string>(&disk0), "disk image (read-only) for the primary IDE master")
+      ("dqa0", po::value<std::string>(&disk0), "disk image for the primary IDE master (writes stay in memory; the file is never modified)")
+      ("dka0", po::value<std::string>(&dka0), "disk image for SCSI ID 0 on the 53C810 at pci0.3 (writes stay in memory; the file is never modified)")
       ("flash", po::value<std::string>(&flash_img), "ES40 boot flash image (2MB raw) : SRM environment")
       ("toy", po::value<std::string>(&toy_img), "ES40 CMOS image (256 bytes)")
       ("dpr", po::value<std::string>(&dpr_img), "ES40 DPR image (ES40-Emu dpr.rom)")
@@ -619,7 +620,8 @@ int main(int argc, char *argv[]) {
     if((!flash_img.empty() && !g_board->load_flash(flash_img.c_str())) ||
        (!toy_img.empty() && !g_board->load_toy(toy_img.c_str())) ||
        (!dpr_img.empty() && !g_board->load_dpr(dpr_img.c_str())) ||
-       (!disk0.empty() && !g_board->attach_disk(0, 0, disk0.c_str()))) {
+       (!disk0.empty() && !g_board->attach_disk(0, 0, disk0.c_str())) ||
+       (!dka0.empty() && !g_board->attach_scsi(0, dka0.c_str()))) {
       return -1;
     }
     if(!flash_img.empty() && es40_load_srm_flash(s->mem, g_board->flash.mem)) {

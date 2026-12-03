@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <string>
 #include "alpha_interp.hh"
+#include "sym810.hh"
 
 /* AlphaServer ES40 (Clipper) platform behind the 21264 : 21272 Tsunami
  * (Cchip / Dchip / Pchip CSRs, TIGbus), ported from ES40-Emu
@@ -11,7 +12,7 @@
  * checked against the Tsunami/Typhoon 21272 HRM.  devices are added as
  * the firmware reaches them; an unmodelled address stops the run so the
  * lockstep shows exactly what comes next.  single CPU (cpu 0). */
-struct es40_board_t : public board_t {
+struct es40_board_t : public board_t, public sym810_host_t {
   alpha_state_t *s;
   uint32_t mem_bits;
 
@@ -107,7 +108,8 @@ struct es40_board_t : public board_t {
   /* PCI configuration space, hose 0 type 0 at 801.fe00.0000 + dev<<11 |
    * fn<<8 | reg (Tsunami HRM 10.1.3).  byte-granular write masks; BAR
    * sizing falls out of them.  populated : dev 7 ALi M1543C ISA bridge,
-   * dev 15 ALi M5229 IDE.  others master-abort (all ones). */
+   * dev 15 ALi M5229 IDE, dev 3 NCR 53C810 (with a SCSI disk).  others
+   * master-abort (all ones). */
   struct pci_fn_t {
     bool present;
     uint8_t cfg[256];
@@ -183,7 +185,7 @@ struct es40_board_t : public board_t {
    * head 0xff after reset) */
   struct ide_drive_t {
     bool present;
-    const uint8_t *img;    /* read-only image (mmap) */
+    uint8_t *img;          /* image (private mmap : writes stay in memory, the file is untouched) */
     char model[41];        /* IDENTIFY model : the image's file name, as the reference reports it */
     uint64_t sectors;      /* 512-byte blocks */
     uint32_t cyl, heads, spt;
@@ -200,7 +202,7 @@ struct es40_board_t : public board_t {
     bool srst;
     bool nien;
     bool intrq;
-    uint8_t cmd;           /* data-in command in progress */
+    uint8_t cmd;           /* data-in / data-out command in progress */
     uint32_t remaining;    /* sectors still to transfer */
     uint16_t buf[256 * 128];
     uint32_t ptr, size;    /* words */
@@ -209,6 +211,29 @@ struct es40_board_t : public board_t {
     uint8_t bm_status;     /* <6:5> DMA capable, <2> interrupt, <1> error, <0> active */
     uint32_t bm_prd;       /* descriptor table pointer <31:2> */
   } ide[2];
+
+  /* NCR 53C810 SCSI (pka) at hose 0 slot 3, where the reference has it
+   * (pci0.3 = sym53c810); present once a SCSI disk is attached.  INTA/ is
+   * Cchip DRIR<16> : the ES40 wires slot n INTA-D to DRIR<4(n+1)+pin-1> on
+   * hose 0 (Linux sys_dp264.c clipper_map_irq, IdSel 3 -> 16+16 = irq 32 =
+   * DRIR bit 16; ES40-Emu's (slot+1)*4 + pin-1 agrees) */
+  sym810_t sym;
+  bool sym_present = false;
+  static const int SYM_SLOT = 3;
+  static const int SYM_DRIR_BIT = 16;
+  bool attach_scsi(int id, const char *fn);
+  void sym_cfg_reset();
+  uint32_t cfg32(int dev, uint32_t off) const;
+  bool sym_io_hit(uint32_t port) const;
+  bool sym_mem_hit(uint32_t addr) const;
+  uint64_t sym_read(uint32_t off, int bytes);
+  void sym_write(uint32_t off, uint64_t v, int bytes);
+  bool pci_window(int hose, uint32_t addr, uint64_t &pa, uint32_t &lim);
+  bool pci_master(uint32_t addr, uint8_t *buf, uint32_t n, bool wr, bool io);
+  bool pci_master_read(uint32_t addr, uint8_t *buf, uint32_t n, bool io) override;
+  bool pci_master_write(uint32_t addr, const uint8_t *buf, uint32_t n, bool io) override;
+  void pci_intr(bool level) override;
+  uint64_t guest_ns() const override;
 
   /* standalone console input : typed into COM1 once SRM first prints
    * its P00>>> prompt, or console_prompt (a lockstep run gets its input
@@ -237,6 +262,9 @@ struct es40_board_t : public board_t {
   void ide_command(int ch, uint8_t cmd);
   void ide_identify(int ch);
   bool ide_load_block(int ch);
+  void ide_set_lba(int ch, uint64_t nx);
+  void ide_begin_out(int ch, bool irq);
+  void ide_store_block(int ch);
   uint64_t ide_lba(int ch) const;
   void pic_reset();
   void pic_update();

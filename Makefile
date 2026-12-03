@@ -1,6 +1,6 @@
 UNAME_S = $(shell uname -s)
 
-OBJ = top.o verilated.o verilated_fst_c.o loadelf.o interpret.o alpha_interp.o es40_board.o disassemble.o helper.o saveState.o syscall.o temu_code.o
+OBJ = top.o verilated.o verilated_fst_c.o loadelf.o interpret.o alpha_interp.o es40_board.o sym810.o scsi_disk.o disassemble.o helper.o saveState.o syscall.o temu_code.o
 
 SV_SRC = tlb.sv core_l1d_l1i.sv core.sv exec.sv decode_alpha.sv alpha_zapper.sv shiftregbit.sv shift_right.sv mul.sv find_first_set.sv l1d.sv machine.vh predecode.sv rob.vh uop.vh ram1r1w.sv ram2r1w.sv popcount.sv count_leading_zeros.sv fair_sched.sv csa.sv rf6r3w.sv reg_ram1rw.sv perfect_l1i.sv l2.sv mwidth_add.sv addsub.sv l1i_2way.sv compute_pht_idx.sv clz64.sv ctz64.sv alpha_fp.sv alpha_fp.vh ev6.vh ev6_ixlate.sv ev6_dxlate.sv ev6_tlb.sv
 
@@ -58,8 +58,8 @@ $(EXE) : $(OBJ) obj_dir/Vcore_l1d_l1i__ALL.a $(SF_LIB)
 	$(CXX) $(CXXFLAGS) $(OBJ) obj_dir/*.o $(SF_LIB) $(LIBS) -o $(EXE)
 
 # standalone alpha ISS engine (no RTL) - the OS-boot scoping vehicle
-alpha_iss : alpha_iss.cc alpha_interp.cc es40_board.cc es40_board.hh alpha_interp.hh ev6_tb.hh ev6_icache.hh alpha_fpu.hh $(SF_LIB)
-	$(CXX) -O2 -std=c++17 -I$(SF_DIR) -Isoftfloat/source/include -o alpha_iss alpha_iss.cc alpha_interp.cc es40_board.cc $(SF_LIB) -lboost_program_options
+alpha_iss : alpha_iss.cc alpha_interp.cc es40_board.cc es40_board.hh sym810.cc sym810.hh scsi_disk.cc scsi_disk.hh alpha_interp.hh ev6_tb.hh ev6_icache.hh alpha_fpu.hh $(SF_LIB)
+	$(CXX) -O2 -std=c++17 -I$(SF_DIR) -Isoftfloat/source/include -o alpha_iss alpha_iss.cc alpha_interp.cc es40_board.cc sym810.cc scsi_disk.cc $(SF_LIB) -lboost_program_options
 
 top.o: top.cc obj_dir/Vcore_l1d_l1i__ALL.a
 	$(CXX) -MMD $(CXXFLAGS) -Iobj_dir -c $< 

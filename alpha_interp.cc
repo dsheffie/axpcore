@@ -1844,6 +1844,10 @@ static void exec_body(alpha_state_t *s, alpha_t m, uint64_t pc, uint64_t &npc) {
 	case 0x4400: /* wmb */
 	case 0x8000: /* fetch */
 	case 0xa000: /* fetch_m */
+	case 0xe800: /* ecb : evict hint */
+	case 0xf800: /* wh64 : write hint.  the block's contents become
+		      * UNPREDICTABLE and software writes all of it (Tru64's
+		      * bzero/bcopy), so doing nothing is a legal implementation */
 	  break;
 	case 0xc000: /* rpcc */
 	  s->gpr[m.m.ra] = s->board_mode ? ev6_cc(s) : s->icnt;

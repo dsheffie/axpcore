@@ -1071,6 +1071,17 @@ module decode_alpha(
 		      uop.op = NOP;
 		      uop.is_int = 1'b1;
 		   end
+		 16'he800: /* ecb : evict hint */
+		   begin
+		      uop.op = NOP;
+		      uop.is_int = 1'b1;
+		   end
+		 16'hf800: /* wh64 : write hint; the block becomes UNPREDICTABLE
+			    * and software overwrites it, so a nop is legal */
+		   begin
+		      uop.op = NOP;
+		      uop.is_int = 1'b1;
+		   end
 		 16'hc000: /* rpcc */
 		   begin
 		      uop.op = w_ra_is_z ? NOP : RDCYCLE;

@@ -361,6 +361,10 @@ static inline uint64_t byte_mask(uint32_t m) {
 
 void execAlpha(alpha_state_t *s);
 void alpha_force_trap(alpha_state_t *s, uint64_t off);
+/* fast_iss.cc hooks into the reference interpreter (no side effects) */
+bool ev6_dxlate_probe(alpha_state_t *s, uint64_t va, bool write, uint64_t *pa);
+uint64_t alpha_isum(const alpha_state_t *s);
+void alpha_sync_shadow(alpha_state_t *s);
 void runAlpha(alpha_state_t *s);
 
 #endif

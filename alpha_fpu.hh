@@ -90,6 +90,43 @@ static inline uint64_t lds_map(uint32_t m) {
 static inline uint32_t sts_map(uint64_t r) {
   return static_cast<uint32_t>(((r >> 62) << 30) | ((r >> 29) & 0x3fffffff));
 }
+/* VAX F/G helpers for alpha_interp.cc's FLTV DEBUG STAND-IN (2026-12-03):
+ * NOT VALIDATED against hardware, ES40-Emu or the handbook pseudocode.
+ * memory : 16-bit words in PDP-11 order (word 0, with sign and exponent,
+ * at the lowest address).  F register format = G register format, the
+ * 8-bit exponent rebiased by 1024 - 128 (no inf/NaN special case).
+ * value : G register bits read as an IEEE double are 4x the VAX value. */
+static inline uint64_t vax_wswap64(uint64_t x) {
+  return (x << 48) | ((x << 16) & 0x0000ffff00000000UL) | ((x >> 16) & 0x00000000ffff0000UL) | (x >> 48);
+}
+static inline uint64_t vax_ldf_map(uint32_t m) {
+  uint32_t f = (m << 16) | (m >> 16);
+  uint64_t e = (f >> 23) & 0xff;
+  uint64_t x = (e == 0) ? 0 : (e + 896);
+  return (static_cast<uint64_t>(f >> 31) << 63) | (x << 52) | (static_cast<uint64_t>(f & 0x7fffff) << 29);
+}
+static inline uint32_t vax_stf_map(uint64_t r) {
+  uint32_t f = static_cast<uint32_t>(((r >> 62) << 30) | ((r >> 29) & 0x3fffffff));
+  return (f << 16) | (f >> 16);
+}
+/* G register bits -> the IEEE double of the same value (exponent - 2);
+ * VAX exponents 0-2 (zero, reserved operand, the 2 lowest binades) -> 0 */
+static inline uint64_t vax_g_to_true(uint64_t g) {
+  return (((g >> 52) & 0x7ff) <= 2) ? 0 : (g - (2UL << 52));
+}
+/* IEEE double -> G register bits (exponent + 2); zero and denormals -> the
+ * VAX true zero (never -0 : that is a reserved operand), overflow saturates */
+static inline uint64_t vax_true_to_g(uint64_t t) {
+  uint64_t e = (t >> 52) & 0x7ff;
+  if(e == 0) {
+    return 0;
+  }
+  if(e >= 0x7fe) {
+    return (t & (1UL << 63)) | 0x7fffffffffffffffUL;
+  }
+  return t + (2UL << 52);
+}
+
 /* an S operand is the single its register bits STS-map to : what the
  * OS completion code (STS, then unpack the longword) works on.  the same
  * as narrowing the double for every normal S value; a register with

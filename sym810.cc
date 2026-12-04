@@ -445,6 +445,9 @@ void sym810_t::start() {
 }
 
 void sym810_t::halt() {
+  if(running) {
+    insns++;
+  }
   running = false;
   have_insn = false;
   bm_loaded = false;
@@ -469,7 +472,44 @@ bool sym810_t::fetch32(uint32_t addr, uint32_t &v) {
 
 /* between guest instructions : the selection and general purpose timers,
  * then one SCRIPTS step */
+/* step() is a pure no-op while the fetched instruction blocks before doing
+ * anything : a WAIT RESELECT without SIGP (exec_io op 2 : nothing ever
+ * reselects us; drivers park SCRIPTS there), or a waiting transfer-control /
+ * a loaded block move held at bus_wait by a selection of an absent ID
+ * (until the STO deadline timers() fires - next_event_ns has it).  only a
+ * host register write (SIGP, abort, reset) moves these on otherwise, and
+ * that is guest I/O, after which the caller asks again.  keep in step with
+ * exec_io / exec_transfer / exec_block_move / bus_wait */
+bool sym810_t::step_is_noop() const {
+  if(!have_insn) {
+    return false;
+  }
+  uint8_t dcmd = reg[DCMD];
+  switch(dcmd >> 6)
+    {
+    case 0: /* block move */
+      return sel_pending && bm_loaded && ((reg[SCNTL0] & 1) == 0);
+    case 1: /* I/O : WAIT RESELECT */
+      return (((dcmd >> 3) & 7) == 2) && ((dcmd & 1) == 0) && ((istat & IS_SIGP) == 0);
+    case 2: { /* transfer control with wait */
+      uint32_t dbc = r32(DBC) & 0xffffff;
+      bool carry_test = (dbc >> 21) & 1;
+      bool wait = (dbc >> 16) & 1;
+      return sel_pending && (((dcmd >> 3) & 7) <= 3) && wait && !carry_test;
+    }
+    default:
+      return false;
+    }
+}
+
 void sym810_t::tick() {
+  timers();
+  if(running) {
+    step();
+  }
+}
+
+void sym810_t::timers() {
   if(sel_pending && sel_deadline && (host->guest_ns() >= sel_deadline)) {
     /* STO; SIST0 UDC "will also be set if a selection time-out occurs" (5-34) */
     sel_pending = false;
@@ -482,9 +522,6 @@ void sym810_t::tick() {
   if(gen_armed && (host->guest_ns() >= gen_deadline)) {
     gen_armed = false;
     post_scsi(0, S1_GEN);
-  }
-  if(running) {
-    step();
   }
 }
 
@@ -508,6 +545,7 @@ void sym810_t::step() {
     }
     w32(DBC, w0);   /* DBC<23:0> and DCMD */
     w32(DSPS, w1);
+    insn_dsp = r32(DSP);
     w32(DSP, dsp);
     have_insn = true;
     bm_loaded = false;
@@ -538,6 +576,9 @@ void sym810_t::step() {
   if(r == X_BLOCK) {
     return;
   }
+  if(r == X_DONE) {
+    insns++;
+  }
   have_insn = false;
   if((r == X_DONE) && running && (reg[DCNTL] & 0x10)) {
     post_dma(DS_SSI);   /* single step : stop after each instruction */
@@ -557,17 +598,17 @@ int sym810_t::bus_wait() {
 
 /* Block Move (6-4) : direct, indirect (pointer at the address) or table
  * indirect (count and address at DSA + signed 24-bit offset).  in initiator
- * mode opcode bit 27 = 1 is MOVE, 0 is reserved.  the move waits for REQ,
+ * mode opcode bit 27 = 1 is MOVE and 0 is CHMOV.  The 810A manual calls OPC 0
+ * "Reserved", but its IID list names "Chained Move" and Linux sym53c8xx and
+ * AlphaBIOS run CHMOV data moves on the 810: chaining only changes the odd
+ * byte of a wide transfer, so on this narrow chip CHMOV is MOVE.  the move waits for REQ,
  * compares the phase (mismatch -> MA with DBC/DNAD at the residual) and
  * transfers until DBC is zero.  the last byte of a MESSAGE IN move leaves ACK
  * asserted for SET ATN / CLEAR ACK (6-11); the last byte of a MESSAGE OUT
  * move goes with ATN deasserted, as SCSI-2 requires of the initiator */
 int sym810_t::exec_block_move() {
   uint8_t dcmd = reg[DCMD];
-  if((reg[SCNTL0] & 1) || !(dcmd & 0x08)) {
-    if(!(reg[SCNTL0] & 1)) {
-      fprintf(stderr, "sym810: initiator Block Move with opcode bit 27 clear at %08x (reserved)\n", r32(DSP) - 8);
-    }
+  if(reg[SCNTL0] & 1) {
     illegal();   /* target mode : never connected as a target */
     return X_HALT;
   }

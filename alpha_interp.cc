@@ -653,6 +653,52 @@ static uint64_t ev6_dxlate(alpha_state_t *s, uint64_t va, int flags) {
   return s->dtb[0].pa(i, va);
 }
 
+/* fast_iss.cc soft-TLB refill : the PA a normal load (write = false) or
+ * store to va would use, WITHOUT side effects - false if ev6_dxlate would
+ * trap.  mirrors ev6_dxlate for flags 0 / DX_WRITE; keep the two in step.
+ * the caller then runs the instruction through execAlpha, which raises
+ * the fault with the IPR updates. */
+bool ev6_dxlate_probe(alpha_state_t *s, uint64_t va, bool write, uint64_t *pa) {
+  if(s->dtb_identity) {
+    *pa = va;
+    return true;
+  }
+  uint32_t mode = ev6_cm(s);
+  bool va48 = (s->ipr[EV6_VA_CTL] >> 1) & 1;
+  if(!ev6_canonical(va, va48)) {
+    return false;
+  }
+  if(ev6_superpage((s->ipr[EV6_M_CTL] >> 1) & 7, va, pa)) {
+    return mode == 0;
+  }
+  uint32_t asn = (s->ipr[EV6_DTB_ASN0] >> 56) & 0xff;
+  int i = s->dtb[0].lookup(va, asn);
+  if(i < 0) {
+    return false;
+  }
+  const ev6_tbe_t &x = s->dtb[0].e[i];
+  if(write) {
+    if((((x.we >> mode) & 1) == 0) || (x.fo & 2)) {
+      return false;
+    }
+  }
+  else if((((x.re >> mode) & 1) == 0) || (x.fo & 1)) {
+    return false;
+  }
+  *pa = s->dtb[0].pa(i, va);
+  return true;
+}
+
+/* fast_iss.cc : the interrupt request execAlpha tests at each boundary */
+uint64_t alpha_isum(const alpha_state_t *s) {
+  return ev6_isum(s);
+}
+
+/* fast_iss.cc : CALL_PAL / hw_ret change palmode */
+void alpha_sync_shadow(alpha_state_t *s) {
+  sync_shadow(s);
+}
+
 /* I-stream virtual -> physical, outside palmode (HRM 5.2).  *kesu and
  * *asm_ get the access-check bits and ASM the Icache keeps for the block */
 static uint64_t ev6_ixlate(alpha_state_t *s, uint64_t pc, uint8_t *kesu, bool *asm_) {
@@ -1255,6 +1301,29 @@ static void exec_body(alpha_state_t *s, alpha_t m, uint64_t pc, uint64_t &npc) {
       }
       break;
 
+    /* VAX F/G loads and stores : the PDP-11 word order (see the FLTV
+     * debug stand-in below, NOT VALIDATED) */
+    case 0x20: /* ldf */
+      s->fpr[m.m.ra] = vax_ldf_map(s->load32(s->gpr[m.m.rb] + sext16(m.m.disp)));
+      s->fpr[31] = 0;
+      break;
+    case 0x21: /* ldg */
+      s->fpr[m.m.ra] = vax_wswap64(s->load64(s->gpr[m.m.rb] + sext16(m.m.disp)));
+      s->fpr[31] = 0;
+      break;
+    case 0x24: /* stf */
+      s->store32(s->gpr[m.m.rb] + sext16(m.m.disp), vax_stf_map(s->fpr[m.m.ra]));
+      if(s->log_store) {
+	s->log_store(pc, s->board_mode ? s->last_store_pa : (s->gpr[m.m.rb] + sext16(m.m.disp)), vax_stf_map(s->fpr[m.m.ra]));
+      }
+      break;
+    case 0x25: /* stg */
+      s->store64(s->gpr[m.m.rb] + sext16(m.m.disp), vax_wswap64(s->fpr[m.m.ra]));
+      if(s->log_store) {
+	s->log_store(pc, s->board_mode ? s->last_store_pa : (s->gpr[m.m.rb] + sext16(m.m.disp)), vax_wswap64(s->fpr[m.m.ra]));
+      }
+      break;
+
     case 0x22: /* lds : S memory single -> register format (expand) */
       if(s->board_mode && (m.m.ra == 31)) {
 	ev6_prefetch(s, s->gpr[m.m.rb] + sext16(m.m.disp), 4);
@@ -1637,12 +1706,78 @@ static void exec_body(alpha_state_t *s, alpha_t m, uint64_t pc, uint64_t &npc) {
       break;
     }
 
-    case 0x15: /* FLTV : VAX F/G/D floating - not yet implemented.
-		* softfloat has no VAX formats; the path is convert
-		* VAX<->IEEE (rebias, PDP-11 word swap, ties-away
-		* rounding, reserved-operand traps) around softfloat.
-		* deferred - Linux userland is IEEE (0x16). */
-      goto report_unimplemented;
+    case 0x15: { /* FLTV : VAX F/G floating.
+		  * DEBUG STAND-IN, NOT VALIDATED AGAINST ANYTHING (2026-12-03).
+		  * G register bits read as IEEE T are 4x the VAX value (bias 1024
+		  * vs 1023 and the 0.1f hidden bit), so each op rescales by the
+		  * exponent (+-2), runs the IEEE op in softfloat and rescales back.
+		  * Missing on purpose: reserved-operand / overflow / underflow
+		  * traps (no FP exceptions at all), dirty zero vs denormal edges
+		  * (VAX exponents 1-2 flush to 0, overflow saturates), D<->G
+		  * conversion and SQRTF/G (still unimplemented).  Ties round away
+		  * from zero (VAX normal) or chop (/C).  Exists only to see how far
+		  * VMS gets; a real VAX FP model needs its own reference. */
+      static bool vax_warned = false;
+      if(!vax_warned) {
+	vax_warned = true;
+	fprintf(stderr, "alpha_iss: WARNING first VAX FP op (func 0x%03x at pc %lx): "
+		"UNVALIDATED debug mapping onto IEEE, no FP traps\n",
+		static_cast<uint32_t>(m.f.func), static_cast<uint64_t>(pc));
+      }
+      softfloat_roundingMode = (((m.f.func >> 6) & 3) == 0) ? softfloat_round_minMag : softfloat_round_near_maxMag;
+      uint32_t fn = m.f.func & 0x3f;
+      float64_t ta = sf_f64(vax_g_to_true(s->fpr[m.f.ra]));
+      float64_t tb = sf_f64(vax_g_to_true(s->fpr[m.f.rb]));
+      int64_t vb = static_cast<int64_t>(s->fpr[m.f.rb]);
+      uint64_t rc = 0;
+      switch(fn)
+	{
+	case 0x00: /* addf */
+	case 0x01: /* subf */
+	case 0x02: /* mulf */
+	case 0x03: { /* divf */
+	  float32_t a = f64_to_f32(ta);
+	  float32_t b = f64_to_f32(tb);
+	  float32_t r = (fn == 0x00) ? f32_add(a, b) : (fn == 0x01) ? f32_sub(a, b) :
+	    (fn == 0x02) ? f32_mul(a, b) : f32_div(a, b);
+	  rc = vax_true_to_g(sf_bits64(f32_to_f64(r)));
+	  break;
+	}
+	case 0x20: /* addg */
+	case 0x21: /* subg */
+	case 0x22: /* mulg */
+	case 0x23: /* divg */
+	  rc = vax_true_to_g(sf_bits64((fn == 0x20) ? f64_add(ta, tb) : (fn == 0x21) ? f64_sub(ta, tb) :
+				       (fn == 0x22) ? f64_mul(ta, tb) : f64_div(ta, tb)));
+	  break;
+	case 0x25: /* cmpgeq : true = G 0.5 */
+	  rc = f64_eq(ta, tb) ? 0x4000000000000000UL : 0;
+	  break;
+	case 0x26: /* cmpglt */
+	  rc = f64_lt(ta, tb) ? 0x4000000000000000UL : 0;
+	  break;
+	case 0x27: /* cmpgle */
+	  rc = f64_le(ta, tb) ? 0x4000000000000000UL : 0;
+	  break;
+	case 0x2c: /* cvtgf */
+	  rc = vax_true_to_g(sf_bits64(f32_to_f64(f64_to_f32(tb))));
+	  break;
+	case 0x2f: /* cvtgq */
+	  rc = static_cast<uint64_t>(f64_to_i64(tb, softfloat_roundingMode, false));
+	  break;
+	case 0x3c: /* cvtqf */
+	  rc = vax_true_to_g(sf_bits64(f32_to_f64(i64_to_f32(vb))));
+	  break;
+	case 0x3e: /* cvtqg */
+	  rc = vax_true_to_g(sf_bits64(i64_to_f64(vb)));
+	  break;
+	default: /* cvtdg, cvtgd, ... */
+	  goto report_unimplemented;
+	}
+      s->fpr[m.f.rc] = rc;
+      s->fpr[31] = 0;
+      break;
+    }
 
     case 0x16: { /* FLTI : IEEE S/T arithmetic, compares, converts */
       softfloat_roundingMode = alpha_sf_round(m.f.func, s->fpcr);

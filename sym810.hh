@@ -77,7 +77,11 @@ struct sym810_t {
   bool running;          /* fetching and executing (possibly blocked) */
   bool have_insn;        /* an instruction is fetched and not yet complete */
   bool bm_loaded;        /* this Block Move's count/address are in DBC/DNAD */
+  uint64_t insns = 0;    /* SCRIPTS events: instructions finished, and halts of running
+                          * SCRIPTS (an interrupt, a faulting fetch, single step after
+                          * the instruction); es40_tb syncs its shadow of sym810.sv on it */
   uint32_t mm_dst;       /* memory move destination (the TEMP shadow) */
+  uint32_t insn_dsp = 0; /* where the last instruction fetched was */
 
   /* the virtual bus, initiator side */
   bool connected;
@@ -113,6 +117,8 @@ struct sym810_t {
   uint8_t read8(uint32_t off);        /* host or SCRIPTS access, with side effects */
   void write8(uint32_t off, uint8_t v);
   void tick();                        /* one SCRIPTS step + timers, between guest instructions */
+  bool step_is_noop() const;          /* step() would change nothing (fast_iss event horizon) */
+  void timers();                      /* the selection and general purpose timers alone */
 
   /* interrupts */
   void post_dma(uint8_t bits);

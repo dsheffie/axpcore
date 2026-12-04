@@ -3,8 +3,11 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
+#include <vector>
 #include "alpha_interp.hh"
 #include "sym810.hh"
+#include "s3vga.hh"
 
 /* AlphaServer ES40 (Clipper) platform behind the 21264 : 21272 Tsunami
  * (Cchip / Dchip / Pchip CSRs, TIGbus), ported from ES40-Emu
@@ -173,9 +176,12 @@ struct es40_board_t : public board_t, public sym810_host_t {
     uint8_t status;
     uint8_t ccb;        /* controller command byte */
     uint8_t outq[16];
+    bool outq_aux[16];  /* byte came from the aux (mouse) port : status bit 5 */
     int out_rd, out_wr;
+    uint8_t aux_arg;    /* mouse command waiting for its argument */
     uint8_t pending_cmd;   /* controller command waiting for a 0x60 data byte */
     uint8_t dev_cmd;       /* keyboard command waiting for its argument */
+    bool key_list;         /* after FB/FC/FD : key codes follow, each ACKed, until a command byte */
   } kbc;
 
   /* M5229 IDE, compatibility ports (primary 1f0-1f7 / 3f6-3f7, secondary
@@ -228,6 +234,24 @@ struct es40_board_t : public board_t, public sym810_host_t {
   bool sym_mem_hit(uint32_t addr) const;
   uint64_t sym_read(uint32_t off, int bytes);
   void sym_write(uint32_t off, uint64_t v, int bytes);
+  /* S3 Trio64 VGA at hose 0 slot 2, where the reference has it (pci0.2 =
+   * s3); present with --vga ROM.  legacy VGA I/O and A0000-BFFFF follow the
+   * command register's I/O / memory enables, the BIOS ROM is behind the
+   * expansion ROM BAR (64KB aperture), BAR0 is the 8MB linear framebuffer.
+   * no interrupt (the retrace interrupt is not modelled) */
+  s3vga_t vga;
+  bool vga_present = false;
+  static const int VGA_SLOT = 2;
+  std::string vga_snap;          /* --vga-snap : screen snapshot file base */
+  uint64_t next_vga_snap_ns = 0;
+  bool attach_vga(const char *rom);
+  void vga_cfg_reset();
+  bool vga_io_hit(uint32_t port) const;
+  bool vga_mem_hit(uint32_t addr) const;
+  uint64_t vga_io_read(uint32_t port, int bytes);
+  void vga_io_write(uint32_t port, uint64_t v, int bytes);
+  uint64_t vga_mem_read(uint32_t addr, int bytes);
+  void vga_mem_write(uint32_t addr, uint64_t v, int bytes);
   bool pci_window(int hose, uint32_t addr, uint64_t &pa, uint32_t &lim);
   bool pci_master(uint32_t addr, uint8_t *buf, uint32_t n, bool wr, bool io);
   bool pci_master_read(uint32_t addr, uint8_t *buf, uint32_t n, bool io) override;
@@ -243,6 +267,10 @@ struct es40_board_t : public board_t, public sym810_host_t {
   std::string tx_tail;
   bool console_input_sent = false;
   size_t console_fed = 0;
+  /* later {prompt, input} steps (--console-then), each armed once the
+   * previous input has been fed */
+  std::vector<std::pair<std::string, std::string>> console_then;
+  size_t console_then_next = 0;
 
   es40_board_t(alpha_state_t *s, uint32_t mem_bits);
   /* nonvolatile images, in ES40-Emu's formats (rom/flash.rom raw 2MB,
@@ -287,7 +315,8 @@ struct es40_board_t : public board_t, public sym810_host_t {
    * interrupt bit only on DMA completion, not on any IDE interrupt edge */
   bool bm_es40 = false;  /* lockstep : ES40-Emu reads the 8254/8259 shadows as 0 */
   void kbc_reset();
-  void kbc_push(uint8_t v);
+  void kbc_push(uint8_t v, bool aux = false);
+  void aux_write(uint8_t v);
   uint8_t kbc_read(uint32_t port);
   void kbc_write(uint32_t port, uint8_t v);
   void pci_reset();
@@ -343,6 +372,11 @@ struct es40_board_t : public board_t, public sym810_host_t {
    * Cchip's i_intim_l (ES40-Emu ticks once a second while it is unset) */
   uint64_t next_tick_ns = 0;
   void board_tick();
+  /* fast_iss.cc event horizon : the first guest ns at which board_tick does
+   * anything (now while SCRIPTS run, they step every boundary, unless parked
+   * on a WAIT RESELECT : sym810_t::step_is_noop).  until then
+   * board_tick is a no-op, so the fast path may skip it */
+  uint64_t next_event_ns() const;
   uint8_t tig_read(uint32_t a);
   void tig_write(uint32_t a, uint8_t v);
 };

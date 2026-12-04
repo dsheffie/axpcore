@@ -481,6 +481,15 @@ void es40_board_t::uart_write(int n, uint32_t off, uint8_t v) {
       else if(n == 0) {
 	fputc(v, stdout);
 	fflush(stdout);
+	if(console_input_sent && (console_fed == console_input.size()) &&
+	   (console_then_next < console_then.size())) {
+	  console_prompt = console_then[console_then_next].first;
+	  console_input = console_then[console_then_next].second + "\r";
+	  console_then_next++;
+	  console_input_sent = false;
+	  console_fed = 0;
+	  tx_tail.clear();
+	}
 	if(!console_input_sent && !console_input.empty()) {
 	  tx_tail += static_cast<char>(v);
 	  if(tx_tail.size() > console_prompt.size()) {
@@ -989,13 +998,39 @@ void es40_board_t::kbc_reset() {
   kbc.ccb = 0x63;
 }
 
-void es40_board_t::kbc_push(uint8_t v) {
+void es40_board_t::kbc_push(uint8_t v, bool aux) {
   int nx = (kbc.out_wr + 1) % 16;
   if(nx != kbc.out_rd) {
     kbc.outq[kbc.out_wr] = v;
+    kbc.outq_aux[kbc.out_wr] = aux;
     kbc.out_wr = nx;
   }
   kbc.status |= 0x01;   /* OBF */
+  if(kbc.outq_aux[kbc.out_rd]) {
+    kbc.status |= 0x20;   /* the byte at the head is mouse data */
+  }
+}
+
+/* a minimal PS/2 mouse on the aux port (2026-12-03, for NT's i8042prt
+ * probe): it answers the init commands and never reports motion.  reset ->
+ * ACK, BAT ok, ID 0; identify -> ACK, ID 0 (plain 3-byte mouse); the
+ * argument of set sample rate / resolution -> ACK; status request -> ACK +
+ * 3 zero bytes; everything else -> ACK.  polled only, like the keyboard
+ * (this model raises no IRQ1/IRQ12) */
+void es40_board_t::aux_write(uint8_t v) {
+  if(kbc.aux_arg) {
+    kbc.aux_arg = 0;
+    kbc_push(0xfa, true);
+    return;
+  }
+  switch(v)
+    {
+    case 0xff: kbc_push(0xfa, true); kbc_push(0xaa, true); kbc_push(0x00, true); break;
+    case 0xf2: kbc_push(0xfa, true); kbc_push(0x00, true); break;
+    case 0xe9: kbc_push(0xfa, true); kbc_push(0x00, true); kbc_push(0x00, true); kbc_push(0x00, true); break;
+    case 0xf3: case 0xe8: kbc.aux_arg = v; kbc_push(0xfa, true); break;
+    default: kbc_push(0xfa, true); break;
+    }
 }
 
 uint8_t es40_board_t::kbc_read(uint32_t port) {
@@ -1009,6 +1044,9 @@ uint8_t es40_board_t::kbc_read(uint32_t port) {
   }
   if(kbc.out_rd == kbc.out_wr) {
     kbc.status &= ~0x21;
+  }
+  else {
+    kbc.status = kbc.outq_aux[kbc.out_rd] ? (kbc.status | 0x20) : (kbc.status & ~0x20);
   }
   return v;
 }
@@ -1042,19 +1080,27 @@ void es40_board_t::kbc_write(uint32_t port, uint8_t v) {
   }
   if(kbc.pending_cmd == 0xd4) {
     kbc.pending_cmd = 0;
-    unmodelled("8042 aux device", 0x801fc000060UL, 1, true, v);
+    aux_write(v);
+    return;
   }
   if(kbc.dev_cmd) {
     kbc.dev_cmd = 0;   /* argument byte (LEDs, rate, scan set) */
     kbc_push(0xfa);
     return;
   }
+  if(kbc.key_list && (v < 0xed)) {
+    kbc_push(0xfa);
+    return;
+  }
+  kbc.key_list = false;
   switch(v)
     {
     case 0xff: kbc_push(0xfa); kbc_push(0xaa); break;               /* reset + BAT ok */
     case 0xf2: kbc_push(0xfa); kbc_push(0xab); kbc_push(0x83); break; /* identify MF2 */
     case 0xed: case 0xf3: case 0xf0: kbc.dev_cmd = v; kbc_push(0xfa); break;
     case 0xf4: case 0xf5: case 0xf6: kbc_push(0xfa); break;
+    case 0xf7: case 0xf8: case 0xf9: case 0xfa: kbc_push(0xfa); break;   /* scan set 3 : all keys typematic / make-break / make / all */
+    case 0xfb: case 0xfc: case 0xfd: kbc.key_list = true; kbc_push(0xfa); break;   /* scan set 3 : the same for the keys listed next */
     default:
       unmodelled("keyboard command", 0x801fc000060UL, 1, true, v);
     }
@@ -1115,6 +1161,9 @@ void es40_board_t::pci_reset() {
   put32(ide.mask, 0x50, 0x08000000);
   if(sym_present) {
     sym_cfg_reset();
+  }
+  if(vga_present) {
+    vga_cfg_reset();
   }
 }
 
@@ -1194,6 +1243,135 @@ bool es40_board_t::attach_scsi(int id, const char *fn) {
     sym_cfg_reset();
   }
   return true;
+}
+
+/* S3 Trio64 configuration header (Trio64 data book chapter 19) : vendor
+ * 5333h, device 8811h, revision 02h, class 030000h (VGA), DEVSEL medium;
+ * writable : command I/O, memory, palette snoop; cache line / latency;
+ * BAR0 <31:23> (8MB linear framebuffer); the expansion ROM BAR <31:16>
+ * (64KB aperture, reset base C0000h) and its enable; interrupt line.
+ * interrupt pin INTA/, Min_Gnt 14h, Max_Lat 28h */
+void es40_board_t::vga_cfg_reset() {
+  pci_fn_t &f = pci[VGA_SLOT];
+  memset(&f, 0, sizeof(f));
+  f.present = true;
+  put32(f.cfg, 0x00, 0x88115333);
+  put32(f.cfg, 0x04, 0x02000000);
+  put32(f.cfg, 0x08, 0x03000002);
+  put32(f.cfg, 0x30, 0x000c0000);
+  put32(f.cfg, 0x3c, 0x281401ff);
+  put32(f.mask, 0x04, 0x00000023);
+  put32(f.mask, 0x0c, 0x0000ffff);
+  put32(f.mask, 0x10, 0xff800000);
+  put32(f.mask, 0x30, 0xffff0001);
+  put32(f.mask, 0x3c, 0x000000ff);
+}
+
+bool es40_board_t::attach_vga(const char *rom) {
+  if(!vga.load_rom(rom)) {
+    return false;
+  }
+  vga_present = true;
+  vga_cfg_reset();
+  return true;
+}
+
+/* legacy VGA ports, while the command register enables I/O */
+bool es40_board_t::vga_io_hit(uint32_t port) const {
+  return vga_present && (pci[VGA_SLOT].cfg[0x04] & 1) && vga.claims_io(port);
+}
+
+/* A0000-BFFFF, the expansion ROM, the linear framebuffer : while the
+ * command register enables memory */
+bool es40_board_t::vga_mem_hit(uint32_t addr) const {
+  if(!vga_present || !(pci[VGA_SLOT].cfg[0x04] & 2)) {
+    return false;
+  }
+  if((addr >= 0xa0000) && (addr < 0xc0000)) {
+    return true;
+  }
+  uint32_t rom = cfg32(VGA_SLOT, 0x30);
+  if((rom & 1) && ((addr & 0xffff0000) == (rom & 0xffff0000))) {
+    return true;
+  }
+  uint32_t lfb = cfg32(VGA_SLOT, 0x10) & 0xff800000;
+  return vga.lfb_enabled() && (lfb != 0) && ((addr & 0xff800000) == lfb);
+}
+
+uint64_t es40_board_t::vga_io_read(uint32_t port, int bytes) {
+  uint64_t v = 0;
+  for(int i = 0; i < bytes; i++) {
+    uint8_t b;
+    if(!vga.io_read8(port + i, now_ns(), b)) {
+      unmodelled("VGA port read", 0x801fc000000UL | (port + i), 1, false, 0);
+    }
+    v |= static_cast<uint64_t>(b) << (8*i);
+  }
+  return v;
+}
+
+void es40_board_t::vga_io_write(uint32_t port, uint64_t v, int bytes) {
+  for(int i = 0; i < bytes; i++) {
+    if(!vga.io_write8(port + i, v >> (8*i))) {
+      unmodelled("VGA port write", 0x801fc000000UL | (port + i), 1, true, (v >> (8*i)) & 0xff);
+    }
+  }
+}
+
+uint64_t es40_board_t::vga_mem_read(uint32_t addr, int bytes) {
+  uint32_t rom = cfg32(VGA_SLOT, 0x30);
+  uint64_t v = 0;
+  for(int i = 0; i < bytes; i++) {
+    uint32_t a = addr + i;
+    uint8_t b;
+    if((vga.crtc[0x53] & 0x10) && (a >= 0xa0000) && (a < 0xb0000)) {
+      /* CR53<4> memory-mapped engine : A8000-AFFFF the registers at
+       * A0000 + port, A0000-A7FFF PIX_TRANS */
+      b = 0xff;
+      if((a >= 0xa8000) && !vga.io_read8(a & 0xffff, now_ns(), b)) {
+	unmodelled("VGA MMIO read", 0x80000000000UL | a, 1, false, 0);
+      }
+    }
+    else if((a >= 0xa0000) && (a < 0xc0000)) {
+      b = vga.mem_read8(a);
+    }
+    else if((rom & 1) && ((a & 0xffff0000) == (rom & 0xffff0000))) {
+      b = vga.rom[a & 0xffff];   /* zero past the image */
+    }
+    else {
+      b = vga.vram[(a - (cfg32(VGA_SLOT, 0x10) & 0xff800000)) & (s3vga_t::VRAM_SIZE - 1)];
+      vga.st_fb_rd++;
+    }
+    v |= static_cast<uint64_t>(b) << (8*i);
+  }
+  return v;
+}
+
+void es40_board_t::vga_mem_write(uint32_t addr, uint64_t v, int bytes) {
+  uint32_t rom = cfg32(VGA_SLOT, 0x30);
+  for(int i = 0; i < bytes; i++) {
+    uint32_t a = addr + i;
+    uint8_t b = v >> (8*i);
+    if((vga.crtc[0x53] & 0x10) && (a >= 0xa0000) && (a < 0xb0000)) {
+      if(a < 0xa8000) {
+	vga.pix_trans8(b);
+      }
+      else if(!vga.io_write8(a & 0xffff, b)) {
+	unmodelled("VGA MMIO write", 0x80000000000UL | a, 1, true, b);
+      }
+    }
+    else if((a >= 0xa0000) && (a < 0xc0000)) {
+      vga.mem_write8(a, b);
+    }
+    else if((rom & 1) && ((a & 0xffff0000) == (rom & 0xffff0000))) {
+      /* the ROM ignores writes */
+    }
+    else {
+      vga.vram[(a - (cfg32(VGA_SLOT, 0x10) & 0xff800000)) & (s3vga_t::VRAM_SIZE - 1)] = b;
+      vga.dirty = true;
+      vga.st_fb_wr++;
+    }
+  }
 }
 
 /* ---- PCI bus master cycles (the 53C810's DMA) ---- */
@@ -2482,12 +2660,40 @@ void es40_board_t::board_tick() {
     sym.tick();
   }
   uint64_t ns = now_ns();
+  if(vga_present && !vga_snap.empty() && (ns >= next_vga_snap_ns)) {
+    /* the screen, every 100ms of guest time it changed */
+    next_vga_snap_ns = ns + 100000000UL;
+    if(vga.dirty) {
+      vga.snapshot(vga_snap);
+    }
+  }
   if(ns < next_tick_ns) {
     return;
   }
   uint64_t hz = rtc_periodic_hz(rtc.ram[0x0a]);
   next_tick_ns = ns + (hz ? (1000000000UL / hz) : 1000000000UL);
   interval_timer_tick();
+}
+
+/* keep in step with board_tick and sym810_t::tick / timers : every
+ * condition they test against the clock, as a deadline */
+uint64_t es40_board_t::next_event_ns() const {
+  uint64_t ns = next_tick_ns;
+  if(vga_present && !vga_snap.empty() && (next_vga_snap_ns < ns)) {
+    ns = next_vga_snap_ns;
+  }
+  if(sym_present) {
+    if(sym.running && !sym.step_is_noop()) {
+      return now_ns();
+    }
+    if(sym.sel_pending && sym.sel_deadline && (sym.sel_deadline < ns)) {
+      ns = sym.sel_deadline;
+    }
+    if(sym.gen_armed && (sym.gen_deadline < ns)) {
+      ns = sym.gen_deadline;
+    }
+  }
+  return ns;
 }
 
 /* ---- Dchip (Tsunami HRM 10.2.3) : byte registers replicated across the quad ---- */
@@ -2717,6 +2923,9 @@ uint64_t es40_board_t::io_read(uint64_t pa, int bytes) {
     if(sym_io_hit(port)) {
       return sym_read(port & 0xff, bytes);
     }
+    if(vga_io_hit(port)) {
+      return vga_io_read(port, bytes);
+    }
     if((port < 0x10000) || bm_claims(port)) {
       return isa_read(port, bytes);
     }
@@ -2733,6 +2942,9 @@ uint64_t es40_board_t::io_read(uint64_t pa, int bytes) {
   /* hose 0 PCI memory (dense, 800.0000.0000 + PCI address) : the 53C810 BAR1 */
   if((pa >= 0x80000000000UL) && (pa < 0x80100000000UL) && sym_mem_hit(static_cast<uint32_t>(pa))) {
     return sym_read(pa & 0xff, bytes);
+  }
+  if((pa >= 0x80000000000UL) && (pa < 0x80100000000UL) && vga_mem_hit(static_cast<uint32_t>(pa))) {
+    return vga_mem_read(static_cast<uint32_t>(pa), bytes);
   }
   if((pa >= 0x80000000000UL) && (pa < 0x80001000000UL)) {
     /* hose 0 memory below 16MB with no PCI target : the M1543C claims it
@@ -2772,8 +2984,16 @@ void es40_board_t::io_write(uint64_t pa, uint64_t v, int bytes) {
     sym_write(pa & 0xff, v, bytes);
     return;
   }
+  if((pa >= 0x801fc000000UL) && (pa < 0x801fe000000UL) && vga_io_hit(pa & 0x1ffffff)) {
+    vga_io_write(pa & 0x1ffffff, v, bytes);
+    return;
+  }
   if((pa >= 0x80000000000UL) && (pa < 0x80100000000UL) && sym_mem_hit(static_cast<uint32_t>(pa))) {
     sym_write(pa & 0xff, v, bytes);
+    return;
+  }
+  if((pa >= 0x80000000000UL) && (pa < 0x80100000000UL) && vga_mem_hit(static_cast<uint32_t>(pa))) {
+    vga_mem_write(static_cast<uint32_t>(pa), v, bytes);
     return;
   }
   if((pa >= 0x801fc000000UL) && (pa < 0x801fe000000UL) &&

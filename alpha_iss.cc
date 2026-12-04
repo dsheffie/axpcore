@@ -3,6 +3,7 @@
  * binary. */
 #include "alpha_interp.hh"
 #include "es40_board.hh"
+#include "fast_iss.hh"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -327,9 +328,26 @@ static FILE *g_golden = nullptr;
 static es40_board_t *g_board = nullptr;
 
 /* standalone : the board's own clocked events between instructions */
+/* debug (2026-12-03) : the last PC_RING pcs before s->pc reaches
+ * --pc-ring-stop, dumped once to stderr; the run continues */
+static const int PC_RING = 4096;
+static uint64_t g_pc_ring[PC_RING];
+static uint64_t g_pc_ring_n = 0;
+static uint64_t g_pc_ring_stop = 0;
 static void board_pre_hook(alpha_state_t *s) {
-  (void)s;
   g_board->board_tick();
+  if(g_pc_ring_stop) {
+    if(s->pc == g_pc_ring_stop) {
+      fprintf(stderr, "alpha_iss: pc %lx reached at icnt %lu, last %d pcs (oldest first, P = palmode):\n",
+	      s->pc, s->icnt, PC_RING);
+      for(int i = 0; i < PC_RING; i++) {
+	uint64_t v = g_pc_ring[(g_pc_ring_n + i) % PC_RING];
+	fprintf(stderr, "pcring %016lx%s\n", v & ~1UL, (v & 1) ? " P" : "");
+      }
+      g_pc_ring_stop = 0;
+    }
+    g_pc_ring[g_pc_ring_n++ % PC_RING] = s->pc | (s->palmode ? 1 : 0);
+  }
 }
 static golden_rec_t g_cur;
 static golden_rec_t g_q[64];   /* look-ahead : events + the next instruction record */
@@ -559,9 +577,12 @@ int main(int argc, char *argv[]) {
   bool es40_fpcr = false;
   bool es40_shadow = false;
   bool es40_bmide = false;
-  std::string flash_img, toy_img, dpr_img, disk0, dka0, console_in, console_prompt;
+  std::string flash_img, toy_img, dpr_img, disk0, dka0, console_in, console_prompt, vga_rom, vga_snap;
+  std::vector<std::string> console_then;
   uint64_t maxicnt = ~0UL;
   bool dump_icnt = false;
+  bool fast = false;
+  uint64_t state_hash_every = 0;
   try {
     po::options_description desc("options");
     desc.add_options()
@@ -575,7 +596,11 @@ int main(int argc, char *argv[]) {
       ("golden", po::value<std::string>(&golden), "ES40-Emu golden trace (file or fifo) to lockstep against")
       ("console-input", po::value<std::string>(&console_in), "typed into COM1 at the first P00>>> prompt (\\r appended)")
       ("console-prompt", po::value<std::string>(&console_prompt), "COM1 output that triggers --console-input (default P00>>>)")
+      ("pc-ring-stop", po::value<std::string>(), "debug : dump the last 4096 pcs once the pc reaches this (hex) address")
+      ("console-then", po::value<std::vector<std::string>>(&console_then), "PROMPT|INPUT : once the previous input is typed, type INPUT (\\r appended) when COM1 next prints PROMPT; repeatable, in order")
       ("dqa0", po::value<std::string>(&disk0), "disk image for the primary IDE master (writes stay in memory; the file is never modified)")
+      ("vga", po::value<std::string>(&vga_rom), "S3 Trio64 at pci0.2 with this BIOS ROM (86c764x1.bin)")
+      ("vga-snap", po::value<std::string>(&vga_snap), "write the VGA screen to <base>.txt / <base>.ppm as it changes")
       ("dka0", po::value<std::string>(&dka0), "disk image for SCSI ID 0 on the 53C810 at pci0.3 (writes stay in memory; the file is never modified)")
       ("flash", po::value<std::string>(&flash_img), "ES40 boot flash image (2MB raw) : SRM environment")
       ("toy", po::value<std::string>(&toy_img), "ES40 CMOS image (256 bytes)")
@@ -587,10 +612,15 @@ int main(int argc, char *argv[]) {
       ("es40-tb", po::bool_switch(&es40_tb), "TBs as ES40-Emu models them (1024 entries, replace on match, one DTB) instead of the 21264's round-robin : keeps TB misses in lockstep")
       ("tb-entries", po::value<int>(&tb_entries)->default_value(0), "ITB and DTB entries (default ev6_tb_t::N_HW, machine.vh EV6_TB_ENTRIES) : software never sees the size, so this only moves TB-miss counts")
       ("maxicnt,m", po::value<uint64_t>(&maxicnt)->default_value(~0UL), "maximum icnt")
-      ("icnt,i", po::value<bool>(&dump_icnt)->default_value(false), "report icnt at exit");
+      ("icnt,i", po::value<bool>(&dump_icnt)->default_value(false), "report icnt at exit")
+      ("fast", po::bool_switch(&fast), "board mode : the fast run loop (fast_iss.cc : decoded instructions, soft TLB, board event horizon); same results as the reference loop")
+      ("state-hash-every", po::value<uint64_t>(&state_hash_every)->default_value(0), "debug : print icnt, pc and a hash of the architectural state every N insns (and a RAM hash at exit), to diff --fast against the reference");
     po::variables_map vm;
     po::store(po::parse_command_line(argc, argv, desc), vm);
     po::notify(vm);
+    if(vm.count("pc-ring-stop")) {
+      g_pc_ring_stop = std::stoull(vm["pc-ring-stop"].as<std::string>(), nullptr, 16);
+    }
     if(vm.count("help") || (binary.empty() && kernel.empty() && srm.empty())) {
       std::cout << desc << "\n";
       return 1;
@@ -621,18 +651,28 @@ int main(int argc, char *argv[]) {
        (!toy_img.empty() && !g_board->load_toy(toy_img.c_str())) ||
        (!dpr_img.empty() && !g_board->load_dpr(dpr_img.c_str())) ||
        (!disk0.empty() && !g_board->attach_disk(0, 0, disk0.c_str())) ||
-       (!dka0.empty() && !g_board->attach_scsi(0, dka0.c_str()))) {
+       (!dka0.empty() && !g_board->attach_scsi(0, dka0.c_str())) ||
+       (!vga_rom.empty() && !g_board->attach_vga(vga_rom.c_str()))) {
       return -1;
     }
     if(!flash_img.empty() && es40_load_srm_flash(s->mem, g_board->flash.mem)) {
       fprintf(stderr, "alpha_iss: console loaded from the flash SRM partition\n");
     }
     s->pre_hook = board_pre_hook;   /* golden mode replaces it */
+    g_board->vga_snap = vga_snap;
     if(!console_in.empty()) {
       g_board->console_input = console_in + "\r";
     }
     if(!console_prompt.empty()) {
       g_board->console_prompt = console_prompt;
+    }
+    for(const std::string &t : console_then) {
+      size_t bar = t.find('|');
+      if(bar == std::string::npos) {
+	fprintf(stderr, "alpha_iss: --console-then wants PROMPT|INPUT, got %s\n", t.c_str());
+	return -1;
+      }
+      g_board->console_then.emplace_back(t.substr(0, bar), t.substr(bar + 1));
     }
     if(es40_tb) {
       for(ev6_tb_t *t : {&s->itb, &s->dtb[0], &s->dtb[1]}) {
@@ -705,7 +745,32 @@ int main(int argc, char *argv[]) {
     s->gpr[30] = sp;
   }
 
-  runAlpha(s);
+  if(fast) {
+    /* the reference-only debug paths : lockstep, pc ring, the --es40-tb
+     * TB lookup order, the per-insn trace */
+    if((g_board == nullptr) || !golden.empty() || g_pc_ring_stop || es40_tb || (getenv("AXP_TRACE") != nullptr)) {
+      fprintf(stderr, "alpha_iss: --fast needs --srm and excludes --golden, --pc-ring-stop, --es40-tb, AXP_TRACE\n");
+      return -1;
+    }
+    fast_run(s, g_board, state_hash_every);
+  }
+  else if(state_hash_every) {
+    uint64_t next_hash = ((s->icnt / state_hash_every) + 1) * state_hash_every;
+    while((s->brk == 0) && (s->icnt < s->maxicnt)) {
+      execAlpha(s);
+      if(s->icnt >= next_hash) {
+	alpha_state_hash_print(s);
+	next_hash += state_hash_every;
+      }
+    }
+  }
+  else {
+    runAlpha(s);
+  }
+  if(state_hash_every && s->board_mode) {
+    fprintf(stderr, "statehash final icnt %lu pc %lx hash %016lx ram %016lx\n",
+	    s->icnt, s->pc, alpha_state_hash(s), alpha_ram_hash(s));
+  }
 
   /* system-mode debug : dump the kernel printk ring buffer so we can
    * read the boot messages even before a console device works.  the

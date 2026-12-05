@@ -202,6 +202,8 @@ struct es40_board_t : public board_t, public sym810_host_t {
   void kbc_tick();
   void key_event(uint32_t keysym, bool down);
   void pointer_event(int32_t x, int32_t y, uint8_t rfb_buttons);
+  /* relative motion (X : y down positive) and PS/2 buttons <0> left <1> right <2> middle */
+  void mouse_motion(int32_t dx, int32_t dy, uint8_t ps2_buttons);
   /* --vnc PORT : the axfb screen, and the keyboard + mouse, over RFB */
   vnc_t vnc;
   uint64_t next_vnc_ns = 0, next_vnc_frame_ns = 0;

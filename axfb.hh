@@ -38,7 +38,9 @@ struct axfb_t {
   uint32_t reg_read(uint32_t off);
   void reg_write(uint32_t off, uint32_t v);
   bool scanning() const;                    /* enabled, with a mode it can show */
-  void rgb_line(uint32_t y, uint32_t *out) const;   /* line y as 0x00RRGGBB, width pixels */
+  /* line y as 0x00RRGGBB, width pixels, from src (default vram : another
+   * mapping of the same VRAM, e.g. a cacheable one on the ARM) */
+  void rgb_line(uint32_t y, uint32_t *out, const uint8_t *src = nullptr) const;
   void snapshot(const std::string &base);
 };
 

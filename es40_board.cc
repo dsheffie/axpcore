@@ -1057,8 +1057,12 @@ void es40_board_t::kbc_tick() {
     }
     else if(!(kbc.ccb & 0x20) && kbc.aux_report &&
 	    ((mouse_dx != 0) || (mouse_dy != 0) || (mouse_btn != mouse_btn_sent))) {
-      int32_t dx = std::max(-127, std::min(127, mouse_dx));
-      int32_t dy = std::max(-127, std::min(127, mouse_dy));
+      /* at most 6 counts a packet : NT accelerates a packet whose motion is
+       * over MouseThreshold1 (6 by default), so small packets keep the guest
+       * cursor 1:1 with the host's pointer */
+      static const int32_t MOUSE_STEP = 6;
+      int32_t dx = std::max(-MOUSE_STEP, std::min(MOUSE_STEP, mouse_dx));
+      int32_t dy = std::max(-MOUSE_STEP, std::min(MOUSE_STEP, mouse_dy));
       mouse_dx -= dx;
       mouse_dy -= dy;
       mouse_btn_sent = mouse_btn;
@@ -1154,13 +1158,20 @@ void es40_board_t::key_event(uint32_t keysym, bool down) {
 /* an absolute position (VNC) becomes PS/2 relative motion; NT accelerates
  * it, so the guest cursor tracks only with acceleration off (MouseSpeed 0) */
 void es40_board_t::pointer_event(int32_t x, int32_t y, uint8_t rfb_buttons) {
+  int32_t dx = 0, dy = 0;
   if(mouse_x >= 0) {
-    mouse_dx += x - mouse_x;
-    mouse_dy += mouse_y - y;
+    dx = x - mouse_x;
+    dy = y - mouse_y;
   }
   mouse_x = x;
   mouse_y = y;
-  mouse_btn = (rfb_buttons & 1) | ((rfb_buttons & 4) ? 2 : 0) | ((rfb_buttons & 2) ? 4 : 0);
+  mouse_motion(dx, dy, (rfb_buttons & 1) | ((rfb_buttons & 4) ? 2 : 0) | ((rfb_buttons & 2) ? 4 : 0));
+}
+
+void es40_board_t::mouse_motion(int32_t dx, int32_t dy, uint8_t ps2_buttons) {
+  mouse_dx += dx;
+  mouse_dy -= dy;   /* PS/2 : +y is up */
+  mouse_btn = ps2_buttons & 7;
 }
 
 void es40_board_t::vnc_poll(uint64_t ns) {

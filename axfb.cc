@@ -78,8 +78,8 @@ bool axfb_t::scanning() const {
     (static_cast<uint64_t>(stride) * height <= VRAM_SIZE);
 }
 
-void axfb_t::rgb_line(uint32_t y, uint32_t *out) const {
-  const uint8_t *p = vram + static_cast<uint64_t>(y) * stride;
+void axfb_t::rgb_line(uint32_t y, uint32_t *out, const uint8_t *src) const {
+  const uint8_t *p = ((src != nullptr) ? src : vram) + static_cast<uint64_t>(y) * stride;
   for(uint32_t x = 0; x < width; x++) {
     if(bpp == 8) {
       out[x] = pal[p[x]];

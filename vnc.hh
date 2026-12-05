@@ -3,12 +3,15 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <string>
 #include <vector>
 
 struct axfb_t;
 
 /* vnc : a minimal RFB 3.3/3.7/3.8 server (RFC 6143) for the board's screen and
- * input -- one client, no authentication, raw encoding (plus the DesktopSize
+ * input -- one client (a new connection replaces it), no authentication or
+ * VNC Authentication (type 2, DES challenge-response; macOS Screen Sharing
+ * insists on a password) when a password is set, raw encoding (plus the DesktopSize
  * pseudo-encoding when the client offers it).  Everything is non-blocking and
  * driven from poll(), called from the board's tick: it never waits on the
  * network, since on the FPGA any time the ARM spends here is guest-visible. */
@@ -23,7 +26,9 @@ struct vnc_event_t {
 struct vnc_t {
   int listen_fd = -1;
   int fd = -1;
-  int state = 0;       /* 0 version, 1 security, 2 client init, 3 normal */
+  int state = 0;       /* 0 version, 1 security, 2 client init, 3 normal, 4 auth response */
+  std::string password;   /* empty : no authentication.  VNC uses the first 8 characters */
+  uint8_t challenge[16];
   int minor = 8;       /* RFB 3.minor, as the client asked */
   std::vector<uint8_t> in, out;
   size_t out_off = 0;
@@ -48,13 +53,15 @@ struct vnc_t {
   void frame(const axfb_t &fb);
 
 private:
-  void drop();
+  void drop(const char *why);
   void flush();
   void put8(uint8_t v) { out.push_back(v); }
   void put16(uint16_t v) { out.push_back(v >> 8); out.push_back(v); }
   void put32(uint32_t v) { put16(v >> 16); put16(v); }
   void put_pixel(uint32_t rgb);
   void server_init(const axfb_t &fb);
+  void send_challenge();
+  bool auth_ok(const uint8_t *resp) const;
   size_t parse(const axfb_t &fb, std::vector<vnc_event_t> &ev);
 };
 

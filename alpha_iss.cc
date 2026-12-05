@@ -593,6 +593,7 @@ int main(int argc, char *argv[]) {
   std::string flash_img, toy_img, dpr_img, disk0, dka0, console_in, console_prompt, vga_rom, vga_snap;
   int com2_port = 0;
   int vnc_port = 0;
+  std::string vnc_password;
   bool fb_on = false;
   std::string fb_snap;
   std::vector<std::string> console_then;
@@ -621,6 +622,7 @@ int main(int argc, char *argv[]) {
       ("dka0", po::value<std::string>(&dka0), "disk image for SCSI ID 0 on the 53C810 at pci0.3 (writes stay in memory; the file is never modified)")
       ("com2-tcp", po::value<int>(&com2_port), "COM2 on this TCP port (a kernel debugger : NT /DEBUGPORT=COM2)")
       ("vnc", po::value<int>(&vnc_port), "the axfb screen + keyboard + mouse over VNC on this TCP port (5900 = :0)")
+      ("vnc-password", po::value<std::string>(&vnc_password), "VNC Authentication with this password (8 characters at most; macOS Screen Sharing needs one)")
       ("fb", po::bool_switch(&fb_on), "axfb (our dumb PCI framebuffer) at pci0.4")
       ("fb-snap", po::value<std::string>(&fb_snap), "write the axfb picture to <base>.ppm as it changes")
       ("flash", po::value<std::string>(&flash_img), "ES40 boot flash image (2MB raw) : SRM environment")
@@ -668,6 +670,7 @@ int main(int argc, char *argv[]) {
     if(!boot_srm(s, srm.c_str(), mem_bits)) {
       return -1;
     }
+    g_board->vnc.password = vnc_password;
     if((!flash_img.empty() && !g_board->load_flash(flash_img.c_str())) ||
        (!toy_img.empty() && !g_board->load_toy(toy_img.c_str())) ||
        (!dpr_img.empty() && !g_board->load_dpr(dpr_img.c_str())) ||

@@ -337,12 +337,25 @@ static uint64_t g_pc_ring_stop = 0;
 static void board_pre_hook(alpha_state_t *s) {
   g_board->board_tick();
   if(g_pc_ring_stop) {
-    if(s->pc == g_pc_ring_stop) {
+    /* debug : AXP_PC_STOP_MIN_ICNT=<n> ignores hits before that icnt */
+    static const uint64_t g_stop_min = getenv("AXP_PC_STOP_MIN_ICNT") ? strtoull(getenv("AXP_PC_STOP_MIN_ICNT"), nullptr, 0) : 0;
+    if((s->pc == g_pc_ring_stop) && (s->icnt >= g_stop_min)) {
       fprintf(stderr, "alpha_iss: pc %lx reached at icnt %lu, last %d pcs (oldest first, P = palmode):\n",
 	      s->pc, s->icnt, PC_RING);
       for(int i = 0; i < PC_RING; i++) {
 	uint64_t v = g_pc_ring[(g_pc_ring_n + i) % PC_RING];
 	fprintf(stderr, "pcring %016lx%s\n", v & ~1UL, (v & 1) ? " P" : "");
+      }
+      /* debug : AXP_RAM_DUMP=<file> also writes guest RAM there, and exits */
+      static const char *const g_ram_dump = getenv("AXP_RAM_DUMP");
+      if(g_ram_dump != nullptr) {
+	FILE *f = fopen(g_ram_dump, "wb");
+	if(f != nullptr) {
+	  fwrite(s->mem, 1, s->ram_size, f);
+	  fclose(f);
+	  fprintf(stderr, "alpha_iss: guest RAM written to %s\n", g_ram_dump);
+	}
+	exit(0);
       }
       g_pc_ring_stop = 0;
     }
@@ -578,6 +591,10 @@ int main(int argc, char *argv[]) {
   bool es40_shadow = false;
   bool es40_bmide = false;
   std::string flash_img, toy_img, dpr_img, disk0, dka0, console_in, console_prompt, vga_rom, vga_snap;
+  int com2_port = 0;
+  int vnc_port = 0;
+  bool fb_on = false;
+  std::string fb_snap;
   std::vector<std::string> console_then;
   uint64_t maxicnt = ~0UL;
   bool dump_icnt = false;
@@ -602,6 +619,10 @@ int main(int argc, char *argv[]) {
       ("vga", po::value<std::string>(&vga_rom), "S3 Trio64 at pci0.2 with this BIOS ROM (86c764x1.bin)")
       ("vga-snap", po::value<std::string>(&vga_snap), "write the VGA screen to <base>.txt / <base>.ppm as it changes")
       ("dka0", po::value<std::string>(&dka0), "disk image for SCSI ID 0 on the 53C810 at pci0.3 (writes stay in memory; the file is never modified)")
+      ("com2-tcp", po::value<int>(&com2_port), "COM2 on this TCP port (a kernel debugger : NT /DEBUGPORT=COM2)")
+      ("vnc", po::value<int>(&vnc_port), "the axfb screen + keyboard + mouse over VNC on this TCP port (5900 = :0)")
+      ("fb", po::bool_switch(&fb_on), "axfb (our dumb PCI framebuffer) at pci0.4")
+      ("fb-snap", po::value<std::string>(&fb_snap), "write the axfb picture to <base>.ppm as it changes")
       ("flash", po::value<std::string>(&flash_img), "ES40 boot flash image (2MB raw) : SRM environment")
       ("toy", po::value<std::string>(&toy_img), "ES40 CMOS image (256 bytes)")
       ("dpr", po::value<std::string>(&dpr_img), "ES40 DPR image (ES40-Emu dpr.rom)")
@@ -652,8 +673,14 @@ int main(int argc, char *argv[]) {
        (!dpr_img.empty() && !g_board->load_dpr(dpr_img.c_str())) ||
        (!disk0.empty() && !g_board->attach_disk(0, 0, disk0.c_str())) ||
        (!dka0.empty() && !g_board->attach_scsi(0, dka0.c_str())) ||
-       (!vga_rom.empty() && !g_board->attach_vga(vga_rom.c_str()))) {
+       (!vga_rom.empty() && !g_board->attach_vga(vga_rom.c_str())) ||
+       ((com2_port != 0) && !g_board->com2_tcp(com2_port)) ||
+       ((vnc_port != 0) && !g_board->vnc.listen_on(vnc_port))) {
       return -1;
+    }
+    if(fb_on) {
+      g_board->attach_fb();
+      g_board->fb_snap = fb_snap;
     }
     if(!flash_img.empty() && es40_load_srm_flash(s->mem, g_board->flash.mem)) {
       fprintf(stderr, "alpha_iss: console loaded from the flash SRM partition\n");
@@ -804,6 +831,10 @@ int main(int argc, char *argv[]) {
 
   if(s->brk == 0) {
     fprintf(stderr, "alpha_iss: hit maxicnt at pc %lx\n", s->pc);
+  }
+  /* debug : the board's I/O ring (ES40_IO_RING=<file>) */
+  if((g_board != nullptr) && (getenv("ES40_IO_RING") != nullptr)) {
+    g_board->io_ring_dump(getenv("ES40_IO_RING"));
   }
   if(dump_icnt) {
     fprintf(stderr, "alpha_iss: %lu insns retired, exit code %d\n",

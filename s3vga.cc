@@ -577,6 +577,38 @@ void s3vga_t::eng_command() {
       xfer.nbuf = 0;
       return;
     }
+    /* solid fill (a colour register overpainted, the whole write mask) :
+     * every pixel inside the scissors gets the same byte, so a row is a
+     * memset.  same result as the per-pixel loop below, but NT's S3
+     * miniport clears all of video memory with a 4096 x 4096 fill, and on
+     * the FPGA the ARM runs this model while the guest's clock keeps going :
+     * per pixel it took 0.9 s, the miniport timed out waiting for the
+     * engine and reset the display through the BIOS (2026-12-04) */
+    uint16_t fmix = eng[14];
+    if((sel != 0xc0) && ((fmix & 0xf) == 0x7) && (((fmix >> 5) & 3) <= 1) &&
+       ((eng[10] & 0xff) == 0xff) && ((cmd & 0x11) == 0x11)) {
+      uint8_t c = ((fmix >> 5) & 3) ? static_cast<uint8_t>(eng[9]) : static_cast<uint8_t>(eng[8]);
+      int left = eng_multi[2] & 0xfff, right = eng_multi[4] & 0xfff;
+      int top = eng_multi[1] & 0xfff, bottom = eng_multi[3] & 0xfff;
+      int xa = std::max(std::min(x0, x0 + (w - 1) * dx), left);
+      int xb = std::min(std::max(x0, x0 + (w - 1) * dx), right);
+      for(int j = 0, y = y0; j < h; j++, y += dy) {
+	if((y < top) || (y > bottom) || (xa > xb)) {
+	  continue;
+	}
+	uint32_t a = static_cast<uint32_t>(y * pitch + xa) & (VRAM_SIZE - 1);
+	uint32_t n = static_cast<uint32_t>(xb - xa + 1);
+	while(n != 0) {
+	  uint32_t k = std::min(n, VRAM_SIZE - a);
+	  memset(vram + a, c, k);
+	  a = 0;
+	  n -= k;
+	}
+	st_eng_pix += static_cast<uint64_t>(xb - xa + 1);
+      }
+      eng[0] = (y0 + h * dy) & 0xfff;
+      return;
+    }
     for(int j = 0, y = y0; j < h; j++, y += dy) {
       for(int i = 0, x = x0; i < w; i++, x += dx) {
 	uint8_t d = vram[static_cast<uint32_t>(y * pitch + x) & (VRAM_SIZE - 1)];

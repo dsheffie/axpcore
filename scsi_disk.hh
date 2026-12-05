@@ -42,6 +42,10 @@ struct scsi_disk_t {
   bool attach(const char *fn);
   void command(scsi_cmd_t &c);
   void write_done(scsi_cmd_t &c);
+private:
+  void command_exec(scsi_cmd_t &c);
+  void write_exec(scsi_cmd_t &c);
+public:
 
   void set_sense(uint8_t key, uint8_t asc, uint8_t ascq);
   void check(scsi_cmd_t &c, uint8_t key, uint8_t asc, uint8_t ascq);

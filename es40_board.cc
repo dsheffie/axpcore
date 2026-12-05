@@ -10,6 +10,9 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
 
 /* SYM810_TRACE=1 : host accesses to the 53C810's registers (sym810.cc traces
  * its SCRIPTS side under the same knob) */
@@ -425,6 +428,9 @@ void es40_board_t::console_feed(uart_t &u) {
 uint8_t es40_board_t::uart_read(int n, uint32_t off) {
   uart_t &u = uart[n];
   uint8_t v;
+  if((n == 1) && (com2_listen_fd >= 0)) {
+    com2_poll();
+  }
   switch(off)
     {
     case 0:
@@ -454,7 +460,10 @@ uint8_t es40_board_t::uart_read(int n, uint32_t off) {
     case 3: v = u.lcr; break;
     case 4: v = u.mcr; break;
     case 5: v = (u.rx_rd != u.rx_wr) ? 0x61 : 0x60; break;   /* THRE|TEMT [|DR] */
-    case 6: v = u.msr; break;
+    case 6:
+      /* a COM2 bridged to a debugger client also reports carrier (DCD) */
+      v = u.msr | (((n == 1) && (com2_fd >= 0) && !(u.mcr & 0x10)) ? 0x80 : 0);
+      break;
     default: v = u.scr; break;
     }
   uart_irq_pending(u);
@@ -476,6 +485,12 @@ void es40_board_t::uart_write(int n, uint32_t off, uint8_t v) {
 	if(nx != u.rx_rd) {
 	  u.rx[u.rx_wr] = v;
 	  u.rx_wr = nx;
+	}
+      }
+      else if((n == 1) && (com2_fd >= 0)) {
+	if(send(com2_fd, &v, 1, MSG_NOSIGNAL) < 0) {
+	  close(com2_fd);
+	  com2_fd = -1;
 	}
       }
       else if(n == 0) {
@@ -1009,14 +1024,168 @@ void es40_board_t::kbc_push(uint8_t v, bool aux) {
   if(kbc.outq_aux[kbc.out_rd]) {
     kbc.status |= 0x20;   /* the byte at the head is mouse data */
   }
+  kbc_irq();
+}
+
+/* IRQ1 / IRQ12 follow OBF for a keyboard / mouse byte, when the command byte
+ * enables them.  The 8259s are edge triggered : kbc_read drops the line, and
+ * kbc_tick raises it again for the next byte, so each byte is an interrupt
+ * (NT's i8042prt takes one byte per interrupt) */
+void es40_board_t::kbc_irq() {
+  bool full = kbc.out_rd != kbc.out_wr;
+  bool aux = full && kbc.outq_aux[kbc.out_rd];
+  bool i1 = full && !aux && (kbc.ccb & 0x01);
+  bool i12 = full && aux && (kbc.ccb & 0x02);
+  if(i1 != kbc.irq1) {
+    kbc.irq1 = i1;
+    isa_irq(1, i1);
+  }
+  if(i12 != kbc.irq12) {
+    kbc.irq12 = i12;
+    isa_irq(12, i12);
+  }
+}
+
+/* from board_tick while kbc_work() : the next host byte goes in once the
+ * output buffer is empty (and that device is enabled), then the IRQ lines */
+void es40_board_t::kbc_tick() {
+  if(kbc.out_rd == kbc.out_wr) {
+    if(!(kbc.ccb & 0x10) && !kbd_in.empty()) {
+      uint8_t v = kbd_in.front();
+      kbd_in.pop_front();
+      kbc_push(v);
+    }
+    else if(!(kbc.ccb & 0x20) && kbc.aux_report &&
+	    ((mouse_dx != 0) || (mouse_dy != 0) || (mouse_btn != mouse_btn_sent))) {
+      int32_t dx = std::max(-127, std::min(127, mouse_dx));
+      int32_t dy = std::max(-127, std::min(127, mouse_dy));
+      mouse_dx -= dx;
+      mouse_dy -= dy;
+      mouse_btn_sent = mouse_btn;
+      kbc_push(0x08 | mouse_btn | ((dx < 0) ? 0x10 : 0) | ((dy < 0) ? 0x20 : 0), true);
+      kbc_push(dx & 0xff, true);
+      kbc_push(dy & 0xff, true);
+    }
+  }
+  kbc_irq();
+}
+
+/* X keysym (RFB KeyEvent) -> PC scan set 1 make code; 0x100 = E0 prefix, 0 = none */
+static uint32_t keysym_set1(uint32_t k) {
+  static const char *row1 = "1234567890-=";    /* 02-0d */
+  static const char *row1s = "!@#$%^&*()_+";
+  static const char *row2 = "qwertyuiop[]";    /* 10-1b */
+  static const char *row2s = "QWERTYUIOP{}";
+  static const char *row3 = "asdfghjkl;'`";    /* 1e-29 */
+  static const char *row3s = "ASDFGHJKL:\"~";
+  static const char *row4 = "zxcvbnm,./";      /* 2c-35 */
+  static const char *row4s = "ZXCVBNM<>?";
+  if((k >= 0x20) && (k < 0x7f)) {
+    const char c = static_cast<char>(k);
+    if(c == ' ') {
+      return 0x39;
+    }
+    if((c == '\\') || (c == '|')) {
+      return 0x2b;
+    }
+    const char *r[8] = {row1, row1s, row2, row2s, row3, row3s, row4, row4s};
+    const uint32_t base[4] = {0x02, 0x10, 0x1e, 0x2c};
+    for(int i = 0; i < 8; i++) {
+      const char *f = strchr(r[i], c);
+      if(f != nullptr) {
+	return base[i / 2] + (f - r[i]);
+      }
+    }
+    return 0;
+  }
+  if((k >= 0xffbe) && (k <= 0xffc7)) {
+    return 0x3b + (k - 0xffbe);   /* F1-F10 */
+  }
+  switch(k)
+    {
+    case 0xffc8: return 0x57;    /* F11 */
+    case 0xffc9: return 0x58;    /* F12 */
+    case 0xff1b: return 0x01;    /* Escape */
+    case 0xff08: return 0x0e;    /* BackSpace */
+    case 0xff09: case 0xfe20: return 0x0f;   /* Tab, ISO_Left_Tab */
+    case 0xff0d: return 0x1c;    /* Return */
+    case 0xffe3: return 0x1d;    /* Control_L */
+    case 0xffe1: return 0x2a;    /* Shift_L */
+    case 0xffe2: return 0x36;    /* Shift_R */
+    case 0xffe9: case 0xffe7: return 0x38;   /* Alt_L, Meta_L */
+    case 0xffe5: return 0x3a;    /* Caps_Lock */
+    case 0xff7f: return 0x45;    /* Num_Lock */
+    case 0xff14: return 0x46;    /* Scroll_Lock */
+    case 0xffaa: return 0x37;    /* KP_Multiply */
+    case 0xffad: return 0x4a;    /* KP_Subtract */
+    case 0xffab: return 0x4e;    /* KP_Add */
+    case 0xff8d: return 0x11c;   /* KP_Enter */
+    case 0xffaf: return 0x135;   /* KP_Divide */
+    case 0xffe4: return 0x11d;   /* Control_R */
+    case 0xffea: case 0xfe03: case 0xffe8: return 0x138;   /* Alt_R, ISO_Level3_Shift, Meta_R */
+    case 0xff50: return 0x147;   /* Home */
+    case 0xff52: return 0x148;   /* Up */
+    case 0xff55: return 0x149;   /* Prior */
+    case 0xff51: return 0x14b;   /* Left */
+    case 0xff53: return 0x14d;   /* Right */
+    case 0xff57: return 0x14f;   /* End */
+    case 0xff54: return 0x150;   /* Down */
+    case 0xff56: return 0x151;   /* Next */
+    case 0xff63: return 0x152;   /* Insert */
+    case 0xffff: return 0x153;   /* Delete */
+    case 0xffeb: return 0x15b;   /* Super_L */
+    case 0xffec: return 0x15c;   /* Super_R */
+    case 0xff67: return 0x15d;   /* Menu */
+    default: return 0;
+    }
+}
+
+void es40_board_t::key_event(uint32_t keysym, bool down) {
+  uint32_t c = keysym_set1(keysym);
+  if(c == 0) {
+    return;
+  }
+  if(c & 0x100) {
+    kbd_in.push_back(0xe0);
+  }
+  kbd_in.push_back((c & 0x7f) | (down ? 0 : 0x80));
+}
+
+/* an absolute position (VNC) becomes PS/2 relative motion; NT accelerates
+ * it, so the guest cursor tracks only with acceleration off (MouseSpeed 0) */
+void es40_board_t::pointer_event(int32_t x, int32_t y, uint8_t rfb_buttons) {
+  if(mouse_x >= 0) {
+    mouse_dx += x - mouse_x;
+    mouse_dy += mouse_y - y;
+  }
+  mouse_x = x;
+  mouse_y = y;
+  mouse_btn = (rfb_buttons & 1) | ((rfb_buttons & 4) ? 2 : 0) | ((rfb_buttons & 2) ? 4 : 0);
+}
+
+void es40_board_t::vnc_poll(uint64_t ns) {
+  std::vector<vnc_event_t> ev;
+  vnc.poll(fb, ev);
+  for(const vnc_event_t &e : ev) {
+    if(e.key) {
+      key_event(e.keysym, e.down);
+    }
+    else {
+      pointer_event(e.x, e.y, e.buttons);
+    }
+  }
+  if(ns >= next_vnc_frame_ns) {
+    next_vnc_frame_ns = ns + 50000000UL;   /* 20 frames a second at most */
+    vnc.frame(fb);
+  }
 }
 
 /* a minimal PS/2 mouse on the aux port (2026-12-03, for NT's i8042prt
- * probe): it answers the init commands and never reports motion.  reset ->
+ * probe; motion from the host via pointer_event since 12-05).  reset ->
  * ACK, BAT ok, ID 0; identify -> ACK, ID 0 (plain 3-byte mouse); the
  * argument of set sample rate / resolution -> ACK; status request -> ACK +
- * 3 zero bytes; everything else -> ACK.  polled only, like the keyboard
- * (this model raises no IRQ1/IRQ12) */
+ * 3 zero bytes; enable / disable reporting (F4 / F5, F6) -> ACK;
+ * everything else -> ACK */
 void es40_board_t::aux_write(uint8_t v) {
   if(kbc.aux_arg) {
     kbc.aux_arg = 0;
@@ -1025,7 +1194,9 @@ void es40_board_t::aux_write(uint8_t v) {
   }
   switch(v)
     {
-    case 0xff: kbc_push(0xfa, true); kbc_push(0xaa, true); kbc_push(0x00, true); break;
+    case 0xf4: kbc.aux_report = true; kbc_push(0xfa, true); break;
+    case 0xf5: case 0xf6: kbc.aux_report = false; kbc_push(0xfa, true); break;
+    case 0xff: kbc.aux_report = false; kbc_push(0xfa, true); kbc_push(0xaa, true); kbc_push(0x00, true); break;
     case 0xf2: kbc_push(0xfa, true); kbc_push(0x00, true); break;
     case 0xe9: kbc_push(0xfa, true); kbc_push(0x00, true); kbc_push(0x00, true); kbc_push(0x00, true); break;
     case 0xf3: case 0xe8: kbc.aux_arg = v; kbc_push(0xfa, true); break;
@@ -1047,6 +1218,15 @@ uint8_t es40_board_t::kbc_read(uint32_t port) {
   }
   else {
     kbc.status = kbc.outq_aux[kbc.out_rd] ? (kbc.status | 0x20) : (kbc.status & ~0x20);
+  }
+  /* the edge for the next byte comes from kbc_tick */
+  if(kbc.irq1) {
+    kbc.irq1 = false;
+    isa_irq(1, false);
+  }
+  if(kbc.irq12) {
+    kbc.irq12 = false;
+    isa_irq(12, false);
   }
   return v;
 }
@@ -1161,6 +1341,9 @@ void es40_board_t::pci_reset() {
   put32(ide.mask, 0x50, 0x08000000);
   if(sym_present) {
     sym_cfg_reset();
+  }
+  if(fb_present) {
+    fb_cfg_reset();
   }
   if(vga_present) {
     vga_cfg_reset();
@@ -1374,6 +1557,83 @@ void es40_board_t::vga_mem_write(uint32_t addr, uint64_t v, int bytes) {
   }
 }
 
+/* ---- axfb at pci0.4 (axfb.hh) ---- */
+void es40_board_t::fb_cfg_reset() {
+  pci_fn_t &f = pci[FB_SLOT];
+  memset(&f, 0, sizeof(f));
+  f.present = true;
+  put32(f.cfg, 0x00, 0x46424158);   /* device 4642, vendor 4158 */
+  put32(f.cfg, 0x04, 0x02000000);   /* status : medium DEVSEL */
+  put32(f.cfg, 0x08, 0x03800001);   /* class 038000, rev 01 */
+  put32(f.cfg, 0x10, 0x00000008);   /* BAR0 : 32-bit prefetchable memory */
+  put32(f.cfg, 0x14, 0x00000000);   /* BAR1 : 32-bit memory */
+  put32(f.cfg, 0x3c, 0x000000ff);   /* no interrupt pin */
+  put32(f.mask, 0x04, 0x00000002);  /* memory enable */
+  put32(f.mask, 0x0c, 0x0000ffff);
+  put32(f.mask, 0x10, ~(axfb_t::VRAM_SIZE - 1));
+  put32(f.mask, 0x14, ~(axfb_t::REG_SIZE - 1));
+  put32(f.mask, 0x3c, 0x000000ff);
+  if((fb_decode != nullptr) && (fb_decode_val != 0)) {
+    fb_decode_val = 0;
+    fb_decode(fb_decode_ctx, 0);
+  }
+}
+
+void es40_board_t::attach_fb() {
+  fb_present = true;
+  fb.reset();
+  fb_cfg_reset();
+}
+
+bool es40_board_t::fb_mem_hit(uint32_t addr) const {
+  if(!fb_present || !(pci[FB_SLOT].cfg[0x04] & 2)) {
+    return false;
+  }
+  uint32_t b0 = cfg32(FB_SLOT, 0x10) & ~(axfb_t::VRAM_SIZE - 1);
+  uint32_t b1 = cfg32(FB_SLOT, 0x14) & ~(axfb_t::REG_SIZE - 1);
+  return ((b0 != 0) && ((addr & ~(axfb_t::VRAM_SIZE - 1)) == b0)) ||
+    ((b1 != 0) && ((addr & ~(axfb_t::REG_SIZE - 1)) == b1));
+}
+
+uint64_t es40_board_t::fb_mem_read(uint32_t addr, int bytes) {
+  uint32_t b0 = cfg32(FB_SLOT, 0x10) & ~(axfb_t::VRAM_SIZE - 1);
+  if((addr & ~(axfb_t::VRAM_SIZE - 1)) == b0) {
+    uint64_t v = 0;
+    uint32_t o = addr - b0;
+    for(int i = 0; i < bytes; i++) {
+      v |= static_cast<uint64_t>(fb.vram[(o + i) & (axfb_t::VRAM_SIZE - 1)]) << (8 * i);
+    }
+    return v;
+  }
+  /* registers : 32 bits each, narrower reads take their bytes of it */
+  uint32_t o = addr & (axfb_t::REG_SIZE - 1);
+  uint64_t v = fb.reg_read(o & ~3u);
+  if(bytes == 8) {
+    v |= static_cast<uint64_t>(fb.reg_read((o & ~3u) + 4)) << 32;
+  }
+  else {
+    v = (v >> (8 * (o & 3))) & ((bytes == 4) ? 0xffffffffUL : ((1UL << (8 * bytes)) - 1));
+  }
+  return v;
+}
+
+void es40_board_t::fb_mem_write(uint32_t addr, uint64_t v, int bytes) {
+  uint32_t b0 = cfg32(FB_SLOT, 0x10) & ~(axfb_t::VRAM_SIZE - 1);
+  if((addr & ~(axfb_t::VRAM_SIZE - 1)) == b0) {
+    uint32_t o = addr - b0;
+    for(int i = 0; i < bytes; i++) {
+      fb.vram[(o + i) & (axfb_t::VRAM_SIZE - 1)] = v >> (8 * i);
+    }
+    fb.dirty = true;
+    return;
+  }
+  uint32_t o = addr & (axfb_t::REG_SIZE - 1);
+  fb.reg_write(o & ~3u, static_cast<uint32_t>(v));
+  if(bytes == 8) {
+    fb.reg_write((o & ~3u) + 4, static_cast<uint32_t>(v >> 32));
+  }
+}
+
 /* ---- PCI bus master cycles (the 53C810's DMA) ---- */
 
 /* Pchip DMA windows (Tsunami HRM 10.1.4) : WSBAn<31:20> against the PCI
@@ -1394,11 +1654,18 @@ bool es40_board_t::pci_window(int hose, uint32_t addr, uint64_t &pa, uint32_t &l
     uint64_t tba = pchip[hose].tba[w];
     if(wsba & 2) {
       uint64_t pte_pa = (tba & ~static_cast<uint64_t>(m >> 10)) | (((addr & m) >> 13) << 3);
-      if(pte_pa + 8 > s->ram_size) {
+      uint64_t pte;
+      if(guest_dma != nullptr) {
+	if(!guest_dma(guest_dma_ctx, pte_pa, reinterpret_cast<uint8_t *>(&pte), 8, false)) {
+	  return false;
+	}
+      }
+      else if(pte_pa + 8 > s->ram_size) {
 	return false;
       }
-      uint64_t pte;
-      memcpy(&pte, s->mem + pte_pa, 8);
+      else {
+	memcpy(&pte, s->mem + pte_pa, 8);
+      }
       if(!(pte & 1)) {
 	return false;
       }
@@ -1440,11 +1707,17 @@ bool es40_board_t::pci_master(uint32_t addr, uint8_t *buf, uint32_t n, bool wr, 
 	return false;
       }
       c = std::min(n, lim);
-      if(pa + c > s->ram_size) {
+      if(guest_dma != nullptr) {
+	if(!guest_dma(guest_dma_ctx, pa, buf, c, wr)) {
+	  pci[SYM_SLOT].cfg[0x07] |= 0x20;
+	  return false;
+	}
+      }
+      else if(pa + c > s->ram_size) {
 	pci[SYM_SLOT].cfg[0x07] |= 0x20;
 	return false;
       }
-      if(wr) {
+      else if(wr) {
 	memcpy(s->mem + pa, buf, c);
 	if(s->lock_valid && ((s->lock_addr & ~63UL) < pa + c) && ((s->lock_addr | 63UL) >= pa)) {
 	  s->lock_valid = false;
@@ -1559,6 +1832,14 @@ void es40_board_t::pci_cfg_write(int hose, uint32_t a, uint64_t v, int bytes) {
   }
   if(dev == SYM_SLOT) {
     sym.pci_cmd = f.cfg[0x04];
+  }
+  if((dev == FB_SLOT) && (fb_decode != nullptr)) {
+    uint32_t b0 = cfg32(FB_SLOT, 0x10) & ~(axfb_t::VRAM_SIZE - 1);
+    uint32_t d = b0 | (((b0 != 0) && (f.cfg[0x04] & 2)) ? 1 : 0);
+    if(d != fb_decode_val) {
+      fb_decode_val = d;
+      fb_decode(fb_decode_ctx, d);
+    }
   }
 }
 
@@ -2659,7 +2940,24 @@ void es40_board_t::board_tick() {
   if(sym_present) {
     sym.tick();
   }
+  if((com2_listen_fd >= 0) && ((++com2_tick & 4095) == 0)) {
+    com2_poll();
+  }
+  if(kbc_work()) {
+    kbc_tick();
+  }
   uint64_t ns = now_ns();
+  if(vnc.active() && (ns >= next_vnc_ns)) {
+    next_vnc_ns = ns + 5000000UL;   /* input every 5 ms of guest time */
+    vnc_poll(ns);
+  }
+  if(fb_present && !fb_snap.empty() && (ns >= next_fb_snap_ns)) {
+    next_fb_snap_ns = ns + 100000000UL;
+    /* with the PL decoding BAR0 its stores never reach the model : snapshot every time */
+    if(fb.dirty || (fb_decode_val & 1)) {
+      fb.snapshot(fb_snap);
+    }
+  }
   if(vga_present && !vga_snap.empty() && (ns >= next_vga_snap_ns)) {
     /* the screen, every 100ms of guest time it changed */
     next_vga_snap_ns = ns + 100000000UL;
@@ -2892,7 +3190,7 @@ static uint64_t pio_addr(uint64_t pa) {
   return (pa & (1UL << 43)) ? (pa & 0x807ffffffffUL) : pa;
 }
 
-uint64_t es40_board_t::io_read(uint64_t pa, int bytes) {
+uint64_t es40_board_t::io_read_exec(uint64_t pa, int bytes) {
   pa = pio_addr(pa);
   if((pa >= 0x801a0000000UL) && (pa <= 0x801afffffffUL)) {
     return cchip_read(pa & 0xfffffff);
@@ -2946,6 +3244,9 @@ uint64_t es40_board_t::io_read(uint64_t pa, int bytes) {
   if((pa >= 0x80000000000UL) && (pa < 0x80100000000UL) && vga_mem_hit(static_cast<uint32_t>(pa))) {
     return vga_mem_read(static_cast<uint32_t>(pa), bytes);
   }
+  if((pa >= 0x80000000000UL) && (pa < 0x80100000000UL) && fb_mem_hit(static_cast<uint32_t>(pa))) {
+    return fb_mem_read(static_cast<uint32_t>(pa), bytes);
+  }
   if((pa >= 0x80000000000UL) && (pa < 0x80001000000UL)) {
     /* hose 0 memory below 16MB with no PCI target : the M1543C claims it
      * subtractively as ISA memory, an empty ISA bus floats high */
@@ -2954,7 +3255,7 @@ uint64_t es40_board_t::io_read(uint64_t pa, int bytes) {
   unmodelled("physical", pa, bytes, false, 0);
 }
 
-void es40_board_t::io_write(uint64_t pa, uint64_t v, int bytes) {
+void es40_board_t::io_write_exec(uint64_t pa, uint64_t v, int bytes) {
   pa = pio_addr(pa);
   if((pa >= 0x801a0000000UL) && (pa <= 0x801afffffffUL)) {
     cchip_write(pa & 0xfffffff, v);
@@ -2994,6 +3295,10 @@ void es40_board_t::io_write(uint64_t pa, uint64_t v, int bytes) {
   }
   if((pa >= 0x80000000000UL) && (pa < 0x80100000000UL) && vga_mem_hit(static_cast<uint32_t>(pa))) {
     vga_mem_write(static_cast<uint32_t>(pa), v, bytes);
+    return;
+  }
+  if((pa >= 0x80000000000UL) && (pa < 0x80100000000UL) && fb_mem_hit(static_cast<uint32_t>(pa))) {
+    fb_mem_write(static_cast<uint32_t>(pa), v, bytes);
     return;
   }
   if((pa >= 0x801fc000000UL) && (pa < 0x801fe000000UL) &&
@@ -3054,4 +3359,126 @@ bool es40_load_srm_flash(uint8_t *mem, const uint8_t *flash) {
   }
   memcpy(mem + ES40_SRM_LOAD_PA, flash + FLASH_SRM_OFF + FLASH_CPQ_HDR, FLASH_SRM_LEN - FLASH_CPQ_HDR);
   return true;
+}
+
+/* debug : the I/O ring (ES40_IO_RING) */
+struct io_ring_ent_t {
+  uint64_t pa, v, ns;
+  uint32_t bytes;
+  char rw;
+  uint32_t n;   /* identical consecutive records folded into this one */
+};
+static const uint32_t IO_RING_N = 1u << 20;
+static io_ring_ent_t *io_ring() {
+  static io_ring_ent_t *const r = getenv("ES40_IO_RING") ? new io_ring_ent_t[IO_RING_N] : nullptr;
+  return r;
+}
+static uint64_t g_io_ring_n = 0;
+static void io_ring_put(io_ring_ent_t *r, char rw, uint64_t pa, uint64_t v, uint64_t ns, int bytes) {
+  if(g_io_ring_n != 0) {
+    io_ring_ent_t &l = r[(g_io_ring_n - 1) % IO_RING_N];
+    if((l.rw == rw) && (l.pa == pa) && (l.v == v) && (l.bytes == static_cast<uint32_t>(bytes))) {
+      l.n++;
+      return;
+    }
+  }
+  r[g_io_ring_n++ % IO_RING_N] = {pa, v, ns, static_cast<uint32_t>(bytes), rw, 1};
+}
+
+uint64_t es40_board_t::io_read(uint64_t pa, int bytes) {
+  uint64_t v = io_read_exec(pa, bytes);
+  io_ring_ent_t *r = io_ring();
+  if(r != nullptr) {
+    io_ring_put(r, 'R', pa, v, now_ns(), bytes);
+  }
+  return v;
+}
+
+void es40_board_t::io_write(uint64_t pa, uint64_t v, int bytes) {
+  io_ring_ent_t *r = io_ring();
+  if(r != nullptr) {
+    io_ring_put(r, 'W', pa, v, now_ns(), bytes);
+  }
+  io_write_exec(pa, v, bytes);
+}
+
+void es40_board_t::io_ring_dump(const char *fn) {
+  io_ring_ent_t *r = io_ring();
+  FILE *f = (r != nullptr) ? fopen(fn, "w") : nullptr;
+  if(f == nullptr) {
+    return;
+  }
+  uint64_t n = (g_io_ring_n < IO_RING_N) ? g_io_ring_n : IO_RING_N;
+  for(uint64_t i = g_io_ring_n - n; i < g_io_ring_n; i++) {
+    const io_ring_ent_t &e = r[i % IO_RING_N];
+    fprintf(f, "%c %011llx %u %llx %llu x%u\n", e.rw, static_cast<unsigned long long>(e.pa), e.bytes,
+	    static_cast<unsigned long long>(e.v), static_cast<unsigned long long>(e.ns), e.n);
+  }
+  fclose(f);
+  fprintf(stderr, "es40_board: %llu I/O records, last %llu written to %s\n",
+	  static_cast<unsigned long long>(g_io_ring_n), static_cast<unsigned long long>(n), fn);
+}
+
+/* ---- COM2 <-> TCP bridge (kernel debugger) ---- */
+bool es40_board_t::com2_tcp(int port) {
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if(fd < 0) {
+    perror("es40_board: com2 socket");
+    return false;
+  }
+  int one = 1;
+  setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  struct sockaddr_in a;
+  memset(&a, 0, sizeof(a));
+  a.sin_family = AF_INET;
+  a.sin_addr.s_addr = htonl(INADDR_ANY);
+  a.sin_port = htons(static_cast<uint16_t>(port));
+  if((bind(fd, reinterpret_cast<struct sockaddr *>(&a), sizeof(a)) < 0) || (listen(fd, 1) < 0)) {
+    perror("es40_board: com2 bind/listen");
+    close(fd);
+    return false;
+  }
+  fcntl(fd, F_SETFL, O_NONBLOCK);
+  com2_listen_fd = fd;
+  fprintf(stderr, "es40_board: COM2 on TCP port %d\n", port);
+  return true;
+}
+
+void es40_board_t::com2_poll() {
+  if(com2_fd < 0) {
+    int c = accept(com2_listen_fd, nullptr, nullptr);
+    if(c < 0) {
+      return;
+    }
+    fcntl(c, F_SETFL, O_NONBLOCK);
+    int one = 1;
+    setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    com2_fd = c;
+    fprintf(stderr, "es40_board: COM2 client connected\n");
+  }
+  uart_t &u = uart[1];
+  bool got = false;
+  for(;;) {
+    int nx = (u.rx_wr + 1) % 64;
+    if(nx == u.rx_rd) {
+      break;
+    }
+    uint8_t b;
+    ssize_t r = recv(com2_fd, &b, 1, 0);
+    if(r == 0) {
+      close(com2_fd);
+      com2_fd = -1;
+      fprintf(stderr, "es40_board: COM2 client gone\n");
+      break;
+    }
+    if(r < 0) {
+      break;
+    }
+    u.rx[u.rx_wr] = b;
+    u.rx_wr = nx;
+    got = true;
+  }
+  if(got) {
+    uart_irq_pending(u);
+  }
 }

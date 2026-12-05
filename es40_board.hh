@@ -8,6 +8,9 @@
 #include "alpha_interp.hh"
 #include "sym810.hh"
 #include "s3vga.hh"
+#include "axfb.hh"
+#include "vnc.hh"
+#include <deque>
 
 /* AlphaServer ES40 (Clipper) platform behind the 21264 : 21272 Tsunami
  * (Cchip / Dchip / Pchip CSRs, TIGbus), ported from ES40-Emu
@@ -182,7 +185,27 @@ struct es40_board_t : public board_t, public sym810_host_t {
     uint8_t pending_cmd;   /* controller command waiting for a 0x60 data byte */
     uint8_t dev_cmd;       /* keyboard command waiting for its argument */
     bool key_list;         /* after FB/FC/FD : key codes follow, each ACKed, until a command byte */
+    bool aux_report;       /* the mouse is reporting (F4; reset, F5, F6 stop it) */
+    bool irq1, irq12;      /* the levels driven onto the 8259s */
   } kbc;
+  /* host input waiting for the 8042 : keyboard bytes (scan set 1, as the
+   * controller's translation delivers them) and mouse motion / buttons */
+  std::deque<uint8_t> kbd_in;
+  int32_t mouse_dx = 0, mouse_dy = 0;   /* PS/2 sense : +y is up */
+  uint8_t mouse_btn = 0, mouse_btn_sent = 0;   /* PS/2 <0> left <1> right <2> middle */
+  int32_t mouse_x = -1, mouse_y = -1;   /* the last absolute position (VNC) */
+  bool kbc_work() const {
+    return (kbc.out_rd != kbc.out_wr) || !kbd_in.empty() || (mouse_dx != 0) || (mouse_dy != 0) ||
+      (mouse_btn != mouse_btn_sent);
+  }
+  void kbc_irq();
+  void kbc_tick();
+  void key_event(uint32_t keysym, bool down);
+  void pointer_event(int32_t x, int32_t y, uint8_t rfb_buttons);
+  /* --vnc PORT : the axfb screen, and the keyboard + mouse, over RFB */
+  vnc_t vnc;
+  uint64_t next_vnc_ns = 0, next_vnc_frame_ns = 0;
+  void vnc_poll(uint64_t ns);
 
   /* M5229 IDE, compatibility ports (primary 1f0-1f7 / 3f6-3f7, secondary
    * 170-177 / 376-377).  no drives yet : the command block floats high;
@@ -252,6 +275,32 @@ struct es40_board_t : public board_t, public sym810_host_t {
   void vga_io_write(uint32_t port, uint64_t v, int bytes);
   uint64_t vga_mem_read(uint32_t addr, int bytes);
   void vga_mem_write(uint32_t addr, uint64_t v, int bytes);
+  /* axfb (axfb.hh) at hose 0 slot 4 : our own dumb framebuffer, for an NT
+   * miniport + framebuf.dll; present with --fb.  BAR0 framebuffer, BAR1
+   * registers, while the command register enables memory; no interrupt */
+  axfb_t fb;
+  bool fb_present = false;
+  static const int FB_SLOT = 4;
+  std::string fb_snap;           /* --fb-snap : picture file base */
+  uint64_t next_fb_snap_ns = 0;
+  void attach_fb();
+  void fb_cfg_reset();
+  bool fb_mem_hit(uint32_t addr) const;
+  uint64_t fb_mem_read(uint32_t addr, int bytes);
+  void fb_mem_write(uint32_t addr, uint64_t v, int bytes);
+  /* when set : called with {BAR0[31:23], 22'd0, enable} whenever the guest
+   * moves BAR0 or flips memory enable -- es40_arm hands BAR0 to the PL, which
+   * then sends the framebuffer's accesses straight to DDR (fb.vram) instead of
+   * through the window */
+  void (*fb_decode)(void *ctx, uint32_t v) = nullptr;
+  void *fb_decode_ctx = nullptr;
+  uint32_t fb_decode_val = 0;
+  /* guest-RAM side of a PCI master cycle, when set : the board program on the
+   * FPGA's ARM moves the bytes through the PL's coherent DMA mover (the core's
+   * caches are write-back, so the ARM must not touch guest DRAM directly);
+   * unset, the bytes are memcpy'd to / from s->mem.  false = the cycle failed */
+  bool (*guest_dma)(void *ctx, uint64_t pa, uint8_t *buf, uint32_t n, bool wr) = nullptr;
+  void *guest_dma_ctx = nullptr;
   bool pci_window(int hose, uint32_t addr, uint64_t &pa, uint32_t &lim);
   bool pci_master(uint32_t addr, uint8_t *buf, uint32_t n, bool wr, bool io);
   bool pci_master_read(uint32_t addr, uint8_t *buf, uint32_t n, bool io) override;
@@ -331,6 +380,15 @@ struct es40_board_t : public board_t, public sym810_host_t {
   void rtc_write(uint32_t port, uint8_t v);
   void uart_reset(uart_t &u, int irq);
   bool uart_irq_pending(uart_t &u);
+  /* COM2 <-> TCP (the NT kernel debugger's port) : com2_tcp(port) listens on
+   * localhost-or-any:port; one client at a time; its bytes feed the COM2 RX
+   * ring, COM2 transmit goes to it.  polled from COM2 register reads and
+   * every 4096 board ticks */
+  bool com2_tcp(int port);
+  void com2_poll();
+  int com2_listen_fd = -1;
+  int com2_fd = -1;
+  uint32_t com2_tick = 0;
   uint8_t uart_read(int n, uint32_t off);
   void console_feed(uart_t &u);
   void uart_write(int n, uint32_t off, uint8_t v);
@@ -352,6 +410,12 @@ struct es40_board_t : public board_t, public sym810_host_t {
   void tig_update_halt_lines();
   uint64_t io_read(uint64_t pa, int bytes) override;
   void io_write(uint64_t pa, uint64_t v, int bytes) override;
+  /* debug : ES40_IO_RING set keeps the last 1M io_read / io_write calls;
+   * io_ring_dump writes them, oldest first, one per line :
+   *   R|W pa bytes value ns xN (N identical consecutive records) */
+  void io_ring_dump(const char *fn);
+  uint64_t io_read_exec(uint64_t pa, int bytes);
+  void io_write_exec(uint64_t pa, uint64_t v, int bytes);
 
   bool fdc_claims(uint32_t port) const;
   uint8_t fdc_read(uint32_t port);

@@ -3,6 +3,7 @@
  * (X3.131-1994), only what the ES40 operating systems issue. */
 #include "scsi_disk.hh"
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -218,7 +219,7 @@ void scsi_disk_t::mode_sense(scsi_cmd_t &c, bool ten) {
   c.status = ST_GOOD;
 }
 
-void scsi_disk_t::command(scsi_cmd_t &c) {
+void scsi_disk_t::command_exec(scsi_cmd_t &c) {
   const uint8_t *cdb = c.cdb;
   c.data.clear();
   c.data_out = false;
@@ -323,7 +324,7 @@ void scsi_disk_t::command(scsi_cmd_t &c) {
 }
 
 /* the DATA OUT bytes have all been gathered into c.data */
-void scsi_disk_t::write_done(scsi_cmd_t &c) {
+void scsi_disk_t::write_exec(scsi_cmd_t &c) {
   const uint8_t *cdb = c.cdb;
   c.status = ST_GOOD;
   switch(cdb[0])
@@ -345,4 +346,43 @@ void scsi_disk_t::write_done(scsi_cmd_t &c) {
       break;
     }
   c.data.clear();
+}
+
+/* debug : SCSI_CDB_TRACE=<file> logs every command, one line each :
+ *   I|O lun cdb-hex status bytes fnv64-of-data
+ * DATA IN commands are logged when command() has built the data, DATA OUT
+ * ones when write_done() has the gathered bytes (a replay checks both) */
+static FILE *cdb_trace() {
+  static FILE *const f = getenv("SCSI_CDB_TRACE") ? fopen(getenv("SCSI_CDB_TRACE"), "w") : nullptr;
+  return f;
+}
+
+static void cdb_log(char dir, const scsi_cmd_t &c, const std::vector<uint8_t> &data) {
+  FILE *f = cdb_trace();
+  if(f == nullptr) {
+    return;
+  }
+  uint64_t h = 0xcbf29ce484222325ULL;
+  for(uint8_t b : data) {
+    h = (h ^ b) * 0x100000001b3ULL;
+  }
+  fprintf(f, "%c %d ", dir, c.lun);
+  for(int i = 0; i < c.cdb_len; i++) {
+    fprintf(f, "%02x", c.cdb[i]);
+  }
+  fprintf(f, " %02x %zu %016llx\n", c.status, data.size(), static_cast<unsigned long long>(h));
+  fflush(f);
+}
+
+void scsi_disk_t::command(scsi_cmd_t &c) {
+  command_exec(c);
+  if(!c.data_out) {
+    cdb_log('I', c, c.data);
+  }
+}
+
+void scsi_disk_t::write_done(scsi_cmd_t &c) {
+  std::vector<uint8_t> d = c.data;
+  write_exec(c);
+  cdb_log('O', c, d);
 }

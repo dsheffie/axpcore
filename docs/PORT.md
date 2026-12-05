@@ -32,7 +32,7 @@ build:
 ```
 g++ -O2 -std=c++17 -o alpha_iss alpha_iss.cc alpha_interp.cc -lboost_program_options
 alpha-linux-gnu-gcc-10 -mcpu=ev4 -mbwx -O2 -nostdlib -nostartfiles -static \
-    alpha_start.S alpha_test.c -o alpha_test
+    tests/alpha_start.S tests/alpha_test.c -o alpha_test
 qemu-alpha ./alpha_test > a.txt ; ./alpha_iss -f alpha_test > b.txt ; diff a.txt b.txt
 ```
 

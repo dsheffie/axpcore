@@ -9,7 +9,7 @@
  * against alpha_interp.
  *
  * build (see PALCODE.md) :
- *  alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/iov_test.c -o pal/iov_test
+ *  alpha-linux-gnu-gcc-10 $AF tests/alpha_start.S pal/iov_test.c -o pal/iov_test
  */
 #include <stdint.h>
 

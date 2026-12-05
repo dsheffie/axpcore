@@ -13,7 +13,7 @@
 set -e
 cd "$(dirname "$0")"
 V=$(mktemp -d)/formal_decode.v
-sv2v ../machine.vh ../rob.vh ../uop.vh ../mwidth_add.sv ../decode_alpha.sv formal_decode.sv > "$V" 2>/dev/null
+sv2v ../rtl/machine.vh ../rtl/rob.vh ../rtl/uop.vh ../rtl/mwidth_add.sv ../rtl/decode_alpha.sv formal_decode.sv > "$V" 2>/dev/null
 
 echo "=== sanity: dst_valid must be reachable (flow non-vacuous) ==="
 yosys -p "read_verilog -sv $V; hierarchy -check -top formal_decode; proc; flatten; opt -fast; sat -set dv 1" \

@@ -638,18 +638,18 @@ control is the same file with -DPAL_MODE=0 and must match byte for byte):
 alpha-linux-gnu-gcc-10 -c -x assembler-with-cpp -Ipal pal/toy_pal.S -o pal/toy_pal.o
 alpha-linux-gnu-ld -Ttext=0x10000 pal/toy_pal.o -o pal/toy_pal
 AF="-mcpu=ev4 -mbwx -O2 -nostdlib -nostartfiles -static -Wl,-Ttext-segment=0x20000000"
-alpha-linux-gnu-gcc-10 $AF -DPAL_MODE=1 alpha_start.S pal/phase1_test.c -o pal/phase1_pal
+alpha-linux-gnu-gcc-10 $AF -DPAL_MODE=1 tests/alpha_start.S pal/phase1_test.c -o pal/phase1_pal
 ./alpha_iss -f pal/phase1_pal -p pal/toy_pal
 # RTL with the checker (phase 2) :
-alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/itb_test.c -o pal/itb_test
-alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/dtb_test.c -o pal/dtb_test
-alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/intr_test.c -o pal/intr_test
-alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/arith_test.c -o pal/arith_test
-alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/iov_test.c -o pal/iov_test
-alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/uc_test.c -o pal/uc_test
-alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/restart_test.c -o pal/restart_test
-alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/es40_test.c -o pal/es40_test
-alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/es40_irq_test.c -o pal/es40_irq_test
+alpha-linux-gnu-gcc-10 $AF tests/alpha_start.S pal/itb_test.c -o pal/itb_test
+alpha-linux-gnu-gcc-10 $AF tests/alpha_start.S pal/dtb_test.c -o pal/dtb_test
+alpha-linux-gnu-gcc-10 $AF tests/alpha_start.S pal/intr_test.c -o pal/intr_test
+alpha-linux-gnu-gcc-10 $AF tests/alpha_start.S pal/arith_test.c -o pal/arith_test
+alpha-linux-gnu-gcc-10 $AF tests/alpha_start.S pal/iov_test.c -o pal/iov_test
+alpha-linux-gnu-gcc-10 $AF tests/alpha_start.S pal/uc_test.c -o pal/uc_test
+alpha-linux-gnu-gcc-10 $AF tests/alpha_start.S pal/restart_test.c -o pal/restart_test
+alpha-linux-gnu-gcc-10 $AF tests/alpha_start.S pal/es40_test.c -o pal/es40_test
+alpha-linux-gnu-gcc-10 $AF tests/alpha_start.S pal/es40_irq_test.c -o pal/es40_irq_test
 ./axpcore -f pal/phase1_pal --palcode pal/toy_pal
 ./axpcore -f pal/itb_test --palcode pal/toy_pal
 ./axpcore -f pal/dtb_test --palcode pal/toy_pal

@@ -4,13 +4,13 @@ SF_DIR = $(REPO)/softfloat/build/Linux-x86_64-GCC
 SF_LIB = $(SF_DIR)/softfloat.a
 SF_INC = -I$(abspath $(SF_DIR)) -I$(abspath $(REPO)/softfloat/source/include)
 VFLAGS = --cc --exe --build -O3 --x-assign fast --x-initial fast -Wno-fatal -Wno-DECLFILENAME -Wno-UNUSED \
-	-I$(REPO) --top-module tb_fp -CFLAGS "-O2 -std=c++14 $(SF_INC)" \
+	-I$(REPO)/rtl --top-module tb_fp -CFLAGS "-O2 -std=c++14 $(SF_INC)" \
 	-LDFLAGS "-flto $(abspath $(SF_LIB))"
 
 all: obj_dir/Vtb_fp
 
-obj_dir/Vtb_fp: $(REPO)/alpha_fp.sv $(REPO)/alpha_fp.vh tb_fp.sv tb.cc
-	verilator $(VFLAGS) $(REPO)/alpha_fp.sv tb_fp.sv tb.cc -j 8
+obj_dir/Vtb_fp: $(REPO)/rtl/alpha_fp.sv $(REPO)/rtl/alpha_fp.vh tb_fp.sv tb.cc
+	verilator $(VFLAGS) $(REPO)/rtl/alpha_fp.sv tb_fp.sv tb.cc -j 8
 
 run: obj_dir/Vtb_fp
 	./obj_dir/Vtb_fp

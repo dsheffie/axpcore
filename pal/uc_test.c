@@ -19,7 +19,7 @@
  *  - a DRAM line with the device's low 32 bits : kept, and not forwarded
  *
  * build (see PALCODE.md) :
- *  alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/uc_test.c -o pal/uc_test
+ *  alpha-linux-gnu-gcc-10 $AF tests/alpha_start.S pal/uc_test.c -o pal/uc_test
  */
 #include <stdint.h>
 

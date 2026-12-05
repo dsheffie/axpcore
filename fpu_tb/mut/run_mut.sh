@@ -8,10 +8,10 @@ while IFS='@' read -r name from to; do
   [ -z "$name" ] && continue
   i=$((i+1))
   d=m$i; rm -rf $d; mkdir -p $d
-  cp $REPO/alpha_fp.vh $d/
+  cp $REPO/rtl/alpha_fp.vh $d/
   python3 -c "
 import sys
-s=open('$REPO/alpha_fp.sv').read()
+s=open('$REPO/rtl/alpha_fp.sv').read()
 f=sys.argv[1]; t=sys.argv[2]
 assert s.count(f)>=1, 'pattern not found: '+f
 open('$d/alpha_fp.sv','w').write(s.replace(f,t,1))" "$from" "$to" || continue

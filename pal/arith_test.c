@@ -18,7 +18,7 @@
  * and results must match alpha_interp exactly.  $f30 belongs to toy_pal.
  *
  * build (see PALCODE.md) :
- *  alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/arith_test.c -o pal/arith_test
+ *  alpha-linux-gnu-gcc-10 $AF tests/alpha_start.S pal/arith_test.c -o pal/arith_test
  */
 #include <stdint.h>
 

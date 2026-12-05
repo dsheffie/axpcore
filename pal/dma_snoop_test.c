@@ -28,7 +28,7 @@
  *               snooped) the CPU must run the new code
  *
  * build (see PALCODE.md) :
- *  alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/dma_snoop_test.c -o pal/dma_snoop_test
+ *  alpha-linux-gnu-gcc-10 $AF tests/alpha_start.S pal/dma_snoop_test.c -o pal/dma_snoop_test
  */
 #include <stdint.h>
 

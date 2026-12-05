@@ -27,3 +27,22 @@ Complete - Write back results to PRF.  Completion status to the ROB.
 Graduate - Check for faults. If fault, rollback to state in retirement RAT.  Bitvectors make flash restart snappy.  
 
 Known working with Verilator 4.210
+## Layout
+
+```
+rtl/        the core RTL (core_l1d_l1i.sv top, *.vh configuration)
+sim/        C++ simulators : the Verilator co-sim harness (top.cc -> ./axpcore) and the
+            Alpha ISS (alpha_iss.cc, interpret / alpha_interp, fast_iss)
+board/      the ES40 platform model (es40_board_t, 53C810, S3 Trio64, axfb, VNC, SCSI disk),
+            shared with electric-vlasic's es40_arm
+tests/      directed Alpha test programs (alpha_*_test.c, alpha_start.S) and RTL unit testbenches (tb_*)
+pal/        PAL-mode and ES40 platform tests, the SROM stub
+fpu_tb/     alpha_fp bit-exact testbench, mutation and synthesis scripts
+formal/     decode formal check
+csmith/, csmith_alpha_rtl/, shim/   random-program co-sim (scripts/csmith_*.sh)
+scripts/    generators and helper scripts
+docs/       OSBOOT.md, PALCODE.md, PORT.md
+softfloat/  Berkeley SoftFloat (the FPU reference)
+```
+
+Build from the root : `make` (co-sim, ./axpcore), `make alpha_iss` (ISS).

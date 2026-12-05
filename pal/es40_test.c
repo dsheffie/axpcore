@@ -10,7 +10,7 @@
  * checker replays the RTL's device reads and compares the device writes.
  *
  * build (see PALCODE.md) :
- *  alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/es40_test.c -o pal/es40_test
+ *  alpha-linux-gnu-gcc-10 $AF tests/alpha_start.S pal/es40_test.c -o pal/es40_test
  */
 #include <stdint.h>
 

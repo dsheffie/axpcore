@@ -2,7 +2,7 @@
  * 21164 HRM (section 5.1.1-5.1.7, 5.2.1-5.2.13).  Built once per side :
  *   ITB : verilator -GISIDE=1 -GN=48      DTB : verilator -GISIDE=0 -GN=64
  * usage : tb_ev5_itb|tb_ev5_dtb [iters] [seed]
- * build (from a dir WITHOUT axpcore's LTO verilated.o on make's VPATH, i.e. copy both files out):
+ * build (from a dir WITHOUT axpcore's LTO verilated.o on make's VPATH, i.e. copy rtl/ev5_tb.sv and this file out):
  *   verilator --cc --exe --build -Wall -Wno-DECLFILENAME -Wno-UNUSED -GISIDE=1 -GN=48 -CFLAGS -DTB_ISIDE \
  *     --Mdir obj_itb -o tb_ev5_itb ev5_tb.sv tb_ev5_tb.cc -CFLAGS -O2 -MAKEFLAGS "CXX=g++ LINK=g++"
  *   (DTB : -GISIDE=0 -GN=64, no -DTB_ISIDE)

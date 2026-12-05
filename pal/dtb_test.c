@@ -14,7 +14,7 @@
  * cannot fold or move them.
  *
  * build (see PALCODE.md) :
- *  alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/dtb_test.c -o pal/dtb_test
+ *  alpha-linux-gnu-gcc-10 $AF tests/alpha_start.S pal/dtb_test.c -o pal/dtb_test
  */
 #include <stdint.h>
 

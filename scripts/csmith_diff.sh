@@ -1,6 +1,7 @@
 #!/bin/bash
 # csmith diff-testing : alpha_iss vs qemu-alpha (reference model).
-# usage: ./csmith_diff.sh [count] [first_seed]
+# usage: scripts/csmith_diff.sh [count] [first_seed]
+cd "$(dirname "$0")/.."   # paths below are relative to the repo root
 CSMITH_INC=/usr/include/csmith
 N=${1:-50}
 SEED0=${2:-1}

@@ -16,7 +16,7 @@
  * relations between the counts are printed.
  *
  * build (see PALCODE.md) :
- *  alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/itb_test.c -o pal/itb_test
+ *  alpha-linux-gnu-gcc-10 $AF tests/alpha_start.S pal/itb_test.c -o pal/itb_test
  */
 #include <stdint.h>
 

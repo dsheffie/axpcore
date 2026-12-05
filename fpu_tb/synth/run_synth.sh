@@ -1,7 +1,7 @@
 #!/bin/bash
 # sv2v the RTL then OOC-synthesize alpha_fpu and alpha_fdiv
 cd "$(dirname "$0")"
-sv2v -I../.. ../../alpha_fp.sv > alpha_fp.v || exit 1
+sv2v -I../../rtl ../../rtl/alpha_fp.sv > alpha_fp.v || exit 1
 VIV=/storage2/Xilinx/2025.1/Vivado/bin/vivado
 for t in alpha_fpu alpha_fdiv; do
   $VIV -mode batch -nojournal -log $t.log -source synth.tcl -tclargs $t > /dev/null 2>&1 &

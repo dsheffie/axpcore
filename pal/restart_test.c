@@ -11,7 +11,7 @@
  * sums; the run prints [STALE] (answers dropped) so coverage is visible.
  *
  * build (see PALCODE.md) :
- *  alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/restart_test.c -o pal/restart_test
+ *  alpha-linux-gnu-gcc-10 $AF tests/alpha_start.S pal/restart_test.c -o pal/restart_test
  */
 #include <stdint.h>
 

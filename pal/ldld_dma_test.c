@@ -17,7 +17,7 @@
  * the RTL's memory) :
  *   ./axpcore -c 0 -f pal/ldld_dma_test --palcode pal/toy_pal \
  *       --dma-seq $(nm pal/ldld_dma_test | awk '/ seql$/{print $1}'):40
- * build : alpha-linux-gnu-gcc-10 $AF alpha_start.S pal/ldld_dma_test.c -o pal/ldld_dma_test */
+ * build : alpha-linux-gnu-gcc-10 $AF tests/alpha_start.S pal/ldld_dma_test.c -o pal/ldld_dma_test */
 #include <stdint.h>
 
 volatile uint64_t tohost __attribute__((aligned(64)));

@@ -3,7 +3,8 @@
 #   host gcc x86 run        = checksum oracle
 #   alpha_iss               = golden model (validates shim/div/codegen)
 #   axpcore (alpha co-sim)= device under test, checker on
-# usage: ./csmith_rtl.sh [count] [first_seed]
+# usage: scripts/csmith_rtl.sh [count] [first_seed]
+cd "$(dirname "$0")/.."   # paths below are relative to the repo root
 N=${1:-20}
 SEED0=${2:-1000}
 DIR=csmith_alpha_rtl

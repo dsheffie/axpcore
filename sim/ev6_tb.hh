@@ -22,7 +22,7 @@ struct ev6_tbe_t {
 };
 
 struct ev6_tb_t {
-  static const int N_HW = 32;     /* machine.vh EV6_TB_ENTRIES (the 21264 has 128) */
+  static const int N_HW = 48;     /* machine.vh EV6_TB_ENTRIES (the 21264 has 128) */
   static const int N_MAX = 1024;  /* ES40-Emu's software TB (lockstep compat) */
   ev6_tbe_t e[N_MAX];
   int rr;

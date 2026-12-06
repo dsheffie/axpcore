@@ -39,7 +39,7 @@
 //PC-indexed bimodal under two tagged tables (T1: 16b history, T2: 48b) of
 //2^LG_TAGE_SZ entries; their folds in l1i_2way.sv are written for 10b index, 9b tag.
 `define ENABLE_TAGE
-`define LG_PHT_SZ 16
+`define LG_PHT_SZ 14
 `define LG_BPU_TBL_SZ 7
 
 /* mini-ITTAGE (r9999 6f7b6c8): one tagged indirect-target table over the BTB;
@@ -116,6 +116,10 @@
 //size 14 -> 2-way assoc * 16 byte lines * 2^14 -> 2^5 * 2^14 -> 2^19 (512k cache)
 `define LG_L2_NUM_SETS 14
 
+/* A/B 12-05: Kodiak's L2 shape, 2-way 512 KB, registered way select (PHT 2^14 as Kodiak to fit the BRAM) */
+`define L2_WAYS 2
+`define L2_SEL_STAGE 1
+
 `define LG_L2_REQ_TAGS 2
 
 `define M_WIDTH (1 << `LG_M_WIDTH)
@@ -135,7 +139,7 @@
  * the FPGA.  NT4 (ES40-Emu TB_ENTRIES=32) and Linux (alpha_iss
  * --tb-entries 8..128) boot unchanged.  the ISS's ev6_tb_t::N_HW and
  * tb_ev6_tlb.cc's N must match for lockstep */
-`define EV6_TB_ENTRIES 32
+`define EV6_TB_ENTRIES 48
 
 `define LG_BTB_SZ 7
 

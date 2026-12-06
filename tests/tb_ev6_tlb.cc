@@ -16,7 +16,7 @@
 #include "verilated.h"
 
 enum { OP_TAG = 0, OP_PTE, OP_IA, OP_IAP, OP_IS };
-static const int N = 32;   /* machine.vh EV6_TB_ENTRIES */
+static const int N = 48;   /* machine.vh EV6_TB_ENTRIES */
 
 struct ent_t {
   bool valid = false;

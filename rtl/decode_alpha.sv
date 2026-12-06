@@ -96,8 +96,11 @@ module decode_alpha(
    wire [7:0]	w_pal_func = insn[7:0];
    /* the 21264 FP instructions (alpha_interp.cc ev6_is_fp) : FP operate
     * 0x14-0x17, FP loads / stores 0x20-0x27, FP branches 0x31-0x37 except
-    * 0x34 (bsr), ftoit / ftois.  the fault / irq slot parks on opcode 0x01 */
+    * 0x34 (bsr), ftoit / ftois.  the fault / irq slot parks on opcode 0x01.
+    * FNOP (cpys f31,f31,f31) takes no FEN trap : ARM A.4.4.1, and Linux
+    * >= 6.x runs memmove's fnop padding with FEN clear in early boot */
    wire w_is_fp = !(page_fault | irq | bad_page_permissions) &&
+		  (insn != 32'h5fff041f) &&
 		  ((insn[31:28] == 4'b0101) ||
 		   (insn[31:29] == 3'b100) ||
 		   ((insn[31:29] == 3'b110) && (insn[28:26] != 3'b000) && (insn[28:26] != 3'b100)) ||
@@ -986,7 +989,8 @@ module decode_alpha(
 		   end
 		 11'h020: /* cpys */
 		   begin
-		      uop.op = FCPYS;
+		      /* FNOP (cpys f31,f31,f31) is the integer NOP : folds at alloc */
+		      uop.op = (insn == 32'h5fff041f) ? NOP : FCPYS;
 		   end
 		 11'h021: /* cpysn */
 		   begin

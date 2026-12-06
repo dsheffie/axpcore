@@ -75,6 +75,13 @@ int main(void) {
   /* FEN */
   PAL1(0x9b, 0);   /* FPE <- 0 */
   uint64_t f0 = pal_rec(0x38);
+  /* FNOP (cpys f31,f31,f31) generates no exceptions (ARM A.4.4.1) : no FEN
+   * with FPE clear.  Linux >= 6.x runs memmove's fnop padding so in early boot */
+  asm volatile("fnop\n\t"
+	       "fnop\n\t"
+	       "unop\n\t"
+	       "fnop" ::: "memory");
+  print_hex("fnop_fen", pal_rec(0x38) - f0);
   asm volatile("ldt $f10, 0(%0)\n\t"
 	       "ldt $f11, 8(%0)\n\t"
 	       "addt $f10, $f11, $f12\n\t"

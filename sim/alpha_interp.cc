@@ -850,9 +850,15 @@ static bool is_reserved_opcode(uint32_t raw, bool hw_legal) {
   return false;
 }
 
-/* FP-register instructions : FEN-trapped when PCTX[FPE] is clear */
+/* FP-register instructions : FEN-trapped when PCTX[FPE] is clear.
+ * FNOP (CPYS F31,F31,F31) is not : ARM A.4.4.1 "These generate no
+ * exceptions", and Linux >= 6.x runs memmove's fnop padding with FEN
+ * clear in early boot (head.S swpctx to the init PCB, flags 0) */
 static bool ev6_is_fp(uint32_t raw) {
   uint32_t op = raw >> 26;
+  if(raw == 0x5fff041fu) {
+    return false;
+  }
   if(((op >= 0x14) && (op <= 0x17)) || ((op >= 0x20) && (op <= 0x27))) {
     return true;
   }

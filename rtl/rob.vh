@@ -64,6 +64,8 @@ typedef struct packed {
     * architectural retirement event (co-sim sees only the pair's
     * second uop) */
    logic	is_crack_lo;
+   /* oldest_first (uop.vh) : clears r_oldest_first_pending at retire */
+   logic	oldest_first;
    logic [`LG_BPU_TBL_SZ-1:0] bpu_idx;
    
    logic [6:0] ldst;   /* arch 0-71 (PALshadow 64-71) */

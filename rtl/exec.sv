@@ -1439,7 +1439,12 @@ module exec(clk,
 				      uses_mul(r_alu_sched_uops[i].op) ?  !r_wb_bitvec[`MUL_LAT+2] : !r_wb_bitvec[1])
 				     ? (
 					(t_alu_srcA_match[i] |r_alu_srcA_rdy[i]) & 
-					(t_alu_srcB_match[i] |r_alu_srcB_rdy[i]) 
+					(t_alu_srcB_match[i] |r_alu_srcB_rdy[i]) &
+					/* r9999 oldest_first : only at the ROB head (hw_mfpr,
+					 * the dtb-fill hw_mtprs; never on sched1, not cheap) */
+					(!r_alu_sched_uops[i].oldest_first ||
+					 (head_of_rob_ptr_valid &&
+					  (r_alu_sched_uops[i].rob_ptr == head_of_rob_ptr)))
 					 ) : 1'b0;
 	     end // always_comb
 	   

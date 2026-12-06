@@ -169,6 +169,7 @@ module decode_alpha(
 	uop.pc = pc;
 	uop.serializing_op = 1'b0;
 	uop.must_restart = 1'b0;
+	uop.oldest_first = 1'b0;
 	uop.rob_ptr = 'd0;
 	uop.br_pred = 1'b0;
 	uop.is_br = 1'b0;
@@ -231,7 +232,12 @@ module decode_alpha(
 		    uop.dst = ra;
 		    uop.dst_valid = !w_ra_is_z;
 		    uop.imm = {8'd0, insn[15:8]};
-		    uop.serializing_op = 1'b1;
+		    /* r9999 oldest_first (8e7080f) : read at the ROB head, no
+		     * drain before or restart after.  The IPRs the hardware
+		     * writes (VA, MM_STAT, EXC_ADDR, EXC_SUM) change only at a
+		     * trap, which clears the ROB; every hw_mtpr is oldest_first
+		     * or serializing, so it is done before this can issue */
+		    uop.oldest_first = 1'b1;
 		    uop.is_int = 1'b1;
 		 end
 	    end
@@ -243,8 +249,20 @@ module decode_alpha(
 		    uop.srcA = rb;
 		    uop.srcA_valid = 1'b1;
 		    uop.imm = {8'd0, insn[15:8]};
-		    uop.serializing_op = 1'b1;
-		    uop.must_restart = 1'b1;
+		    if((insn[15:8] == 8'h20) || (insn[15:8] == 8'h21) ||
+		       (insn[15:8] == 8'ha0) || (insn[15:8] == 8'ha1))
+		      begin
+			 /* DTB_TAG0/PTE0/TAG1/PTE1 (the dtb-miss fill) : written
+			  * at the ROB head (oldest_first), nothing younger is
+			  * allocated until it retires, and a fill changes neither
+			  * decode nor fetch -- so no drain and no restart */
+			 uop.oldest_first = 1'b1;
+		      end
+		    else
+		      begin
+			 uop.serializing_op = 1'b1;
+			 uop.must_restart = 1'b1;
+		      end
 		    uop.is_int = 1'b1;
 		 end
 	    end

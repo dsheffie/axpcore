@@ -667,6 +667,9 @@ module core(clk,
    assign core_state = r_state;
    
    logic 	r_pending_fault, n_pending_fault;
+   /* r9999 oldest_first (8e7080f) : an oldest_first uop is allocated, and
+    * nothing younger is until it retires (it issues only at the ROB head) */
+   logic 	r_oldest_first_pending, n_oldest_first_pending;
    logic [31:0] r_restart_cycles, n_restart_cycles;
    logic 	r_irq, n_irq;
    wire [1:0] 	w_priv;
@@ -940,6 +943,7 @@ module core(clk,
 	     r_cause <= MISALIGNED_FETCH;
 	     r_tval <= 'd0;
 	     r_pending_fault <= 1'b0;
+	     r_oldest_first_pending <= 1'b0;
 	  end
 	else
 	  begin
@@ -952,6 +956,7 @@ module core(clk,
 	     r_cause <= n_cause;
 	     r_tval <= n_tval;
 	     r_pending_fault <= n_pending_fault;
+	     r_oldest_first_pending <= n_oldest_first_pending;
 	  end
      end // always_ff@ (posedge clk)
 
@@ -1219,6 +1224,7 @@ module core(clk,
 	n_take_br = r_take_br;	
 	t_bump_rob_head = 1'b0;
 	n_pending_fault = r_pending_fault;
+	n_oldest_first_pending = r_oldest_first_pending;
 	n_pending_badva = r_pending_badva;
 	n_pending_ii = r_pending_ii;
 	
@@ -1344,11 +1350,14 @@ module core(clk,
 			 
 			 t_alloc = !t_rob_full
 				   & !r_pending_fault
+				   & !r_oldest_first_pending
 				   & !t_uq_full
 				   & !t_dq_empty					
 				   & t_enough_iprfs;
 			 
 			 t_alloc_two = t_alloc
+				       & !t_uop.oldest_first
+				       & !t_uop2.oldest_first
 				       & !t_uop2.serializing_op
 				       & !t_dq_next_empty 
 				       & !t_rob_next_full
@@ -1408,12 +1417,15 @@ module core(clk,
 					       && !t_dq_empty;
 			 
 			 t_alloc = !t_rob_full
+				   && !r_oldest_first_pending
 				   && !t_uq_full
 				   && !t_dq_empty
 				   && t_enough_iprfs;
 			 
 			 
 			 t_alloc_two = t_alloc
+				       & !t_uop.oldest_first
+				       & !t_uop2.oldest_first
 				       & !t_uop2.serializing_op
 				       & !t_dq_next_empty 
 				       & !t_rob_next_full
@@ -1696,6 +1708,20 @@ module core(clk,
 	    begin
 	    end
 	endcase // unique case (r_state)
+
+	if(t_clr_rob)
+	  begin
+	     n_oldest_first_pending = 1'b0;
+	  end
+	else if((t_retire && t_mrob_head.oldest_first) ||
+		(t_retire_two && t_mrob_next_head.oldest_first))
+	  begin
+	     n_oldest_first_pending = 1'b0;
+	  end
+	else if(t_alloc && t_uop.oldest_first)
+	  begin
+	     n_oldest_first_pending = 1'b1;
+	  end
      end // always_comb
 
       
@@ -2189,6 +2215,7 @@ module core(clk,
 	t_mrob_tail.is_indirect = (t_alloc_uop.op == JALR) | (t_alloc_uop.op == JR);
 	t_mrob_tail.is_crack_lo = (t_alloc_uop.op == CMOV_LO);
 	t_mrob_tail.bpu_idx = t_alloc_uop.bpu_idx;
+	t_mrob_tail.oldest_first = t_alloc_uop.oldest_first;
 	
 	t_mrob_tail.valid_dst = t_uop.dst_valid & t_alloc;
 	t_mrob_tail.ldst = t_uop.dst_valid ? t_uop.dst[6:0] : 'd0;
@@ -2204,6 +2231,7 @@ module core(clk,
 	t_mrob_next_tail.is_indirect = (t_alloc_uop2.op == JALR) | (t_alloc_uop2.op == JR);
 	t_mrob_next_tail.is_crack_lo = (t_alloc_uop2.op == CMOV_LO);
 	t_mrob_next_tail.bpu_idx = t_alloc_uop2.bpu_idx;
+	t_mrob_next_tail.oldest_first = t_alloc_uop2.oldest_first;
 	t_mrob_next_tail.valid_dst = t_uop2.dst_valid;
 	t_mrob_next_tail.ldst = t_uop2.dst[6:0];
 	t_mrob_next_tail.pdst = n_prf_entry2;
@@ -2970,7 +2998,7 @@ module core(clk,
     * uops the decode queue offers; t_td_be0/1 = why an offered slot did not
     * allocate:
     *   1 ROB full  2 uop queue full  3 free list short  4 oldest-first pending
-    *   (axpcore has none: always 0)  5 pending fault  6 other  7 pairing rule
+    *   (hw_mfpr, dtb-fill hw_mtpr)  5 pending fault  6 other  7 pairing rule
     *   (slot 1 only: serializing second uop) */
    wire [1:0] w_td_avail = t_dq_empty ? 2'd0 : (t_dq_next_empty ? 2'd1 : 2'd2);
    logic [2:0] t_td_be0, t_td_be1;
@@ -2983,6 +3011,7 @@ module core(clk,
 	     t_td_be0 = t_rob_full ? 3'd1 :
 			t_uq_full ? 3'd2 :
 			!t_enough_iprfs ? 3'd3 :
+			r_oldest_first_pending ? 3'd4 :
 			r_pending_fault ? 3'd5 : 3'd6;
 	  end
 	if((w_td_avail == 2'd2) & t_alloc & !t_alloc_two)

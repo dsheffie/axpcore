@@ -438,6 +438,7 @@ endfunction
    
    wire [`PA_WIDTH-1:0]	  w_tlb_pc;
    wire			  w_tlb_hit;
+   wire			  w_itb_retry;
    logic		  t_reload_tlb;
    
    logic 		  t_clear_fq;
@@ -879,6 +880,15 @@ endfunction
 			 n_pc = r_pc;
 			 n_cache_pc = r_cache_pc;
 		      end
+		 end
+	       else if(w_itb_retry & r_req)
+		 begin
+		    /* micro-ITB miss : the 48-way installs the entry this
+		     * cycle; re-present the pc through the turnaround */
+		    n_pc = r_pc;
+		    n_req = 1'b0;
+		    n_miss_pc = r_cache_pc;
+		    n_state = TLB_MISS_TURNAROUND;
 		 end
 	       else if(!w_tlb_hit & r_req)
 		 begin
@@ -1656,9 +1666,11 @@ endfunction
    ev6_ixlate ixlate(
 		     .clk(clk),
 		     .reset(reset),
+		     .req(n_req),
 		     .va(n_cache_pc),
 		     .itb_ctl(itb_ctl),
 		     .hit(w_tlb_hit),
+		     .retry(w_itb_retry),
 		     .pa(w_tlb_pc),
 		     .iacv(w_itb_iacv)
 		     );

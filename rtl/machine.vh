@@ -141,6 +141,11 @@
  * tb_ev6_tlb.cc's N must match for lockstep */
 `define EV6_TB_ENTRIES 48
 
+/* micro-ITB (ev6_ixlate) : a small fully-associative cache of ITB entries
+ * in front of the 48-way, so the 48-way CAM is off the fetch recurrence
+ * (as r9999's itlb.sv micro-ITLB).  a miss costs fetch a one-cycle retry */
+`define EV6_UITB_ENTRIES 2
+
 `define LG_BTB_SZ 7
 
 `define UC_START (64'h40500000)

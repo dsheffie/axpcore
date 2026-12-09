@@ -26,6 +26,10 @@ module ev6_tlb(clk,
 	      hit,
 	      pa,
 	      hit_asm,
+	      hit_tag,
+	      hit_asn,
+	      hit_gh,
+	      hit_pfn,
 	      kre,
 	      ere,
 	      sre,
@@ -59,6 +63,10 @@ module ev6_tlb(clk,
    output logic hit;
    output logic [43:0] pa;
    output logic hit_asm;
+   output logic [34:0] hit_tag;   /* the matched entry, raw : ev6_ixlate's micro-ITB install */
+   output logic [7:0] hit_asn;
+   output logic [1:0] hit_gh;
+   output logic [30:0] hit_pfn;
    output logic kre;
    output logic ere;
    output logic sre;
@@ -131,6 +139,10 @@ module ev6_tlb(clk,
 	hit = t_hit;
 	pa = {t_pfn, va[12:0]};
 	hit_asm = r_asm[t_idx];
+	hit_tag = r_tag[t_idx];
+	hit_asn = r_asn[t_idx];
+	hit_gh = t_gh;
+	hit_pfn = r_pfn[t_idx];
 	kre = r_re[t_idx][0];
 	ere = r_re[t_idx][1];
 	sre = r_re[t_idx][2];

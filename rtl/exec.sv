@@ -148,6 +148,7 @@ module exec(clk,
 	    retired_rob_ptr_two,
 	    head_of_rob_ptr_valid,
 	    head_of_rob_ptr,
+	    retire_iprw_valid,
 	    mtimecmp,
 	    mtimecmp_val,	    
 	    branch_valid,
@@ -278,6 +279,9 @@ module exec(clk,
    input logic [`LG_ROB_ENTRIES-1:0] retired_rob_ptr_two;
    input logic 			     head_of_rob_ptr_valid;
    input logic [`LG_ROB_ENTRIES-1:0] head_of_rob_ptr;
+   /* a DTB_TAG0/PTE0 writer retired last cycle (core.sv is_iprw) : commit
+    * the oldest DTB fill ring entry to the TB */
+   input logic			     retire_iprw_valid;
 
    input logic [63:0]		      mtimecmp;
    input logic			      mtimecmp_val;
@@ -537,6 +541,8 @@ module exec(clk,
    logic [63:0]	       t_ipr_rd;
    logic [63:0]	       t_ipr_wmask;
    logic [7:0]	       t_ipr_widx;
+   logic [63:0]	       w_tl_rd;   /* HW_MFTL : a trap-latched IPR */
+   logic		       r_iprw_commit_d;   /* a DTB fill ring entry committed last cycle */
    logic [63:0]	       t_ipr_wval;
    logic	       t_ipr_unimpl;
    wire		       w_fdiv_free;
@@ -1440,11 +1446,16 @@ module exec(clk,
 				     ? (
 					(t_alu_srcA_match[i] |r_alu_srcA_rdy[i]) & 
 					(t_alu_srcB_match[i] |r_alu_srcB_rdy[i]) &
-					/* r9999 oldest_first : only at the ROB head (hw_mfpr,
-					 * the dtb-fill hw_mtprs; never on sched1, not cheap) */
+					/* r9999 oldest_first : only at the ROB head (hw_mfpr;
+					 * never on sched1, not cheap), and one cycle after the
+					 * DTB fill ring has drained : at the head nothing older
+					 * is in flight and nothing younger is allocated, so the
+					 * only ring writes left are retired ones still
+					 * committing -- an IPR read sees every older write */
 					(!r_alu_sched_uops[i].oldest_first ||
 					 (head_of_rob_ptr_valid &&
-					  (r_alu_sched_uops[i].rob_ptr == head_of_rob_ptr)))
+					  (r_alu_sched_uops[i].rob_ptr == head_of_rob_ptr) &&
+					  !retire_iprw_valid && !r_iprw_commit_d))
 					 ) : 1'b0;
 	     end // always_comb
 	   
@@ -2877,6 +2888,13 @@ module exec(clk,
 	       t_pc = w_pc4;
 	       t_alu_valid = 1'b1;
 	    end
+	  HW_MFTL:
+	    begin
+	       t_result = w_tl_rd;
+	       t_wr_int_prf = 1'b1;
+	       t_pc = w_pc4;
+	       t_alu_valid = 1'b1;
+	    end
 	  RCRS:
 	    begin
 	       t_result = {{(`M_WIDTH-1){1'b0}}, r_intr_flag};
@@ -3185,19 +3203,51 @@ module exec(clk,
    logic r_dtb_op_valid;
    logic [2:0] r_dtb_op;
    logic [63:0] r_dtb_op_data;
+   /* DTB fill ring : hw_mtpr DTB_TAG0/PTE0 (decode_alpha) are not ordered;
+    * each writes its value into its slot (uop.iprw_seq) when it executes,
+    * and the slots commit to the TB in program order as the writers retire
+    * (TAG0 -> OP_TAG, PTE0 -> OP_PTE).  a flush needs nothing here : core
+    * resyncs its alloc sequence and the dead slots are rewritten */
+   logic [63:0] r_iprw_val[4];
+   logic [3:0]	r_iprw_pte;
+   logic [2:0]	r_iprw_commit_seq;
+   wire 	w_iprw_exec = r_start_int & (int_uop.op == HW_MTPR) & (int_uop.imm[7:1] == 7'h10);
+   wire [1:0] 	w_iprw_cidx = r_iprw_commit_seq[1:0];
+   always_ff@(posedge clk)
+     begin
+	if(w_iprw_exec)
+	  begin
+	     r_iprw_val[int_uop.iprw_seq[1:0]] <= t_srcA;
+	     r_iprw_pte[int_uop.iprw_seq[1:0]] <= int_uop.imm[0];
+	  end
+	r_iprw_commit_seq <= reset ? 3'd0 : (r_iprw_commit_seq + (retire_iprw_valid ? 3'd1 : 3'd0));
+	r_iprw_commit_d <= reset ? 1'b0 : retire_iprw_valid;
+     end // always_ff@ (posedge clk)
    always_ff@(posedge clk)
      begin
 	r_dtb_op_valid <= reset ? 1'b0 :
-			  (t_wr_ipr && ((int_uop.imm[7:0] == 8'h20) || (int_uop.imm[7:0] == 8'h21) ||
-					(int_uop.imm[7:0] == 8'h24) || (int_uop.imm[7:0] == 8'ha2) ||
-					(int_uop.imm[7:0] == 8'ha3)));
-	r_dtb_op <= (int_uop.imm[7:0] == 8'h20) ? 3'd0 :
-		    (int_uop.imm[7:0] == 8'h21) ? 3'd1 :
+			  (retire_iprw_valid |
+			   (t_wr_ipr && ((int_uop.imm[7:0] == 8'h24) || (int_uop.imm[7:0] == 8'ha2) ||
+					 (int_uop.imm[7:0] == 8'ha3))));
+	r_dtb_op <= retire_iprw_valid ? {2'd0, r_iprw_pte[w_iprw_cidx]} :
 		    (int_uop.imm[7:0] == 8'ha3) ? 3'd2 :
 		    (int_uop.imm[7:0] == 8'ha2) ? 3'd3 :
 		    3'd4;
-	r_dtb_op_data <= t_srcA;
+	r_dtb_op_data <= retire_iprw_valid ? r_iprw_val[w_iprw_cidx] : t_srcA;
      end // always_ff@ (posedge clk)
+`ifdef VERILATOR
+   /* the other DTB ops (DTB_ASN0, IS0, IA) are serializing : they run with
+    * the ROB empty, long after the last fill committed */
+   always_ff@(negedge clk)
+     begin
+	if(!reset && retire_iprw_valid && t_wr_ipr &&
+	   ((int_uop.imm[7:0] == 8'h24) || (int_uop.imm[7:0] == 8'ha2) || (int_uop.imm[7:0] == 8'ha3)))
+	  begin
+	     $display("exec: DTB fill commit collides with a serializing DTB op");
+	     $finish();
+	  end
+     end
+`endif
    always_comb
      begin
 	dtb_ctl.en = r_pal_en;
@@ -3217,6 +3267,14 @@ module exec(clk,
    assign shadow_en = r_palmode & r_i_ctl[7];          /* SDE[1] */
    assign cm_kernel = ((r_ier_cm & CM_MASK) == 64'd0);
    assign hw_ok = r_palmode | (r_i_ctl[12] & cm_kernel);  /* HWE */
+
+   /* HW_MFTL (decode_alpha) : the six trap-latched IPRs only */
+   assign w_tl_rd = (int_uop.imm[7:0] == IPR_EXC_ADDR) ? r_exc_addr :
+			 (int_uop.imm[7:0] == IPR_IVA_FORM) ? ev6_va_form(r_i_ctl, r_i_ctl[15], r_i_ctl[16], r_exc_addr) :
+			 (int_uop.imm[7:0] == IPR_EXC_SUM) ? r_exc_sum :
+			 (int_uop.imm[7:0] == IPR_MM_STAT) ? r_mm_stat :
+			 (int_uop.imm[7:0] == IPR_VA) ? r_va :
+			 ev6_va_form(r_va_ctl, r_va_ctl[1], r_va_ctl[2], r_va_form_va);
 
    /* hw_mfpr (alpha_interp.cc ipr_read) */
    always_comb
@@ -4183,7 +4241,12 @@ module exec(clk,
 
    always_comb
      begin
-	t_pop_mem_uq = (!t_mem_uq_empty) & ((&r_mem_sched_valid) == 1'b0) & (!t_flash_clear);
+	/* a memory op translates through the DTB : it leaves the (in order)
+	 * mem uq only once every older DTB_TAG0/PTE0 has committed, so it
+	 * never misses on a fill still in flight (a second refill would make a
+	 * duplicate TB entry) */
+	t_pop_mem_uq = (!t_mem_uq_empty) & ((&r_mem_sched_valid) == 1'b0) & (!t_flash_clear) &
+		       (t_mem_uq.iprw_seq == r_iprw_commit_seq);
      end
 
    /* restart color (rv64core's r_restart_counter, 1 bit) */

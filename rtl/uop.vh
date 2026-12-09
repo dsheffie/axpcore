@@ -203,7 +203,8 @@ typedef enum logic [7:0]
    FEN, //FP instruction with PCTX[FPE] clear : FEN trap (HRM 6.8.2)
    II, //illegal instruction
    RCRS, //rc / rs : Ra <- intr_flag, intr_flag <- imm[0] (ARM 4.12), serializing
-   MB //mb : serializing, and waits for the l1d to go quiet (ARM 5.5.4)
+   MB, //mb : serializing, and waits for the l1d to go quiet (ARM 5.5.4)
+   HW_MFTL //Ra <- a trap-latched IPR (EXC_ADDR IVA_FORM EXC_SUM MM_STAT VA VA_FORM) : unordered
    } opcode_t;
 
 function logic uses_mul(opcode_t op);
@@ -262,6 +263,10 @@ typedef struct packed {
    logic [7:0]		       fpq;
    /* addl/v addq/v subl/v subq/v mull/v mulq/v : integer overflow traps */
    logic 		       ovf_trap;
+   /* DTB fill ring (core.sv r_iprw_alloc_seq) : the DTB_TAG0/PTE0 writers
+    * allocated before this uop.  a DTB writer's own slot; a memory op waits
+    * in the mem uq until every older DTB write has committed */
+   logic [2:0]		       iprw_seq;
 `ifdef ENABLE_CYCLE_ACCOUNTING
    logic [63:0] 	    fetch_cycle;
    logic [63:0]		    uuid;

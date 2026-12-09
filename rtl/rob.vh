@@ -66,6 +66,8 @@ typedef struct packed {
    logic	is_crack_lo;
    /* oldest_first (uop.vh) : clears r_oldest_first_pending at retire */
    logic	oldest_first;
+   /* a DTB_TAG0/PTE0 hw_mtpr : commits from exec's ring at retire */
+   logic	is_iprw;
    logic [`LG_BPU_TBL_SZ-1:0] bpu_idx;
    
    logic [6:0] ldst;   /* arch 0-71 (PALshadow 64-71) */

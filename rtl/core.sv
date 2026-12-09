@@ -781,6 +781,18 @@ module core(clk,
    
    uop_t t_uop, t_dec_uop, t_alloc_uop;
    uop_t t_uop2, t_dec_uop2, t_alloc_uop2;
+   /* DTB fill ring (decode_alpha hw_mtpr DTB_TAG0/PTE0) : exec holds the
+    * values; core counts writers allocated / retired (r9999's CP0 sequence).
+    * one writer allocated and one retired per cycle; a flush drops every
+    * un-retired writer, so alloc resyncs to retire */
+   localparam N_IPRW = 4;
+   wire 	w_uop_iprw = (t_uop.op == HW_MTPR) & (t_uop.imm[7:1] == 7'h10);
+   wire 	w_uop2_iprw = (t_uop2.op == HW_MTPR) & (t_uop2.imm[7:1] == 7'h10);
+   logic [2:0] 	r_iprw_alloc_seq, n_iprw_alloc_seq;
+   logic [2:0] 	r_iprw_retire_seq, n_iprw_retire_seq;
+   logic 	r_retire_iprw_valid;
+   wire [2:0] 	w_iprw_inflight = r_iprw_alloc_seq - r_iprw_retire_seq;
+   wire 	w_iprw_full = (w_iprw_inflight == N_IPRW);
       
    assign insn_ack = !t_dq_full && insn_valid && (r_state == ACTIVE) &&
 		     (w_dec_is_cmov ? !t_dq_next_full : 1'b1);
@@ -944,9 +956,15 @@ module core(clk,
 	     r_tval <= 'd0;
 	     r_pending_fault <= 1'b0;
 	     r_oldest_first_pending <= 1'b0;
+	     r_iprw_alloc_seq <= 3'd0;
+	     r_iprw_retire_seq <= 3'd0;
+	     r_retire_iprw_valid <= 1'b0;
 	  end
 	else
 	  begin
+	     r_iprw_alloc_seq <= n_iprw_alloc_seq;
+	     r_iprw_retire_seq <= n_iprw_retire_seq;
+	     r_retire_iprw_valid <= t_retire & t_mrob_head.is_iprw;
 	     r_mode64 <= n_mode64;
 	     r_state <= n_state;
 	     r_irq <= n_irq;
@@ -1353,11 +1371,13 @@ module core(clk,
 				   & !r_oldest_first_pending
 				   & !t_uq_full
 				   & !t_dq_empty					
-				   & t_enough_iprfs;
+				   & t_enough_iprfs
+				   & !(w_uop_iprw & w_iprw_full);
 			 
 			 t_alloc_two = t_alloc
 				       & !t_uop.oldest_first
 				       & !t_uop2.oldest_first
+				       & !w_uop2_iprw   /* one DTB fill writer per cycle */
 				       & !t_uop2.serializing_op
 				       & !t_dq_next_empty 
 				       & !t_rob_next_full
@@ -1371,6 +1391,7 @@ module core(clk,
 				   & !t_rob_head.faulted
 				   & !t_rob_head.mark_page_dirty
 		    		   & !t_rob_next_head.faulted 				    
+				   & !t_mrob_next_head.is_iprw   /* one DTB fill commit per cycle */
 		    		   & t_rob_head_complete
 		    		   & t_rob_next_head_complete
 				   & (t_mrob_head.is_br   ? !t_mrob_next_head.is_br : 1'b1)
@@ -1420,12 +1441,14 @@ module core(clk,
 				   && !r_oldest_first_pending
 				   && !t_uq_full
 				   && !t_dq_empty
-				   && t_enough_iprfs;
+				   && t_enough_iprfs
+				   && !(w_uop_iprw & w_iprw_full);
 			 
 			 
 			 t_alloc_two = t_alloc
 				       & !t_uop.oldest_first
 				       & !t_uop2.oldest_first
+				       & !w_uop2_iprw   /* one DTB fill writer per cycle */
 				       & !t_uop2.serializing_op
 				       & !t_dq_next_empty 
 				       & !t_rob_next_full
@@ -1724,6 +1747,13 @@ module core(clk,
 	  end
      end // always_comb
 
+   always_comb
+     begin
+	n_iprw_retire_seq = r_iprw_retire_seq + ((t_retire & t_mrob_head.is_iprw) ? 3'd1 : 3'd0);
+	n_iprw_alloc_seq = t_clr_rob ? n_iprw_retire_seq :
+			   (r_iprw_alloc_seq + ((t_alloc & w_uop_iprw) ? 3'd1 : 3'd0));
+     end // always_comb
+
       
    always_ff@(posedge clk)
      begin
@@ -1835,6 +1865,8 @@ module core(clk,
 	t_alloc_uop.srcB = w_rn_srcB_1;
 	t_alloc_uop2.srcA = w_rn_srcA_2;
 	t_alloc_uop2.srcB = w_rn_srcB_2;
+	t_alloc_uop.iprw_seq = r_iprw_alloc_seq;
+	t_alloc_uop2.iprw_seq = r_iprw_alloc_seq + (w_uop_iprw ? 3'd1 : 3'd0);
 `ifdef ENABLE_CYCLE_ACCOUNTING	
 	t_alloc_uop.uuid = r_uuid;
 	t_alloc_uop2.uuid = r_uuid + 'd1;
@@ -2216,6 +2248,7 @@ module core(clk,
 	t_mrob_tail.is_crack_lo = (t_alloc_uop.op == CMOV_LO);
 	t_mrob_tail.bpu_idx = t_alloc_uop.bpu_idx;
 	t_mrob_tail.oldest_first = t_alloc_uop.oldest_first;
+	t_mrob_tail.is_iprw = w_uop_iprw;
 	
 	t_mrob_tail.valid_dst = t_uop.dst_valid & t_alloc;
 	t_mrob_tail.ldst = t_uop.dst_valid ? t_uop.dst[6:0] : 'd0;
@@ -2232,6 +2265,7 @@ module core(clk,
 	t_mrob_next_tail.is_crack_lo = (t_alloc_uop2.op == CMOV_LO);
 	t_mrob_next_tail.bpu_idx = t_alloc_uop2.bpu_idx;
 	t_mrob_next_tail.oldest_first = t_alloc_uop2.oldest_first;
+	t_mrob_next_tail.is_iprw = w_uop2_iprw;
 	t_mrob_next_tail.valid_dst = t_uop2.dst_valid;
 	t_mrob_next_tail.ldst = t_uop2.dst[6:0];
 	t_mrob_next_tail.pdst = n_prf_entry2;
@@ -2836,6 +2870,7 @@ module core(clk,
 	   .retired_rob_ptr(retired_rob_ptr),
 	   .retired_rob_ptr_two(retired_rob_ptr_two),
 	   .head_of_rob_ptr_valid(head_of_rob_ptr_valid),
+	   .retire_iprw_valid(r_retire_iprw_valid),
 	   .head_of_rob_ptr(head_of_rob_ptr),
 	   .mtimecmp(mtimecmp),
 	   .mtimecmp_val(mtimecmp_val),	     	   

@@ -94,6 +94,10 @@ module decode_alpha(
    /* CALL_PAL's linkage register is PALshadow r23 whatever SDE says */
    wire [`LG_PRF_ENTRIES-1:0] w_shadow_r23 = {{SP{1'b0}}, 1'b1, 3'd0, 3'd7};
    wire [7:0]	w_pal_func = insn[7:0];
+   /* hw_mfpr of a trap-latched IPR -> HW_MFTL */
+   wire 	w_mfpr_trap_latched = (insn[15:8] == 8'h06) | (insn[15:8] == 8'h07) |
+				      (insn[15:8] == 8'h0f) | (insn[15:8] == 8'h27) |
+				      (insn[15:8] == 8'hc2) | (insn[15:8] == 8'hc3);
    /* the 21264 FP instructions (alpha_interp.cc ev6_is_fp) : FP operate
     * 0x14-0x17, FP loads / stores 0x20-0x27, FP branches 0x31-0x37 except
     * 0x34 (bsr), ftoit / ftois.  the fault / irq slot parks on opcode 0x01.
@@ -183,6 +187,7 @@ module decode_alpha(
 	uop.is_fp = w_is_fp;
 	uop.fpq = {insn[15:13], insn[4:0]};
 	uop.ovf_trap = 1'b0;
+	uop.iprw_seq = 3'd0;
 	uop.is_store = 1'b0;
 `ifdef ENABLE_CYCLE_ACCOUNTING
 	uop.fetch_cycle = fetch_cycle;
@@ -231,16 +236,24 @@ module decode_alpha(
 	    begin
 	       if(hw_ok)
 		 begin
-		    uop.op = HW_MFPR;
+		    /* the trap-latched IPRs (EXC_ADDR, IVA_FORM, EXC_SUM,
+		     * MM_STAT, VA, VA_FORM : what the TB-miss handlers read) are
+		     * constant for a whole PAL entry -- the hardware writes them
+		     * only at a trap, which clears the ROB, and what they derive
+		     * from (I_CTL, VA_CTL) only a serializing hw_mtpr writes --
+		     * so they are their own uop, read with no ordering */
+		    uop.op = w_mfpr_trap_latched ? HW_MFTL : HW_MFPR;
 		    uop.dst = ra;
 		    uop.dst_valid = !w_ra_is_z;
 		    uop.imm = {8'd0, insn[15:8]};
 		    /* r9999 oldest_first (8e7080f) : read at the ROB head, no
 		     * drain before or restart after.  The IPRs the hardware
 		     * writes (VA, MM_STAT, EXC_ADDR, EXC_SUM) change only at a
-		     * trap, which clears the ROB; every hw_mtpr is oldest_first
-		     * or serializing, so it is done before this can issue */
-		    uop.oldest_first = 1'b1;
+		     * trap, which clears the ROB; every hw_mtpr is serializing
+		     * or a DTB fill ring write, and exec issues an oldest_first
+		     * uop only a cycle after the ring has drained, so every
+		     * older IPR write is done before this can issue */
+		    uop.oldest_first = !w_mfpr_trap_latched;
 		    uop.is_int = 1'b1;
 		 end
 	    end
@@ -252,14 +265,20 @@ module decode_alpha(
 		    uop.srcA = rb;
 		    uop.srcA_valid = 1'b1;
 		    uop.imm = {8'd0, insn[15:8]};
-		    if((insn[15:8] == 8'h20) || (insn[15:8] == 8'h21) ||
-		       (insn[15:8] == 8'ha0) || (insn[15:8] == 8'ha1))
+		    if((insn[15:8] == 8'h20) || (insn[15:8] == 8'h21))
 		      begin
-			 /* DTB_TAG0/PTE0/TAG1/PTE1 (the dtb-miss fill) : written
-			  * at the ROB head (oldest_first), nothing younger is
-			  * allocated until it retires, and a fill changes neither
-			  * decode nor fetch -- so no drain and no restart */
-			 uop.oldest_first = 1'b1;
+			 /* DTB_TAG0/PTE0 (the dtb-miss fill) : renamed into exec's
+			  * DTB fill ring at execute, committed to the TB in order
+			  * at retire (core.sv is_iprw).  nothing reads them back,
+			  * and the only other consumer -- a younger D-stream
+			  * translation -- waits on uop.iprw_seq in the mem uq */
+		      end
+		    else if((insn[15:8] == 8'ha0) || (insn[15:8] == 8'ha1))
+		      begin
+			 /* DTB_TAG1/PTE1 : array 1 is never looked up, so nothing
+			  * can observe these writes */
+			 uop.op = NOP;
+			 uop.srcA_valid = 1'b0;
 		      end
 		    else
 		      begin

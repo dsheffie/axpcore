@@ -249,20 +249,23 @@ module l1i_2way(clk,
    wire [127:0]				    w_array_out0, w_array_out1;   
    
 
-   insn_fetch_t r_fq[N_FQ_ENTRIES-1:0];
+   /* 2-wide fetch queue in two banks: entry i lives in bank i[0] at row i>>1.  The
+    * fetch unit pushes and decode pops at most two consecutive entries, so each
+    * bank sees one write and one read per cycle (1W1R -> LUTRAM). */
+   localparam N_FQ_ROWS = N_FQ_ENTRIES/2;
+   insn_fetch_t r_fq_b0[N_FQ_ROWS-1:0];
+   insn_fetch_t r_fq_b1[N_FQ_ROWS-1:0];
    
    logic [`LG_FQ_ENTRIES:0] r_fq_head_ptr, n_fq_head_ptr;
    logic [`LG_FQ_ENTRIES:0] r_fq_next_head_ptr, n_fq_next_head_ptr;
    logic [`LG_FQ_ENTRIES:0] r_fq_next_tail_ptr, n_fq_next_tail_ptr;
-   logic [`LG_FQ_ENTRIES:0] r_fq_next3_tail_ptr, n_fq_next3_tail_ptr;
-   logic [`LG_FQ_ENTRIES:0] r_fq_next4_tail_ptr, n_fq_next4_tail_ptr;
    
    logic [`LG_FQ_ENTRIES:0] r_fq_tail_ptr, n_fq_tail_ptr;
    logic 		    r_resteer_bubble, n_resteer_bubble;
    
    
    logic 		    fq_full, fq_next_empty, fq_empty;
-   logic 		    fq_full2, fq_full3, fq_full4;
+   logic 		    fq_full2;
    
    
    logic [(`M_WIDTH-1):0]   r_spec_return_stack [RETURN_STACK_ENTRIES-1:0];
@@ -367,8 +370,6 @@ endfunction
    wire [(`M_WIDTH-1):0]  w_cache_pc4 = r_cache_pc + 'd4;
    wire [(`M_WIDTH-1):0]  w_cache_pc8 = r_cache_pc + 'd8;
    wire [(`M_WIDTH-1):0]  w_cache_pc12 = r_cache_pc + 'd12;
-   wire [(`M_WIDTH-1):0]  w_cache_pc16 = r_cache_pc + 'd16;
-   wire [(`M_WIDTH-1):0]  w_cache_pc20 = r_cache_pc + 'd20;         
 
 
    state_t n_state, r_state;
@@ -430,8 +431,7 @@ endfunction
    logic 		  t_miss, t_hit;
    logic		  t_qual_miss, t_qual_hit;
    
-   logic 		  t_push_insn, t_push_insn2,
-			  t_push_insn3, t_push_insn4;
+   logic 		  t_push_insn, t_push_insn2;
    
    logic		  n_page_fault, r_page_fault;
    logic		  n_tlb_miss, r_tlb_miss;
@@ -451,7 +451,7 @@ endfunction
    
    logic 		  t_update_spec_hist;
    
-   logic [31:0] 	  t_insn_data, t_insn_data2, t_insn_data3, t_insn_data4;
+   logic [31:0] 	  t_insn_data, t_insn_data2;
    logic [`M_WIDTH-1:0]   t_jal_simm, t_br_simm;
    logic 		  t_is_call, t_is_ret;
    logic [`M_WIDTH-1:0]	  t_ret_pc;
@@ -469,7 +469,7 @@ endfunction
    
    localparam PP = (`M_WIDTH-32);
    localparam SEXT = `M_WIDTH-16;
-   insn_fetch_t t_insn, t_insn2, t_insn3, t_insn4;
+   insn_fetch_t t_insn, t_insn2;
    logic [`N_PD_BITS-1:0] t_pd0, t_pd1, t_pd2, t_pd3, t_pd, t_first_pd;
    logic       t_tcb0, t_tcb1, t_tcb2, t_tcb3;
    logic       t_br0,t_br1,t_br2,t_br3;
@@ -507,8 +507,6 @@ endfunction
 	n_fq_head_ptr = r_fq_head_ptr;
 	n_fq_next_head_ptr = r_fq_next_head_ptr;
 	n_fq_next_tail_ptr = r_fq_next_tail_ptr;
-	n_fq_next3_tail_ptr = r_fq_next3_tail_ptr;
-	n_fq_next4_tail_ptr = r_fq_next4_tail_ptr;
 	
 	fq_empty = (r_fq_head_ptr == r_fq_tail_ptr);
 	fq_next_empty = (r_fq_next_head_ptr == r_fq_tail_ptr);
@@ -519,42 +517,21 @@ endfunction
 	fq_full2 = (r_fq_head_ptr != r_fq_next_tail_ptr) &&
 		   (r_fq_head_ptr[`LG_FQ_ENTRIES-1:0] == r_fq_next_tail_ptr[`LG_FQ_ENTRIES-1:0]) || fq_full;
 	
-	fq_full3 = (r_fq_head_ptr != r_fq_next3_tail_ptr) &&
-		   (r_fq_head_ptr[`LG_FQ_ENTRIES-1:0] == r_fq_next3_tail_ptr[`LG_FQ_ENTRIES-1:0]) || fq_full2;
-	
-	fq_full4 = (r_fq_head_ptr != r_fq_next4_tail_ptr) &&
-		   (r_fq_head_ptr[`LG_FQ_ENTRIES-1:0] == r_fq_next4_tail_ptr[`LG_FQ_ENTRIES-1:0]) || fq_full3;
-	
-	insn = r_fq[r_fq_head_ptr[`LG_FQ_ENTRIES-1:0]];
-	insn_two = r_fq[r_fq_next_head_ptr[`LG_FQ_ENTRIES-1:0]];
+	/* head and next_head are consecutive entries, so they sit in opposite banks */
+	insn = r_fq_head_ptr[0] ? r_fq_b1[r_fq_head_ptr[`LG_FQ_ENTRIES-1:1]] :
+	       r_fq_b0[r_fq_head_ptr[`LG_FQ_ENTRIES-1:1]];
+	insn_two = r_fq_next_head_ptr[0] ? r_fq_b1[r_fq_next_head_ptr[`LG_FQ_ENTRIES-1:1]] :
+		   r_fq_b0[r_fq_next_head_ptr[`LG_FQ_ENTRIES-1:1]];
 
-	if(t_push_insn4)
-	  begin
-	     n_fq_tail_ptr = r_fq_tail_ptr + 'd4;
-	     n_fq_next_tail_ptr = r_fq_next_tail_ptr + 'd4;
-	     n_fq_next3_tail_ptr = r_fq_next3_tail_ptr + 'd4;
-	     n_fq_next4_tail_ptr = r_fq_next4_tail_ptr + 'd4;
-	  end
-	else if(t_push_insn3)
-	  begin
-	     n_fq_tail_ptr = r_fq_tail_ptr + 'd3;
-	     n_fq_next_tail_ptr = r_fq_next_tail_ptr + 'd3;
-	     n_fq_next3_tail_ptr = r_fq_next3_tail_ptr + 'd3;
-	     n_fq_next4_tail_ptr = r_fq_next4_tail_ptr + 'd3;
-	  end
-	else if(t_push_insn2)
+	if(t_push_insn2)
 	  begin
 	     n_fq_tail_ptr = r_fq_tail_ptr + 'd2;
 	     n_fq_next_tail_ptr = r_fq_next_tail_ptr + 'd2;
-	     n_fq_next3_tail_ptr = r_fq_next3_tail_ptr + 'd2;
-	     n_fq_next4_tail_ptr = r_fq_next4_tail_ptr + 'd2;
 	  end
 	else if(t_push_insn)
 	  begin
 	     n_fq_tail_ptr = r_fq_tail_ptr + 'd1;
 	     n_fq_next_tail_ptr = r_fq_next_tail_ptr + 'd1;
-	     n_fq_next3_tail_ptr = r_fq_next3_tail_ptr + 'd1;
-	     n_fq_next4_tail_ptr = r_fq_next4_tail_ptr + 'd1;
 	  end
 	
 	if(insn_ack && !insn_ack_two)
@@ -569,36 +546,51 @@ endfunction
 	  end
      end // always_comb
 
+   /* bank write port: the tail entry goes to bank tail[0]; a second push goes to
+    * the other bank at next_tail's row */
+   logic 		  t_fq_wr0, t_fq_wr1;
+   logic [`LG_FQ_ENTRIES-2:0] t_fq_wr_row0, t_fq_wr_row1;
+   insn_fetch_t t_fq_wr_data0, t_fq_wr_data1;
+   always_comb
+     begin
+	t_fq_wr0 = 1'b0;
+	t_fq_wr1 = 1'b0;
+	t_fq_wr_row0 = r_fq_tail_ptr[`LG_FQ_ENTRIES-1:1];
+	t_fq_wr_row1 = r_fq_tail_ptr[`LG_FQ_ENTRIES-1:1];
+	t_fq_wr_data0 = t_insn;
+	t_fq_wr_data1 = t_insn;
+	if(t_push_insn | t_push_insn2)
+	  begin
+	     if(r_fq_tail_ptr[0])
+	       begin
+		  t_fq_wr1 = 1'b1;
+		  t_fq_wr_row1 = r_fq_tail_ptr[`LG_FQ_ENTRIES-1:1];
+		  t_fq_wr_data1 = t_insn;
+		  t_fq_wr0 = t_push_insn2;
+		  t_fq_wr_row0 = r_fq_next_tail_ptr[`LG_FQ_ENTRIES-1:1];
+		  t_fq_wr_data0 = t_insn2;
+	       end
+	     else
+	       begin
+		  t_fq_wr0 = 1'b1;
+		  t_fq_wr_row0 = r_fq_tail_ptr[`LG_FQ_ENTRIES-1:1];
+		  t_fq_wr_data0 = t_insn;
+		  t_fq_wr1 = t_push_insn2;
+		  t_fq_wr_row1 = r_fq_next_tail_ptr[`LG_FQ_ENTRIES-1:1];
+		  t_fq_wr_data1 = t_insn2;
+	       end
+	  end
+     end // always_comb
+
    always_ff@(posedge clk)
      begin
-	if(t_push_insn)
+	if(t_fq_wr0)
 	  begin
-	     //$display("t_insn.pc = %x, t_clear_fq=%b", t_insn.pc,t_clear_fq);
-	     r_fq[r_fq_tail_ptr[`LG_FQ_ENTRIES-1:0]] <= t_insn;
+	     r_fq_b0[t_fq_wr_row0] <= t_fq_wr_data0;
 	  end
-	else if(t_push_insn2)
+	if(t_fq_wr1)
 	  begin
-	     //$display("t_insn.pc = %x, t_clear_fq=%b", t_insn.pc,t_clear_fq);
-	     //$display("t_insn2.pc = %x", t_insn2.pc);	     
-	     r_fq[r_fq_tail_ptr[`LG_FQ_ENTRIES-1:0]] <= t_insn;
-	     r_fq[r_fq_next_tail_ptr[`LG_FQ_ENTRIES-1:0]] <= t_insn2;
-	  end
-	else if(t_push_insn3)
-	  begin
-	     //$display("t_insn.pc = %x, t_clear_fq=%b", t_insn.pc,t_clear_fq);	     	     
-	     //$display("t_insn2.pc = %x", t_insn2.pc);
-	     //$display("t_insn3.pc = %x", t_insn3.pc);	     	     	     
-	     r_fq[r_fq_tail_ptr[`LG_FQ_ENTRIES-1:0]] <= t_insn;
-	     r_fq[r_fq_next_tail_ptr[`LG_FQ_ENTRIES-1:0]] <= t_insn2;
-	     r_fq[r_fq_next3_tail_ptr[`LG_FQ_ENTRIES-1:0]] <= t_insn3;	  	     
-	  end
-	else if(t_push_insn4)
-	  begin
-	     //$display("cycle %d t_insn4.pc = %x, idx = %x, t_take_br = %b", r_cycle, t_insn4.pc, r_pht_idx, t_take_br);	     	     	     
-	     r_fq[r_fq_tail_ptr[`LG_FQ_ENTRIES-1:0]] <= t_insn;
-	     r_fq[r_fq_next_tail_ptr[`LG_FQ_ENTRIES-1:0]] <= t_insn2;
-	     r_fq[r_fq_next3_tail_ptr[`LG_FQ_ENTRIES-1:0]] <= t_insn3;
-	     r_fq[r_fq_next4_tail_ptr[`LG_FQ_ENTRIES-1:0]] <= t_insn4;	  	     	     
+	     r_fq_b1[t_fq_wr_row1] <= t_fq_wr_data1;
 	  end
      end // always_ff@ (posedge clk)
 
@@ -695,8 +687,6 @@ endfunction
 	
 	t_insn_data  = select_cl32(w_array, t_insn_idx);
 	t_insn_data2 = select_cl32(w_array, t_insn_idx + 2'd1);
-	t_insn_data3 = select_cl32(w_array, t_insn_idx + 2'd2);
-	t_insn_data4 = select_cl32(w_array, t_insn_idx + 2'd3);
 
 	r_pht_out = t_insn_idx == 2'd0 ? t_pht_pred_vec[1:0] :
 		    t_insn_idx == 2'd1 ? t_pht_pred_vec[3:2] :
@@ -778,8 +768,6 @@ endfunction
 	t_clear_fq = 1'b0;
 	t_push_insn = 1'b0;
 	t_push_insn2 = 1'b0;
-	t_push_insn3 = 1'b0;
-	t_push_insn4 = 1'b0;
 	
 	t_take_br = 1'b0;
 	t_take_br0 = 1'b0;
@@ -921,25 +909,10 @@ endfunction
 	       else if(t_hit && !fq_full)
 		 begin
 		    t_qual_hit = 1'b1;
-		    if((t_taken_branch_idx == 'd3) & !fq_full4 & (t_first_pd == 'd1 | t_first_pd == 'd3))
-		      begin
-			 t_update_spec_hist = 1'b1;
-			 t_push_insn4 = 1'b1;
-			 t_is_cflow = 1'b1;
-			 t_take_br = 1;
-			 n_pc = w_cache_pc12 + ((t_first_pd=='d3)? t_j_disp :	t_br_disp);
-			 //$display("branch = %x, n_pc = %x", w_cache_pc12, n_pc);
-		      end // if ((t_taken_branch_idx == 'd3) & !fq_full4)
-		    else if((t_taken_branch_idx == 'd2) & !fq_full3 & (t_first_pd == 'd1 | t_first_pd == 'd3))
-		      begin
-			 t_update_spec_hist = 1'b1;
-			 t_push_insn3 = 1'b1;
-			 t_is_cflow = 1'b1;
-			 t_take_br = 1;
-			 n_pc = w_cache_pc8 + ((t_first_pd=='d3) ? t_j_disp :t_br_disp);
-			 //$display("branch = %x, n_pc = %x", w_cache_pc8, n_pc);			 
-		      end
-		    else if((t_taken_branch_idx == 'd1) & !fq_full2 & (t_first_pd == 'd1 | t_first_pd == 'd3))
+		    /* [slot 0, taken branch] : slot 0 must not be a branch, so the pair
+		     * shifts exactly one history bit (one bit per branch, as at retire) */
+		    if((t_taken_branch_idx == 'd1) & !fq_full2 & !t_any_branch[0] &
+		       (t_first_pd == 'd1 | t_first_pd == 'd3))
 		      begin
 			 t_update_spec_hist = 1'b1;
 			 t_push_insn2 = 1'b1;
@@ -1005,35 +978,15 @@ endfunction
 		    //initial push multiple logic
 		    if(t_is_cflow==1'b0)
 		      begin
-			 if(t_first_branch == 'd4 && !fq_full4)
-			   begin
-			      t_push_insn4 = 1'b1;
-			      t_cache_idx = r_cache_idx + 'd1;
-			      n_cache_pc = w_cache_pc16;
-			      t_cache_tag = n_cache_pc[(`PA_WIDTH-1):TAG_LSB];
-			      n_pc = w_cache_pc20;
-			      t_update_spec_hist = |t_any_branch;
-			   end
-			 else if(t_first_branch == 'd3 && !fq_full3)
-			   begin
-			      t_push_insn3 = 1'b1;
-			      n_cache_pc = w_cache_pc12;
-			      n_pc = w_cache_pc16;
-			      t_cache_tag = n_cache_pc[(`PA_WIDTH-1):TAG_LSB];
-			      t_update_spec_hist = |t_any_branch;			      
-			      if(t_insn_idx != 0)
-				begin
-				   t_cache_idx = r_cache_idx + 'd1;
-				end
-			      //
-			   end
-			 else if(t_first_branch == 'd2 && !fq_full2)
+			 /* two sequential insns, no predicted-taken cflow among them and
+			  * at most one (not-taken) branch, which shifts in its 0 */
+			 if(t_first_branch >= 'd2 && !fq_full2 && !(t_any_branch[0] & t_any_branch[1]))
 			   begin
 			      t_push_insn2 = 1'b1;
 			      n_cache_pc = w_cache_pc8;
 			      t_cache_tag = n_cache_pc[(`PA_WIDTH-1):TAG_LSB];
 			      n_pc = w_cache_pc12;
-			      t_update_spec_hist = |t_any_branch;
+			      t_update_spec_hist = t_any_branch[0] | t_any_branch[1];
 			      if(t_insn_idx == 2)
 				begin
 				   t_cache_idx = r_cache_idx + 'd1;
@@ -1248,26 +1201,6 @@ endfunction
 `ifdef	ENABLE_CYCLE_ACCOUNTING
 	t_insn2.fetch_cycle = r_cycle;
 `endif
-	t_insn3.insn_bytes = t_insn_data3;
-	t_insn3.page_fault = 1'b0;
-	t_insn3.bad_page_permissions = 1'b0;	
-	t_insn3.pc = w_cache_pc8;
-	t_insn3.pred_target = n_pc;
-	t_insn3.pred = t_taken_branch_idx=='d2;
-	t_insn3.bpu_idx = r_bpu_idx;
-`ifdef	ENABLE_CYCLE_ACCOUNTING
-	t_insn3.fetch_cycle = r_cycle;
-`endif
-	t_insn4.insn_bytes = t_insn_data4;
-	t_insn4.page_fault = 1'b0;
-	t_insn4.bad_page_permissions = 1'b0;	
-	t_insn4.pc = w_cache_pc12;
-	t_insn4.pred_target = n_pc;
-	t_insn4.pred = t_taken_branch_idx=='d3;
-	t_insn4.bpu_idx = r_bpu_idx;
-`ifdef	ENABLE_CYCLE_ACCOUNTING
-	t_insn4.fetch_cycle = r_cycle;
-`endif
      end // always_comb
    
    logic t_wr_valid_ram_en0, t_wr_valid_ram_en1;
@@ -1288,8 +1221,36 @@ endfunction
    
    always_comb
      begin
-	t_bpu_alloc = t_push_insn | t_push_insn2 | t_push_insn3 | t_push_insn4;
+	t_bpu_alloc = t_push_insn | t_push_insn2;
      end
+
+`ifdef VERILATOR
+   /* sim-only: the history a fetch group predicted with must equal the
+    * architectural history when its branch retires */
+   logic [15:0] r_bpu_hist[N_BPU_TBL-1:0];
+   longint	r_hist_chk, r_hist_bad;
+   always_ff@(posedge clk)
+     begin
+	if(t_bpu_alloc)
+	  begin
+	     r_bpu_hist[r_bpu_idx] <= r_last_spec_gbl_hist[15:0];
+	  end
+	if(reset)
+	  begin
+	     r_hist_chk <= 0;
+	     r_hist_bad <= 0;
+	  end
+	else if(branch_pc_valid)
+	  begin
+	     r_hist_chk <= r_hist_chk + 1;
+	     r_hist_bad <= r_hist_bad + ((r_bpu_hist[bpu_idx] != r_arch_gbl_hist[15:0]) ? 1 : 0);
+	  end
+     end // always_ff@ (posedge clk)
+   final
+     begin
+	$display("HISTCHK branches %0d hist_wrong %0d", r_hist_chk, r_hist_bad);
+     end
+`endif
 
    always_ff@(posedge clk)
      begin
@@ -1682,15 +1643,15 @@ endfunction
    always_ff@(negedge clk)
      begin
 	//$display("fe in state %d at cycle %d", r_state, r_cycle);
-	//$display("%b %b %b %b", t_push_insn, t_push_insn2, t_push_insn3, t_push_insn4);
+	//$display("%b %b", t_push_insn, t_push_insn2);
 	record_fetch(t_push_insn ? 32'd1 : 32'd0,
 		     t_push_insn2 ? 32'd1 : 32'd0,
-		     t_push_insn3 ? 32'd1 : 32'd0,
-		     t_push_insn4 ? 32'd1 : 32'd0,
+		     32'd0,
+		     32'd0,
 		     { {(64-`M_WIDTH){1'b0}},t_insn.pc},
 		     { {(64-`M_WIDTH){1'b0}},t_insn2.pc},
-		     { {(64-`M_WIDTH){1'b0}},t_insn3.pc},
-		     { {(64-`M_WIDTH){1'b0}},t_insn4.pc},		     
+		     64'd0,
+		     64'd0,
 		     r_resteer_bubble ? 32'd1 : 32'd0,
 		     fq_full ? 32'd1 : 32'd0);
 	
@@ -1972,8 +1933,6 @@ endfunction
 	     r_fq_head_ptr <= 'd0;
 	     r_fq_next_head_ptr <= 'd1;
 	     r_fq_next_tail_ptr <= 'd1;
-	     r_fq_next3_tail_ptr <= 'd1;
-	     r_fq_next4_tail_ptr <= 'd1;
 	     r_fq_tail_ptr <= 'd0;
 	     r_restart_req <= 1'b0;
 	     r_flush_req <= 1'b0;
@@ -2007,8 +1966,6 @@ endfunction
 	     r_fq_head_ptr <= t_clear_fq ? 'd0 : n_fq_head_ptr;
 	     r_fq_next_head_ptr <= t_clear_fq ? 'd1 : n_fq_next_head_ptr;
 	     r_fq_next_tail_ptr <= t_clear_fq ? 'd1 : n_fq_next_tail_ptr;
-	     r_fq_next3_tail_ptr <= t_clear_fq ? 'd2 : n_fq_next3_tail_ptr;
-	     r_fq_next4_tail_ptr <= t_clear_fq ? 'd3 : n_fq_next4_tail_ptr;
 	     r_fq_tail_ptr <= t_clear_fq ? 'd0 : n_fq_tail_ptr;
 	     r_restart_req <= n_restart_req;
 	     r_flush_req <= n_flush_req;

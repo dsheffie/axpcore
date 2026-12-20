@@ -469,13 +469,11 @@ module core(clk,
 	  end
 	if(t_complete_valid_1)
 	  begin
-	     r_rob_fx[t_complete_bundle_1.rob_ptr[`LG_ROB_ENTRIES-1:0]] <= t_complete_bundle_1.fx;
 	     r_rob_iov[t_complete_bundle_1.rob_ptr[`LG_ROB_ENTRIES-1:0]] <= t_complete_bundle_1.iov;
 	  end
 	if(t_complete_valid_2)
 	  begin
 	     r_rob_fx[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:0]] <= t_complete_bundle_2.fx;
-	     r_rob_iov[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:0]] <= t_complete_bundle_2.iov;
 	  end
 	if(t_take_arith)
 	  begin
@@ -584,7 +582,9 @@ module core(clk,
    wire [`LG_PRF_ENTRIES-1:0] 	    w_fp_ffs0, w_fp_ffs1;
    wire 			    w_fp_b0_full, w_fp_b1_full;
    logic 			    t_enough_fprfs, t_enough_next_fprfs;
-   logic 			    t_free_fp_reg, t_free_fp_reg_two;
+   logic 			    t_free_fp_reg;
+   logic [`LG_PRF_ENTRIES-1:0] 	    t_fp_retire_pdst, t_fp_retire_old_pdst;
+   logic [4:0] 			    t_fp_retire_ldst;
 
    logic [N_ROB_ENTRIES-1:0] 	    uq_wait, mq_wait, fp_uq_wait;
    
@@ -1423,6 +1423,8 @@ module core(clk,
 		    		   & t_rob_head_complete
 		    		   & t_rob_next_head_complete
 				   & (t_mrob_head.is_br   ? !t_mrob_next_head.is_br : 1'b1)
+				   /* one FP destination per cycle, as at allocation */
+				   & !(t_mrob_head.valid_fp_dst & t_mrob_next_head.valid_fp_dst)
 				   /* the arch return stack (l1i) applies one call OR one ret
 				    * per cycle (retired_call/retired_ret, one ret addr), so
 				    * any call/ret pair -- incl. ret+call -- retires singly */
@@ -1929,11 +1931,7 @@ module core(clk,
 	  begin
 	     if(t_free_fp_reg)
 	       begin
-		  r_fp_retire_rat[t_mrob_head.ldst[4:0]] <= t_mrob_head.pdst;
-	       end
-	     if(t_free_fp_reg_two)
-	       begin
-		  r_fp_retire_rat[t_mrob_next_head.ldst[4:0]] <= t_mrob_next_head.pdst;
+		  r_fp_retire_rat[t_fp_retire_ldst] <= t_fp_retire_pdst;
 	       end
 	  end
      end // always_ff@ (posedge clk)
@@ -1995,7 +1993,9 @@ module core(clk,
 	n_retire_prf_free = r_retire_prf_free;
 	n_retire_fp_prf_free = r_retire_fp_prf_free;
 	t_free_fp_reg = 1'b0;
-	t_free_fp_reg_two = 1'b0;
+	t_fp_retire_pdst = t_mrob_head.valid_fp_dst ? t_mrob_head.pdst : t_mrob_next_head.pdst;
+	t_fp_retire_old_pdst = t_mrob_head.valid_fp_dst ? t_mrob_head.old_pdst : t_mrob_next_head.old_pdst;
+	t_fp_retire_ldst = t_mrob_head.valid_fp_dst ? t_mrob_head.ldst[4:0] : t_mrob_next_head.ldst[4:0];
 	
 	n_branch_pc = r_branch_pc;
 	n_target_pc = r_target_pc;
@@ -2023,18 +2023,11 @@ module core(clk,
 	     n_retire_prf_free[{1'b0, t_mrob_next_head.old_pdst[`LG_PRF_ENTRIES-2:0]}] = 1'b1;
 	  end
 
-	if(t_retire & t_mrob_head.valid_fp_dst)
+	if(t_retire & (t_mrob_head.valid_fp_dst | (t_retire_two & t_mrob_next_head.valid_fp_dst)))
 	  begin
 	     t_free_fp_reg = 1'b1;
-	     n_retire_fp_prf_free[t_mrob_head.pdst] = 1'b0;
-	     n_retire_fp_prf_free[t_mrob_head.old_pdst] = 1'b1;
-	  end
-
-	if(t_retire & t_retire_two & t_mrob_next_head.valid_fp_dst)
-	  begin
-	     t_free_fp_reg_two = 1'b1;
-	     n_retire_fp_prf_free[t_mrob_next_head.pdst] = 1'b0;
-	     n_retire_fp_prf_free[t_mrob_next_head.old_pdst] = 1'b1;
+	     n_retire_fp_prf_free[t_fp_retire_pdst] = 1'b0;
+	     n_retire_fp_prf_free[t_fp_retire_old_pdst] = 1'b1;
 	  end
 	
 	if(t_retire)
@@ -2090,7 +2083,10 @@ module core(clk,
      begin
 	t_rob_tail.faulted  = 1'b0;
 	t_rob_tail.mark_page_dirty = 1'b0;
-	t_rob_tail.target_pc = t_alloc_uop.pc + 'd4;
+	/* where a fault restarts.  the int pipes write it again as they complete;
+	 * an FP branch restarts only when mispredicted, so it holds the way it
+	 * was not predicted */
+	t_rob_tail.target_pc = (t_uop.is_fp_uq & t_uop.is_br & !t_uop.br_pred) ? t_uop.rvimm : (t_uop.pc + 'd4);
 		
 	t_rob_tail.has_cause = 1'b0;
 	t_rob_tail.cause = MISALIGNED_FETCH;
@@ -2100,7 +2096,7 @@ module core(clk,
 	t_rob_next_tail.faulted  = 1'b0;
 	t_rob_next_tail.mark_page_dirty = 1'b0;
 
-	t_rob_next_tail.target_pc = t_alloc_uop2.pc + 'd4;
+	t_rob_next_tail.target_pc = (t_uop2.is_fp_uq & t_uop2.is_br & !t_uop2.br_pred) ? t_uop2.rvimm : (t_uop2.pc + 'd4);
 
 	
 	t_rob_next_tail.cause = MISALIGNED_FETCH;
@@ -2458,9 +2454,21 @@ module core(clk,
 	     r_rob[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:0]].faulted <= t_complete_bundle_2.faulted;
 	     // r_rob[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:0]].has_cause <= t_complete_bundle_2.has_cause;
 	     // r_rob[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:0]].cause <= t_complete_bundle_2.cause;
-	     r_rob[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:0]].target_pc <= t_complete_bundle_2.restart_pc;
 	     r_rob[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:0]].take_br <= t_complete_bundle_2.take_br;
-	     r_rob[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:0]].data <= t_complete_bundle_2.data;
+	     /* an FP op writes neither : a branch's target was set at
+	      * allocation, and its result is in the FP register file.  the
+	      * checker does want the result */
+	     if(t_complete_bundle_2.is_int)
+	       begin
+		  r_rob[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:0]].target_pc <= t_complete_bundle_2.restart_pc;
+		  r_rob[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:0]].data <= t_complete_bundle_2.data;
+	       end
+`ifdef VERILATOR
+	     else
+	       begin
+		  r_rob[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:0]].data <= t_complete_bundle_2.data;
+	       end
+`endif
 `ifdef ENABLE_CYCLE_ACCOUNTING
 	     r_rob[t_complete_bundle_2.rob_ptr[`LG_ROB_ENTRIES-1:0]].complete_cycle <= r_cycle;
 `endif
@@ -2823,11 +2831,7 @@ module core(clk,
 	  end
 	if(t_free_fp_reg)
 	  begin
-	     n_fp_prf_free[t_mrob_head.old_pdst] = 1'b1;
-	  end
-	if(t_free_fp_reg_two)
-	  begin
-	     n_fp_prf_free[t_mrob_next_head.old_pdst] = 1'b1;
+	     n_fp_prf_free[t_fp_retire_old_pdst] = 1'b1;
 	  end
      end // always_comb
 

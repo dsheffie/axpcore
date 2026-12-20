@@ -298,6 +298,9 @@ module exec(clk,
    input	      counters_t counters;
    /* declared ahead of first use (strict tools such as XSIM reject use before declaration) */
    wire w_exc_vpte;
+   localparam FP_WB_BITS = `FDIV_LAT + 1;
+   logic t_fp_sched_next_full;
+   logic [FP_WB_BITS-1:0] r_fp_wb_bitvec, n_fp_wb_bitvec;
    
 
    
@@ -322,7 +325,6 @@ module exec(clk,
    logic 			  t_fp_issue, r_fp_iss_valid;
    logic 			  t_fp_sched_empty, t_fp_sched_full;
    wire [63:0] 			  w_fp_srcA, w_fp_srcB, w_fp_mov_src, w_fp_sd_src;
-   logic [`M_WIDTH-1:0] 	  r_fp_pc, r_fp_rvimm;
    logic 			  t_fp_complete, t_wr_fp_prf, t_fp_mispred;
    logic [63:0] 		  t_fp_result;
    logic [`LG_PRF_ENTRIES-1:0] 	  t_fp_dst;
@@ -1234,8 +1236,8 @@ module exec(clk,
    (* ram_style = "distributed" *) logic [WIT_W-1:0] r_wit_odd[N_WIT_BANK];
    logic t_wit_even_we, t_wit_odd_we, t_wit_even_two, t_wit_odd_two;
    uop_t t_wit_even_uop, t_wit_odd_uop;
-   logic [`LG_ROB_ENTRIES-2:0] t_wit_raddr, t_wit_raddr2, t_wit_raddr_fp;
-   logic [WIT_W-1:0] t_wit_rd, t_wit_rd2, t_wit_rd_fp;
+   logic [`LG_ROB_ENTRIES-2:0] t_wit_raddr, t_wit_raddr2;
+   logic [WIT_W-1:0] t_wit_rd, t_wit_rd2;
 
    always_comb
      begin
@@ -1247,10 +1249,8 @@ module exec(clk,
 	t_wit_odd_uop = t_wit_odd_two ? uq_uop_two : uq_uop;
 	t_wit_raddr = t_picked_uop.rob_ptr[`LG_ROB_ENTRIES-1:1];
 	t_wit_raddr2 = t_picked_uop2.rob_ptr[`LG_ROB_ENTRIES-1:1];
-	t_wit_raddr_fp = t_picked_fp_uop.rob_ptr[`LG_ROB_ENTRIES-1:1];
 	t_wit_rd = t_picked_uop.rob_ptr[0] ? r_wit_odd[t_wit_raddr] : r_wit_even[t_wit_raddr];
 	t_wit_rd2 = t_picked_uop2.rob_ptr[0] ? r_wit_odd[t_wit_raddr2] : r_wit_even[t_wit_raddr2];
-	t_wit_rd_fp = t_picked_fp_uop.rob_ptr[0] ? r_wit_odd[t_wit_raddr_fp] : r_wit_even[t_wit_raddr_fp];
      end // always_comb
 
    always_ff@(posedge clk)
@@ -1269,7 +1269,6 @@ module exec(clk,
      begin
 	{r_int_pc, r_int_rvimm, r_int_jmp_imm} <= t_wit_rd;
 	{r_int2_pc, r_int2_rvimm, r_int2_jmp_imm} <= t_wit_rd2;
-	{r_fp_pc, r_fp_rvimm} <= t_wit_rd_fp[WIT_W-1:WIT_W-(2*`M_WIDTH)];   /* FP branches */
      end // always_ff@ (posedge clk)
 
 `ifdef VERILATOR
@@ -2160,7 +2159,6 @@ module exec(clk,
     * a flush empties the scheduler but not the pipe : a picked op runs to
     * completion, so its r_rob_inflight bit clears and DRAIN finishes. */
    localparam FP_SC_DIST = 2;
-   localparam FP_WB_BITS = `FDIV_LAT + 1;
 
    uop_t r_fp_sched_uops[N_FP_SCHED_ENTRIES-1:0];
    logic [N_FP_SCHED_ENTRIES-1:0] r_fp_sched_valid;
@@ -2171,9 +2169,7 @@ module exec(clk,
    logic [N_FP_SCHED_ENTRIES-1:0] t_fp_free_one, t_fp_free_two;
    logic [N_FP_SCHED_ENTRIES-1:0] t_fp_alloc_one, t_fp_alloc_two, t_fp_sched_mask_valid;
    logic [`LG_FP_SCHED_ENTRIES:0] t_fp_free_one_ptr, t_fp_free_two_ptr, t_fp_select_ptr;
-   logic t_fp_sched_next_full;
    logic t_fp_one_srcA_rdy, t_fp_one_srcB_rdy, t_fp_two_srcA_rdy, t_fp_two_srcB_rdy;
-   logic [FP_WB_BITS-1:0] r_fp_wb_bitvec, n_fp_wb_bitvec;
    wire [N_FP_SCHED_ENTRIES-1:0] w_fp_oldest_ready;
 
    find_first_set#(`LG_FP_SCHED_ENTRIES) ffs_fp_free_one( .in(~r_fp_sched_valid),
@@ -2408,11 +2404,9 @@ module exec(clk,
      end // always_ff@ (posedge clk)
 
    /* the single-cycle class */
-   logic [63:0]        t_fp_sc_data, t_fp_pc;
+   logic [63:0]        t_fp_sc_data;
    logic [6:0] 	       t_fp_sc_fx;
    logic 	       t_fp_take_br, t_fp_is_br;
-   wire [63:0] 	       w_fp_pc4;
-   mwidth_add fp_npc (.A(r_fp_pc), .B(64'd4), .Y(w_fp_pc4));
    always_comb
      begin
 	t_fp_sc_data = 64'd0;
@@ -2495,7 +2489,6 @@ module exec(clk,
 	    begin
 	    end
 	endcase // case (r_fp_iss_uop.op)
-	t_fp_pc = t_fp_take_br ? r_fp_rvimm : w_fp_pc4;
      end // always_comb
 
    /* FPCR : written by the serializing mt_fpcr, which runs alone at the head,
@@ -2518,7 +2511,7 @@ module exec(clk,
    logic 	       r_fp_sc_valid, r_fp_sc_dst_valid, r_fp_sc_take_br, r_fp_sc_mispred;
    logic [`LG_ROB_ENTRIES-1:0] r_fp_sc_rob_ptr;
    logic [`LG_PRF_ENTRIES-1:0] r_fp_sc_dst;
-   logic [63:0]        r_fp_sc_data, r_fp_sc_pc;
+   logic [63:0]        r_fp_sc_data;
    logic [6:0] 	       r_fp_sc_fx;
    always_ff@(posedge clk)
      begin
@@ -2527,7 +2520,6 @@ module exec(clk,
 	r_fp_sc_rob_ptr <= r_fp_iss_uop.rob_ptr;
 	r_fp_sc_dst <= r_fp_iss_uop.dst;
 	r_fp_sc_data <= t_fp_sc_data;
-	r_fp_sc_pc <= t_fp_pc;
 	r_fp_sc_fx <= t_fp_sc_fx;
 	r_fp_sc_take_br <= t_fp_take_br;
 	r_fp_sc_mispred <= t_fp_is_br & (r_fp_iss_uop.br_pred != t_fp_take_br);
@@ -2641,11 +2633,6 @@ module exec(clk,
 	     $display("FP: mem result to name %d, not in bank 1", mem_rsp_dst_ptr);
 	     $stop;
 	  end
-	if(!reset && r_fp_iss_valid && ((r_fp_pc != r_fp_iss_uop.pc) || (r_fp_rvimm != r_fp_iss_uop.rvimm)))
-	  begin
-	     $display("WIT: FP pipe table mismatch at rob_ptr %d: pc %x vs %x", r_fp_iss_uop.rob_ptr, r_fp_pc, r_fp_iss_uop.pc);
-	     $stop;
-	  end
      end // always_ff@ (negedge clk)
 `endif
 
@@ -2657,21 +2644,19 @@ module exec(clk,
 	  end
 	else
 	  begin
-	     if(uq_push && uq_uop.fp_dst_valid)
+	     /* core.sv allocates at most one FP destination a cycle, and each
+	      * writer owns a bank */
+	     if((uq_push & uq_uop.fp_dst_valid) | (uq_push_two & uq_uop_two.fp_dst_valid))
 	       begin
-		  r_fp_prf_inflight[uq_uop.dst] <= 1'b1;
-	       end
-	     if(uq_push_two && uq_uop_two.fp_dst_valid)
-	       begin
-		  r_fp_prf_inflight[uq_uop_two.dst] <= 1'b1;
+		  r_fp_prf_inflight[(uq_push & uq_uop.fp_dst_valid) ? uq_uop.dst : uq_uop_two.dst] <= 1'b1;
 	       end
 	     if(mem_rsp_fp_dst_valid)
 	       begin
-		  r_fp_prf_inflight[mem_rsp_dst_ptr] <= 1'b0;
+		  r_fp_prf_inflight[{1'b1, mem_rsp_dst_ptr[`LG_PRF_ENTRIES-2:0]}] <= 1'b0;
 	       end
 	     if(t_wr_fp_prf)
 	       begin
-		  r_fp_prf_inflight[t_fp_dst] <= 1'b0;
+		  r_fp_prf_inflight[{1'b0, t_fp_dst[`LG_PRF_ENTRIES-2:0]}] <= 1'b0;
 	       end
 	  end
      end // always_ff@ (posedge clk)
@@ -4525,6 +4510,48 @@ module exec(clk,
 	end // block: mem_srcA
    endgenerate
 
+   /* source B (store data, int or FP, and ftoix's FP source) : set on the edge
+    * that clears the source's in-flight bit, as its producer writes the
+    * register file, so the read a cycle later sees the value (no bypass) */
+   wire 	w_int_wr = (r_start_int & t_wr_int_prf) | t_mul_complete;
+   wire [`LG_PRF_ENTRIES-1:0] w_int_wr_ptr = t_mul_complete ? w_mul_prf_ptr : int_uop.dst;
+   always_comb
+     begin
+	t_mem_alloc_srcB_match = t_mem_uq.fp_srcB_valid ?
+				 (!r_fp_prf_inflight[t_mem_uq.srcB] |
+				  (t_wr_fp_prf & (t_fp_dst == t_mem_uq.srcB)) |
+				  (mem_rsp_fp_dst_valid & (mem_rsp_dst_ptr == t_mem_uq.srcB))) :
+				 (!r_prf_inflight[t_mem_uq.srcB] |
+				  (w_int_wr & (w_int_wr_ptr == t_mem_uq.srcB)) |
+				  (mem_rsp_dst_valid & (mem_rsp_dst_ptr == t_mem_uq.srcB)) |
+				  (r_start_int2 & t_wr_int_prf2 & (int_uop2.dst == t_mem_uq.srcB)));
+     end // always_comb
+   generate
+      for(genvar i = 0; i < N_MEM_SCHED_ENTRIES; i=i+1)
+	begin : mem_srcB
+	   always_comb
+	     begin
+		t_mem_srcB_match[i] = r_mem_sched_uops[i].fp_srcB_valid ?
+				      ((t_wr_fp_prf & (t_fp_dst == r_mem_sched_uops[i].srcB)) |
+				       (mem_rsp_fp_dst_valid & (mem_rsp_dst_ptr == r_mem_sched_uops[i].srcB))) :
+				      ((w_int_wr & (w_int_wr_ptr == r_mem_sched_uops[i].srcB)) |
+				       (mem_rsp_dst_valid & (mem_rsp_dst_ptr == r_mem_sched_uops[i].srcB)) |
+				       (r_start_int2 & t_wr_int_prf2 & (int_uop2.dst == r_mem_sched_uops[i].srcB)));
+	     end // always_comb
+	   always_ff@(posedge clk)
+	     begin
+		if(t_mem_alloc_entry[i])
+		  begin
+		     r_mem_srcB_rdy[i] <= !(t_mem_uq.srcB_valid | t_mem_uq.fp_srcB_valid) | t_mem_alloc_srcB_match;
+		  end
+		else
+		  begin
+		     r_mem_srcB_rdy[i] <= r_mem_srcB_rdy[i] | t_mem_srcB_match[i];
+		  end
+	     end // always_ff@ (posedge clk)
+	end // block: mem_srcB
+   endgenerate
+
    generate
       for(genvar i = 0; i < N_MEM_SCHED_ENTRIES; i=i+1)
 	begin : mem_rdy
@@ -4535,8 +4562,7 @@ module exec(clk,
 				     !(mem_q_next_full || mem_q_full) && !t_flash_clear &&
 				     (r_mem_srcA_rdy[i] | t_mem_srcA_match[i]) &&
 				     /* ftoix : the FP source, read with no bypass */
-				     !(r_mem_sched_mv[i] && r_mem_sched_uops[i].fp_srcB_valid &&
-				       r_fp_prf_inflight[r_mem_sched_uops[i].srcB]);
+				     !(r_mem_sched_mv[i] && !r_mem_srcB_rdy[i]);
 		t_mem_elig[i] = t_mem_entry_rdy[i] &
 				(r_mem_sched_mv[i] ? 1'b1 :
 				 (t_mem_strict[i] | r_mem_sched_old1[i]) ? ((|r_mem_sched_matrix[i]) == 1'b0) :
@@ -4547,12 +4573,9 @@ module exec(clk,
 		t_mem_cmt_rdy[i] = t_mem_st_live[i] && r_mem_sched_ret[i] && r_mem_sched_sd_ok[i] && !r_mem_sched_cmt[i] &&
 				   ((|(r_mem_sched_matrix[i] & t_mem_st_live & ~r_mem_sched_cmt)) == 1'b0) &&
 				   !(mem_q_next_full || mem_q_full);
-		/* store data source ready : read through the store-data PRF port.
-		 * the inflight bit clears as the producer writes the PRF, so the
-		 * read a cycle later sees the value (no bypass needed) */
+		/* store data source ready : read through the store-data PRF port */
 		t_mem_sd_rdy[i] = t_mem_st_live[i] && !r_mem_sched_sd_sel[i] && !t_flash_clear &&
-				  (r_mem_sched_uops[i].fp_srcB_valid ? !r_fp_prf_inflight[r_mem_sched_uops[i].srcB] :
-				   r_mem_sched_uops[i].srcB_valid ? !r_prf_inflight[r_mem_sched_uops[i].srcB] : 1'b1);
+				  r_mem_srcB_rdy[i];
 		t_mem_st_retire[i] = t_mem_st_live[i] && r_mem_sched_issued[i] && !r_mem_sched_ret[i] &&
 				     ((retired_rob_ptr_valid && (r_mem_sched_uops[i].rob_ptr == retired_rob_ptr)) ||
 				      (retired_rob_ptr_two_valid && (r_mem_sched_uops[i].rob_ptr == retired_rob_ptr_two)));
@@ -5273,8 +5296,9 @@ always_ff@(negedge clk)
 	/* the FP pipe's completion, or int pipe 2 (which holds off for it) */
 	complete_bundle_2.rob_ptr <= t_fp_complete ? t_fp_rob_ptr : int_uop2.rob_ptr;
 	complete_bundle_2.complete <= t_fp_complete | t_alu_valid2;
+	complete_bundle_2.is_int <= !t_fp_complete & t_alu_valid2;
 	complete_bundle_2.faulted <= t_fp_complete ? t_fp_mispred : t_mispred_br2;
-	complete_bundle_2.restart_pc <= t_fp_complete ? r_fp_sc_pc : t_pc_2;
+	complete_bundle_2.restart_pc <= t_pc_2;
 	complete_bundle_2.cause <= MISALIGNED_FETCH;
 	complete_bundle_2.has_cause <= 1'b0;
 	complete_bundle_2.take_br <= t_fp_complete ? (r_fp_sc_valid & r_fp_sc_take_br) : t_take_br2;
@@ -5292,6 +5316,7 @@ always_ff@(negedge clk)
 	  begin
 	     complete_bundle_1.rob_ptr <= t_rob_ptr_out;
 	     complete_bundle_1.complete <= 1'b1;
+	     complete_bundle_1.is_int <= 1'b1;
 	     complete_bundle_1.faulted <= 1'b0;
 	     complete_bundle_1.restart_pc <= 'd0;
 	     complete_bundle_1.cause <= MISALIGNED_FETCH;
@@ -5306,6 +5331,7 @@ always_ff@(negedge clk)
 	  begin
 	     complete_bundle_1.rob_ptr <= int_uop.rob_ptr;
 	     complete_bundle_1.complete <= t_alu_valid;
+	     complete_bundle_1.is_int <= 1'b1;
 	     complete_bundle_1.faulted <= t_mispred_br || t_has_cause;
 	     complete_bundle_1.restart_pc <= t_pc;
 	     complete_bundle_1.cause <= t_cause;
@@ -5329,8 +5355,9 @@ always_ff@(negedge clk)
 	/* the FP pipe's completion, or int pipe 2 (which holds off for it) */
 	complete_bundle_2.rob_ptr = t_fp_complete ? t_fp_rob_ptr : int_uop2.rob_ptr;
 	complete_bundle_2.complete = t_fp_complete | t_alu_valid2;
+	complete_bundle_2.is_int = !t_fp_complete & t_alu_valid2;
 	complete_bundle_2.faulted = t_fp_complete ? t_fp_mispred : t_mispred_br2;
-	complete_bundle_2.restart_pc = t_fp_complete ? r_fp_sc_pc : t_pc_2;
+	complete_bundle_2.restart_pc = t_pc_2;
 	complete_bundle_2.cause = MISALIGNED_FETCH;
 	complete_bundle_2.has_cause = 1'b0;
 	complete_bundle_2.take_br = t_fp_complete ? (r_fp_sc_valid & r_fp_sc_take_br) : t_take_br2;
@@ -5348,6 +5375,7 @@ always_ff@(negedge clk)
 	  begin
 	     complete_bundle_1.rob_ptr = t_rob_ptr_out;
 	     complete_bundle_1.complete = 1'b1;
+	     complete_bundle_1.is_int = 1'b1;
 	     complete_bundle_1.faulted = 1'b0;
 	     complete_bundle_1.restart_pc = 'd0;
 	     complete_bundle_1.cause = MISALIGNED_FETCH;
@@ -5362,6 +5390,7 @@ always_ff@(negedge clk)
 	  begin
 	     complete_bundle_1.rob_ptr = int_uop.rob_ptr;
 	     complete_bundle_1.complete = t_alu_valid;
+	     complete_bundle_1.is_int = 1'b1;
 	     complete_bundle_1.faulted = t_mispred_br || t_has_cause;
 	     complete_bundle_1.restart_pc = t_pc;
 	     complete_bundle_1.cause = t_cause;

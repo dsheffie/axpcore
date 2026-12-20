@@ -81,6 +81,7 @@ typedef struct packed {
 typedef struct packed {
    logic [`LG_ROB_ENTRIES-1:0] rob_ptr;
    logic 		       complete;
+   logic 		       is_int;     /* an int pipe's : restart_pc and data go to the ROB */
    logic 		       faulted;
    logic [`M_WIDTH-1:0]        restart_pc;
    logic 		       take_br;

@@ -14,17 +14,17 @@ the IEEE behaviour do not change.
 | topic | decision |
 |---|---|
 | uop | `fp_srcA_valid`, `fp_srcB_valid`, `fp_dst_valid` beside the int ones, and `is_fp_uq` (goes to the FP queue).  `is_fp` keeps its meaning ("a 21264 FP instruction" : FEN, the retired-FP counter).  A source or destination is int or FP, never both; the FEN fault clears all of them |
-| FP rename | 32-entry `r_fp_alloc_rat` / `r_fp_retire_rat`, 128 names in two banks by writer : bank 0 FP pipe, bank 1 load / ITOF.  At most 32 arch + 32 ROB = 64 names are live, so a bank cannot run dry except transiently.  One FP destination is allocated per cycle (r9999) |
+| FP rename | 32-entry `r_fp_alloc_rat` / `r_fp_retire_rat`, 128 names in two banks by writer : bank 0 FP pipe, bank 1 load / ITOF.  At most 32 arch + 32 ROB = 64 names are live, so a bank cannot run dry except transiently.  One FP destination is allocated, and one retired, per cycle |
 | f31 | never a destination (decode folds it).  Reset maps f31 to phys 0, which reads as zero; f0 gets phys 31 |
 | FP regfile | `fp_regfile.sv`, two single-writer arrays selected by the name's MSB.  Registered read ports : A, B for the FP pipe, one for store / FTOI data |
 | FP scheduler | 8 entries, out of order, oldest ready first : the int scheduler's age matrix and wakeup, filled straight from the core (up to two a cycle, no FIFO in front).  An entry waits for its sources to be written and for the writeback slot of its latency; a divide also for the divider.  mt/mf_fpcr wait until nothing older is left in the scheduler.  No result bypass (below) |
 | FP pipe | arithmetic, compare, cpys*, cvtlq/ql, fcmov, FP branches, mt/mf_fpcr.  One writeback port, reserved by `r_fp_wb_bitvec` at issue.  Completes on `complete_bundle_2`, the port `SECOND_EXEC_PORT` uses; with that define, int pipe 2 is held off on an FP completion cycle |
 | fcmov | stays cracked (CMOV_LO, CMOV_HI); both halves and the predicate bit live in the FP scheduler / pipe |
-| FP branches | resolved in the FP pipe; target and pc+4 come from a third read port of the ROB-indexed wide-immediate table |
+| FP branches | resolved in the FP pipe.  A branch restarts only when mispredicted, so its ROB entry gets that address (the way not predicted) at allocation, and the pipe returns only the direction |
 | FP loads | the LSU as before; `fp_dst` travels with the request and the response, the response writes FP bank 1 |
 | FP stores | address from the int PRF, data (`fp_srcB`) from the FP regfile; STS narrows at capture as today |
 | ITOFT, ITOFS, FTOIT, FTOIS | r9999's `MEM_MOV` : through the LSU and the L1D response port, with no memory access, no dtlb check, no link break.  They may pass older stores (their own LSU class) and free their slot at issue.  This needs the age matrix (e8fc96a); a 1-bit epoch would let a reused slot look older than it is |
-| mt/mf_fpcr | MTFPCR is serializing, so FPCR only changes with nothing else in flight, and it supplies pc+4 as its restart pc.  MFFPCR is not serializing; it issues after every older FP op has |
+| mt/mf_fpcr | MTFPCR is serializing, so FPCR only changes with nothing else in flight, and it restarts at the pc+4 its ROB entry was allocated with.  MFFPCR is not serializing; it issues after every older FP op has |
 | PALshadow | stay int.  Internally arch 32-39 (`N_ARCH_REGS` 40).  The retire port, the checker mirrors and the traces keep the old external numbers (0-31 int, 32-63 FP, 64-71 shadow), translated where they leave the ROB, so `top.cc` does not change |
 | recovery | the same one-cycle copy as the int side : RAT <- retire RAT, free list <- retire free list, on `t_rat_copy`.  FP operations already issued run to completion and write a name that is free by then, as int multiplies do; DRAIN waits for them |
 | int PRF | `LG_PRF_ENTRIES` 8 -> 7 |
@@ -85,10 +85,36 @@ Vivado 2025.1, core_l1d_l1i out of context on the xczu3eg, synthesis only
 | block RAM tiles | 204.5 | 200.5 | 200.5 |
 | WNS | 1.309 | 1.890 | 1.890 |
 
-The split costs the area, not the scheduler.  Part of it is that FP completions
-now drive complete_bundle_2, which is tied off without SECOND_EXEC_PORT : a
-trial that leaves FP results out of the ROB's data field, which only feeds the
-retire trace and the return stack, is 65746 LUTs.
+The first version cost 7200 LUTs.  These steps took most of it back, each one
+synthesized the same way on top of the last :
+
+| | CLB LUTs | over unified |
+|---|---|---|
+| OOO split, as first committed | 67946 | +7242 |
+| 1. FP completions write no data or target pc to the ROB | 64777 | +4073 |
+| 2. one set port and bank-owned clears for r_fp_prf_inflight; ftoix and FP store data wait on a ready bit per LSU entry | 65150 | +4446 |
+| 3. one FP destination retired per cycle | 64298 | +3594 |
+| 4. int store data uses the same ready bit | 61962 | +1258 |
+
+LUTRAM is 3556, flops 30617 and WNS 1.890 after step 4.  Step 4 replaces
+r_prf_inflight lookups the unified core has too, so it is not a saving in the
+split itself.
+
+A single step is not a precise number : a rewrite of one l1d branch that
+changes no logic moved the total by -1870 in this flow and by +840 with the
+clock known to synthesis (it was dropped).  Two checks on the total :
+
+| | unified | first version | after step 4 |
+|---|---|---|---|
+| synthesis above, then placed | 60262, WNS 0.905 | - | 61432, WNS 0.655 |
+| clock known to synthesis, then placed | did not finish | 65536, WNS 1.045 | 58439, WNS 1.397 |
+
+Steps 1, 2 and 4 change no cycle count.  Step 3 moves some programs by 0.1% or
+less; of the loops above only matmul (215708) and mandel (692804) move.
+
+Step 1 : the ROB's data field feeds only the retire trace (retire_reg_data).
+The checker compares it, so simulation still writes it; in synthesis an FP
+pipe result retires with data 0.  FP loads and moves still carry theirs.
 
 ## Future fix : FP result bypass
 
@@ -120,3 +146,7 @@ five cannot change anything :
 * the srcB term of the fp scheduler's same-cycle pair check : the second uop of
   a pair has no fp destination when the first has one, and the only such fp op,
   a branch, reads srcA
+
+The area steps above were checked the same way : 15 more single faults in the
+branch target, the retire pairing, the in-flight set port and the source B
+ready bits, all caught by a generated case.

@@ -59,6 +59,7 @@ typedef struct packed {
    logic	is_call;
    logic	is_irq;
    logic	valid_dst;
+   logic	valid_fp_dst;   /* ldst / pdst / old_pdst name FP registers */
    logic	is_indirect;
    /* first uop of a cracked cmov pair - retires without an
     * architectural retirement event (co-sim sees only the pair's
@@ -70,7 +71,7 @@ typedef struct packed {
    logic	is_iprw;
    logic [`LG_BPU_TBL_SZ-1:0] bpu_idx;
    
-   logic [6:0] ldst;   /* arch 0-71 (PALshadow 64-71) */
+   logic [5:0] ldst;   /* arch 0-39 (PALshadow 32-39), or f0-f31 with valid_fp_dst */
    logic [(`LG_PRF_ENTRIES-1):0] pdst;
    logic [(`LG_PRF_ENTRIES-1):0] old_pdst;
 
@@ -160,6 +161,7 @@ typedef struct packed {
    logic [`LG_ROB_ENTRIES-1:0] rob_ptr;
    logic [`LG_PRF_ENTRIES-1:0] dst_ptr;
    logic 		       dst_valid;
+   logic 		       fp_dst;     /* dst_ptr names the FP register file */
    logic [(`M_WIDTH-1):0]      data;
    logic [(`M_WIDTH-1):0]      pc;
    /* simple load (LBU/LHU/LW/LD/LDS/LL/LLD) or plain store: its LSU entry stays
@@ -189,6 +191,7 @@ typedef struct packed {
    logic [`LG_ROB_ENTRIES-1:0] rob_ptr;
    logic [`LG_PRF_ENTRIES-1:0] dst_ptr;
    logic 		       dst_valid;
+   logic 		       fp_dst;     /* echo of mem_req_t.fp_dst */
    logic 		       bad_addr;   /* misaligned access (echo of mem_req_t.bad_addr) */
    /* DTB faults, in priority order -- PLACEHOLDERS, constant 0 until the 21264 DTB
     * stage replaces the identity translation in l1d.sv and drives them */

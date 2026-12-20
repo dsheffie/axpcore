@@ -61,7 +61,7 @@ module decode_alpha(
     *              illegal opcodes vector to OPCDEC
     *  palmode   - executing PALcode
     *  shadow_en - palmode && I_CTL[SDE1] : r4-r7 / r20-r23 name the
-    *              PALshadow registers, arch 64-71 (HRM 6.6)
+    *              PALshadow registers, arch 32-39 (HRM 6.6)
     *  hw_ok     - the hw_* opcodes are legal (palmode, or kernel with
     *              I_CTL[HWE])
     *  cm_kernel - IER_CM[4:3] == kernel (privileged CALL_PAL) */
@@ -80,19 +80,19 @@ module decode_alpha(
    wire [5:0]	opc = (page_fault|irq|bad_page_permissions) ? 6'h01 : insn[31:26];
 
    localparam ZP = (`LG_PRF_ENTRIES-5);
-   localparam SP = (`LG_PRF_ENTRIES-7);
-   /* PALshadow : with shadow_en, r4-r7 -> arch 64-67 and r20-r23 ->
-    * arch 68-71 ; every other register keeps its number */
+   localparam SP = (`LG_PRF_ENTRIES-6);
+   /* PALshadow : with shadow_en, r4-r7 -> arch 32-35 and r20-r23 ->
+    * arch 36-39 ; every other register keeps its number */
    function automatic logic [`LG_PRF_ENTRIES-1:0] int_reg(input logic [4:0] r, input logic sh);
       logic t_is_sh;
       t_is_sh = sh & ((r[4:2] == 3'b001) | (r[4:2] == 3'b101));
-      int_reg = t_is_sh ? {{SP{1'b0}}, 1'b1, 3'd0, r[4], r[1:0]} : {{ZP{1'b0}}, r};
+      int_reg = t_is_sh ? {{SP{1'b0}}, 1'b1, 2'd0, r[4], r[1:0]} : {{ZP{1'b0}}, r};
    endfunction // int_reg
    wire [`LG_PRF_ENTRIES-1:0] ra = int_reg(insn[25:21], shadow_en);
    wire [`LG_PRF_ENTRIES-1:0] rb = int_reg(insn[20:16], shadow_en);
    wire [`LG_PRF_ENTRIES-1:0] rc = int_reg(insn[4:0], shadow_en);
    /* CALL_PAL's linkage register is PALshadow r23 whatever SDE says */
-   wire [`LG_PRF_ENTRIES-1:0] w_shadow_r23 = {{SP{1'b0}}, 1'b1, 3'd0, 3'd7};
+   wire [`LG_PRF_ENTRIES-1:0] w_shadow_r23 = {{SP{1'b0}}, 1'b1, 2'd0, 3'd7};
    wire [7:0]	w_pal_func = insn[7:0];
    /* hw_mfpr of a trap-latched IPR -> HW_MFTL */
    wire 	w_mfpr_trap_latched = (insn[15:8] == 8'h06) | (insn[15:8] == 8'h07) |
@@ -118,11 +118,11 @@ module decode_alpha(
    wire		w_ra_is_z = (insn[25:21] == 5'd31);
    wire		w_rc_is_z = (insn[4:0] == 5'd31);
 
-   /* fp registers are arch 32-63 (f31 = arch 63, the fp zero) */
-   localparam FZP = (`LG_PRF_ENTRIES-6);
-   wire [`LG_PRF_ENTRIES-1:0] fa = {{FZP{1'b0}}, 1'b1, insn[25:21]};
-   wire [`LG_PRF_ENTRIES-1:0] fb = {{FZP{1'b0}}, 1'b1, insn[20:16]};
-   wire [`LG_PRF_ENTRIES-1:0] fc = {{FZP{1'b0}}, 1'b1, insn[4:0]};
+   /* fp registers : their own rename space, flagged by fp_srcA_valid /
+    * fp_srcB_valid / fp_dst_valid (f31 is the fp zero) */
+   wire [`LG_PRF_ENTRIES-1:0] fa = {{ZP{1'b0}}, insn[25:21]};
+   wire [`LG_PRF_ENTRIES-1:0] fb = {{ZP{1'b0}}, insn[20:16]};
+   wire [`LG_PRF_ENTRIES-1:0] fc = {{ZP{1'b0}}, insn[4:0]};
    /* fp operate : 11-bit function, low 6 bits pick the op, <7:6> the
     * rounding qualifier (0 chopped 1 minus 2 normal 3 dynamic) */
    wire [10:0]	w_ffunc = insn[15:5];
@@ -168,6 +168,9 @@ module decode_alpha(
 	uop.srcB_valid = 1'b0;
 
 	uop.dst_valid = 1'b0;
+	uop.fp_srcA_valid = 1'b0;
+	uop.fp_srcB_valid = 1'b0;
+	uop.fp_dst_valid = 1'b0;
 
 	uop.imm = 16'd0;
 	uop.jmp_imm = {(`M_WIDTH-16){1'b0}};
@@ -184,6 +187,7 @@ module decode_alpha(
 	uop.is_mem = 1'b0;
 	uop.is_int = 1'b0;
 	uop.is_cheap_int = 1'b0;
+	uop.is_fp_uq = 1'b0;
 	uop.is_fp = w_is_fp;
 	uop.fpq = {insn[15:13], insn[4:0]};
 	uop.ovf_trap = 1'b0;
@@ -859,35 +863,38 @@ module decode_alpha(
 	  6'h14: /* ITFP : int -> fp moves (FIX) + sqrt */
 	    begin
 	       uop.dst = fc;
-	       uop.dst_valid = !w_rc_is_z;
-	       uop.is_int = 1'b1;
+	       uop.fp_dst_valid = !w_rc_is_z;
+	       uop.is_fp_uq = 1'b1;
 	       case(w_ffn)
 		 6'h04: /* itofs : Ra<31:0> as an S memory single */
 		   begin
 		      uop.op = ITOFS;
 		      uop.srcA = ra;
 		      uop.srcA_valid = 1'b1;
+		      uop.is_fp_uq = 1'b0;
+		      uop.is_mem = 1'b1;
 		   end
 		 6'h24: /* itoft : Ra raw */
 		   begin
-		      uop.op = ADDI;
+		      uop.op = ITOFT;
 		      uop.srcA = ra;
 		      uop.srcA_valid = 1'b1;
-		      uop.rvimm = 'd0;
+		      uop.is_fp_uq = 1'b0;
+		      uop.is_mem = 1'b1;
 		   end
 		 6'h0b: /* sqrts */
 		   begin
 		      uop.op = FDIV;
 		      uop.imm = {10'd0, w_frq, 4'd3};
 		      uop.srcB = fb;
-		      uop.srcB_valid = 1'b1;
+		      uop.fp_srcB_valid = 1'b1;
 		   end
 		 6'h2b: /* sqrtt */
 		   begin
 		      uop.op = FDIV;
 		      uop.imm = {10'd0, w_frq, 4'd2};
 		      uop.srcB = fb;
-		      uop.srcB_valid = 1'b1;
+		      uop.fp_srcB_valid = 1'b1;
 		   end
 		 default:
 		   begin
@@ -898,17 +905,19 @@ module decode_alpha(
 		 begin
 		    uop.op = NOP;
 		    uop.is_int = 1'b1;
+		    uop.is_mem = 1'b0;
+		    uop.is_fp_uq = 1'b0;
 		 end
 	    end // case: 6'h14
 	  6'h16: /* FLTI : IEEE S/T arithmetic, compares, converts */
 	    begin
 	       uop.dst = fc;
-	       uop.dst_valid = !w_rc_is_z;
+	       uop.fp_dst_valid = !w_rc_is_z;
 	       uop.srcA = fa;
-	       uop.srcA_valid = 1'b1;
+	       uop.fp_srcA_valid = 1'b1;
 	       uop.srcB = fb;
-	       uop.srcB_valid = 1'b1;
-	       uop.is_int = 1'b1;
+	       uop.fp_srcB_valid = 1'b1;
+	       uop.is_fp_uq = 1'b1;
 	       uop.op = FPU;
 	       case(w_ffn)
 		 6'h00: /* adds */
@@ -990,17 +999,18 @@ module decode_alpha(
 		 begin
 		    uop.op = NOP;
 		    uop.is_int = 1'b1;
+		    uop.is_fp_uq = 1'b0;
 		 end
 	    end // case: 6'h16
 	  6'h17: /* FLTL : copies, fp cmov, fpcr, longword converts */
 	    begin
 	       uop.dst = fc;
-	       uop.dst_valid = !w_rc_is_z;
+	       uop.fp_dst_valid = !w_rc_is_z;
 	       uop.srcA = fa;
-	       uop.srcA_valid = 1'b1;
+	       uop.fp_srcA_valid = 1'b1;
 	       uop.srcB = fb;
-	       uop.srcB_valid = 1'b1;
-	       uop.is_int = 1'b1;
+	       uop.fp_srcB_valid = 1'b1;
+	       uop.is_fp_uq = 1'b1;
 	       case(w_ffunc)
 		 11'h010: /* cvtlq */
 		   begin
@@ -1022,17 +1032,17 @@ module decode_alpha(
 		 11'h024: /* mt_fpcr : Fa -> FPCR */
 		   begin
 		      uop.op = MTFPCR;
-		      uop.dst_valid = 1'b0;
-		      uop.srcB_valid = 1'b0;
+		      uop.fp_dst_valid = 1'b0;
+		      uop.fp_srcB_valid = 1'b0;
 		      uop.serializing_op = 1'b1;
 		   end
 		 11'h025: /* mf_fpcr : FPCR -> Fa */
 		   begin
 		      uop.op = w_ra_is_z ? NOP : MFFPCR;
 		      uop.dst = fa;
-		      uop.dst_valid = !w_ra_is_z;
-		      uop.srcA_valid = 1'b0;
-		      uop.srcB_valid = 1'b0;
+		      uop.fp_dst_valid = !w_ra_is_z;
+		      uop.fp_srcA_valid = 1'b0;
+		      uop.fp_srcB_valid = 1'b0;
 		   end
 		 11'h02a: /* fcmoveq : the int cmov crack, fp predicates (imm 8-13) */
 		   begin
@@ -1077,6 +1087,7 @@ module decode_alpha(
 		 begin
 		    uop.op = NOP;
 		    uop.is_int = 1'b1;
+		    uop.is_fp_uq = 1'b0;
 		 end
 	    end // case: 6'h17
 	  6'h18: /* MISC : barriers + rpcc + rc/rs */
@@ -1186,14 +1197,21 @@ module decode_alpha(
 	       case(w_func)
 		 7'h70: /* ftoit (FIX) : Fa -> Rc raw */
 		   begin
-		      uop.op = ADDI;
-		      uop.srcA = fa;
-		      uop.rvimm = 'd0;
+		      uop.op = FTOIT;
+		      uop.srcA_valid = 1'b0;
+		      uop.srcB = fa;
+		      uop.fp_srcB_valid = 1'b1;
+		      uop.is_int = 1'b0;
+		      uop.is_mem = 1'b1;
 		   end
 		 7'h78: /* ftois (FIX) : Fa -> Rc in S memory format, sign-extended */
 		   begin
 		      uop.op = FTOIS;
-		      uop.srcA = fa;
+		      uop.srcA_valid = 1'b0;
+		      uop.srcB = fa;
+		      uop.fp_srcB_valid = 1'b1;
+		      uop.is_int = 1'b0;
+		      uop.is_mem = 1'b1;
 		   end
 		 7'h00: /* sextb */
 		   begin
@@ -1243,13 +1261,14 @@ module decode_alpha(
 		 begin
 		    uop.op = NOP;
 		    uop.is_int = 1'b1;
+		    uop.is_mem = 1'b0;
 		 end
 	    end // case: 6'h1c
 	  6'h22: /* lds */
 	    begin
 	       uop.op = w_ra_is_z ? NOP : LDS;
 	       uop.dst = fa;
-	       uop.dst_valid = !w_ra_is_z;
+	       uop.fp_dst_valid = !w_ra_is_z;
 	       uop.srcA = rb;
 	       uop.srcA_valid = 1'b1;
 	       uop.rvimm = w_disp16;
@@ -1259,7 +1278,7 @@ module decode_alpha(
 	    begin
 	       uop.op = w_ra_is_z ? NOP : LD;
 	       uop.dst = fa;
-	       uop.dst_valid = !w_ra_is_z;
+	       uop.fp_dst_valid = !w_ra_is_z;
 	       uop.srcA = rb;
 	       uop.srcA_valid = 1'b1;
 	       uop.rvimm = w_disp16;
@@ -1271,7 +1290,7 @@ module decode_alpha(
 	       uop.srcA = rb;
 	       uop.srcA_valid = 1'b1;
 	       uop.srcB = fa;
-	       uop.srcB_valid = 1'b1;
+	       uop.fp_srcB_valid = 1'b1;
 	       uop.rvimm = w_disp16;
 	       uop.is_mem = 1'b1;
 	       uop.is_store = 1'b1;
@@ -1282,7 +1301,7 @@ module decode_alpha(
 	       uop.srcA = rb;
 	       uop.srcA_valid = 1'b1;
 	       uop.srcB = fa;
-	       uop.srcB_valid = 1'b1;
+	       uop.fp_srcB_valid = 1'b1;
 	       uop.rvimm = w_disp16;
 	       uop.is_mem = 1'b1;
 	       uop.is_store = 1'b1;
@@ -1403,10 +1422,9 @@ module decode_alpha(
 	    begin
 	       uop.op = FBEQ;
 	       uop.srcA = fa;
-	       uop.srcA_valid = 1'b1;
+	       uop.fp_srcA_valid = 1'b1;
 	       uop.rvimm = w_pc_imm;
-	       uop.is_int = 1'b1;
-	       uop.is_cheap_int = 1'b1;
+	       uop.is_fp_uq = 1'b1;
 	       uop.is_br = 1'b1;
 	       uop.br_pred = insn_pred;
 	    end
@@ -1414,10 +1432,9 @@ module decode_alpha(
 	    begin
 	       uop.op = FBLT;
 	       uop.srcA = fa;
-	       uop.srcA_valid = 1'b1;
+	       uop.fp_srcA_valid = 1'b1;
 	       uop.rvimm = w_pc_imm;
-	       uop.is_int = 1'b1;
-	       uop.is_cheap_int = 1'b1;
+	       uop.is_fp_uq = 1'b1;
 	       uop.is_br = 1'b1;
 	       uop.br_pred = insn_pred;
 	    end
@@ -1425,10 +1442,9 @@ module decode_alpha(
 	    begin
 	       uop.op = FBLE;
 	       uop.srcA = fa;
-	       uop.srcA_valid = 1'b1;
+	       uop.fp_srcA_valid = 1'b1;
 	       uop.rvimm = w_pc_imm;
-	       uop.is_int = 1'b1;
-	       uop.is_cheap_int = 1'b1;
+	       uop.is_fp_uq = 1'b1;
 	       uop.is_br = 1'b1;
 	       uop.br_pred = insn_pred;
 	    end
@@ -1436,10 +1452,9 @@ module decode_alpha(
 	    begin
 	       uop.op = FBNE;
 	       uop.srcA = fa;
-	       uop.srcA_valid = 1'b1;
+	       uop.fp_srcA_valid = 1'b1;
 	       uop.rvimm = w_pc_imm;
-	       uop.is_int = 1'b1;
-	       uop.is_cheap_int = 1'b1;
+	       uop.is_fp_uq = 1'b1;
 	       uop.is_br = 1'b1;
 	       uop.br_pred = insn_pred;
 	    end
@@ -1447,10 +1462,9 @@ module decode_alpha(
 	    begin
 	       uop.op = FBGE;
 	       uop.srcA = fa;
-	       uop.srcA_valid = 1'b1;
+	       uop.fp_srcA_valid = 1'b1;
 	       uop.rvimm = w_pc_imm;
-	       uop.is_int = 1'b1;
-	       uop.is_cheap_int = 1'b1;
+	       uop.is_fp_uq = 1'b1;
 	       uop.is_br = 1'b1;
 	       uop.br_pred = insn_pred;
 	    end
@@ -1458,10 +1472,9 @@ module decode_alpha(
 	    begin
 	       uop.op = FBGT;
 	       uop.srcA = fa;
-	       uop.srcA_valid = 1'b1;
+	       uop.fp_srcA_valid = 1'b1;
 	       uop.rvimm = w_pc_imm;
-	       uop.is_int = 1'b1;
-	       uop.is_cheap_int = 1'b1;
+	       uop.is_fp_uq = 1'b1;
 	       uop.is_br = 1'b1;
 	       uop.br_pred = insn_pred;
 	    end
@@ -1574,8 +1587,10 @@ module decode_alpha(
 	  begin
 	     uop.op = FEN;
 	     uop.dst_valid = 1'b0;
+	     uop.fp_dst_valid = 1'b0;
 	     uop.is_mem = 1'b0;
 	     uop.is_int = 1'b0;
+	     uop.is_fp_uq = 1'b0;
 	     uop.is_store = 1'b0;
 	     uop.is_br = 1'b0;
 	     uop.serializing_op = 1'b0;

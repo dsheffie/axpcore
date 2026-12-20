@@ -6,7 +6,7 @@ OBJ = top.o verilated.o verilated_fst_c.o loadelf.o interpret.o alpha_interp.o e
 # board/ : the ES40 platform model (shared with electric-vlasic's es40_arm)
 VPATH = sim board
 
-SV_SRC = $(addprefix rtl/,core_l1d_l1i.sv core.sv exec.sv decode_alpha.sv alpha_zapper.sv shiftregbit.sv shift_right.sv mul.sv find_first_set.sv l1d.sv machine.vh predecode.sv rob.vh uop.vh ram1r1w.sv ram2r1w.sv popcount.sv count_leading_zeros.sv fair_sched.sv csa.sv rf6r3w.sv reg_ram1rw.sv l2.sv mwidth_add.sv addsub.sv l1i_2way.sv compute_pht_idx.sv clz64.sv ctz64.sv alpha_fp.sv alpha_fp.vh ev6.vh ev6_ixlate.sv ev6_dxlate.sv ev6_tlb.sv)
+SV_SRC = $(addprefix rtl/,core_l1d_l1i.sv core.sv exec.sv decode_alpha.sv alpha_zapper.sv shiftregbit.sv shift_right.sv mul.sv find_first_set.sv l1d.sv machine.vh predecode.sv rob.vh uop.vh ram1r1w.sv ram2r1w.sv popcount.sv count_leading_zeros.sv fair_sched.sv csa.sv rf6r3w.sv fp_regfile.sv reg_ram1rw.sv l2.sv mwidth_add.sv addsub.sv l1i_2way.sv compute_pht_idx.sv clz64.sv ctz64.sv alpha_fp.sv alpha_fp.vh ev6.vh ev6_ixlate.sv ev6_dxlate.sv ev6_tlb.sv)
 
 ifeq ($(UNAME_S),Linux)
 	CXX = clang++-14 -flto

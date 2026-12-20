@@ -18,11 +18,13 @@ sv2v ../rtl/machine.vh ../rtl/rob.vh ../rtl/uop.vh ../rtl/mwidth_add.sv ../rtl/d
 echo "=== sanity: dst_valid must be reachable (flow non-vacuous) ==="
 yosys -p "read_verilog -sv $V; hierarchy -check -top formal_decode; proc; flatten; opt -fast; sat -set dv 1" \
   2>&1 | grep -iE "model found|no model" | head -1
+yosys -p "read_verilog -sv $V; hierarchy -check -top formal_decode; proc; flatten; opt -fast; sat -set fdv 1" \
+  2>&1 | grep -iE "model found|no model" | head -1
 
-echo "=== proof: bad = dst_valid & (dst[4:0]==31) -- must be UNSAT (no model) ==="
+echo "=== proof: bad = (dst_valid | fp_dst_valid) & (dst[4:0]==31), or both valid -- must be UNSAT (no model) ==="
 if yosys -p "read_verilog -sv $V; hierarchy -check -top formal_decode; proc; flatten; opt -fast; sat -set bad 1" \
      2>&1 | grep -qi "no model found"; then
-  echo "PASS: dst_valid |-> dst[4:0] != 31 holds across all 2^32 insns x all inputs"
+  echo "PASS: dst_valid | fp_dst_valid |-> dst[4:0] != 31 holds across all 2^32 insns x all inputs"
   exit 0
 else
   echo "FAIL: found an insn with dst_valid & dst==r31 (see the model above)"

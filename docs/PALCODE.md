@@ -166,8 +166,9 @@ against ES40-Emu running the same ROM/disk.
 - decode_alpha : hw_mfpr / hw_mtpr / hw_ret / hw_ld / hw_st (hw_ok =
   palmode or kernel+HWE), CALL_PAL dispatch with the HRM 6.8.1 OPCDEC
   rules (0xb0 stays the co-sim transport), PALshadow as a decode-time
-  rename : with palmode && SDE1, r4-r7 / r20-r23 are arch 64-71 (RAT
-  72 entries), CALL_PAL links into arch 71 (shadow r23).
+  rename : with palmode && SDE1, r4-r7 / r20-r23 are arch 32-39 (RAT
+  40 entries; 64-71 on the retire port), CALL_PAL links into arch 39
+  (shadow r23).
 - exception entry reuses ARCH_FAULT -> WRITE_CSRS : exec forms
   PAL_BASE + vector, writes EXC_ADDR = pc | palmode.  only OPCDEC is
   routed to PAL so far; other faults still halt the co-sim.

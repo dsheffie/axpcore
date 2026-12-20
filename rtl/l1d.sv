@@ -2026,6 +2026,7 @@ endfunction
 	n_core_mem_rsp.rob_ptr = r_req.rob_ptr;
 	n_core_mem_rsp.dst_ptr = r_req.dst_ptr;
 	n_core_mem_rsp.dst_valid = 1'b0;
+	n_core_mem_rsp.fp_dst = r_req.fp_dst;
 	n_core_mem_rsp.bad_addr = 1'b0;
 	n_core_mem_rsp.mchk = 1'b0;
 	
@@ -2118,6 +2119,7 @@ endfunction
 		    n_core_mem_rsp.data = r_req2.addr;
 		    n_core_mem_rsp.rob_ptr = r_req2.rob_ptr;
 		    n_core_mem_rsp.dst_ptr = r_req2.dst_ptr;
+		    n_core_mem_rsp.fp_dst = r_req2.fp_dst;
 		    n_core_mem_rsp.lsu_hold = r_req2.lsu_hold;
 		    n_core_mem_rsp.lsu_idx = r_req2.lsu_idx;
 		    n_core_mem_rsp.restart_id = r_req2.restart_id;
@@ -2138,6 +2140,13 @@ endfunction
 			  * would fault and need not fetch the line; answer at once with no
 			  * register write and no fault.  (TODO: start a fill on a miss.) */
 			 n_core_mem_rsp.dst_valid = 1'b0;
+			 n_core_mem_rsp_valid = 1'b1;
+		      end
+		    else if(r_req2.op == MEM_MOV)
+		      begin
+			 /* int <-> fp register move (r9999): no memory access and no
+			  * translation, the value rides in addr and is echoed back */
+			 n_core_mem_rsp.dst_valid = r_req2.dst_valid;
 			 n_core_mem_rsp_valid = 1'b1;
 		      end
 		    else if(r_req2.bad_addr)

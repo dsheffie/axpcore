@@ -174,9 +174,9 @@ typedef enum logic [7:0]
    CMOV_LIT, //alpha cmov literal form, single uop : cond(srcA) ? rvimm : srcB(old rc)
    LDQU, //ldq_u : quad load, ea low 3 bits cleared at the agu
    STQU,
-   /* alpha IEEE floating point.  fp registers are arch 32-63 in the
-    * same rename space as the integers (f31 = arch 63 reads zero). */
-   FPU, //pipelined fp op (alpha_fpu in the mul pipe) : imm[3:0] = FOP_*, imm[5:4] = rounding qualifier
+   /* alpha IEEE floating point.  fp registers have their own rename space
+    * and register file (fp_srcA_valid ...; f31 reads zero). */
+   FPU, //pipelined fp op (alpha_fpu) : imm[3:0] = FOP_*, imm[5:4] = rounding qualifier
    FDIV, //iterative divide / sqrt (alpha_fdiv) : imm[1:0] = FDOP_*, imm[5:4] = rounding qualifier
    FCMP, //cmpt{un,eq,lt,le} : imm[1:0] = 0 un 1 eq 2 lt 3 le, true = 2.0
    FCPYS,
@@ -204,7 +204,9 @@ typedef enum logic [7:0]
    II, //illegal instruction
    RCRS, //rc / rs : Ra <- intr_flag, intr_flag <- imm[0] (ARM 4.12), serializing
    MB, //mb : serializing, and waits for the l1d to go quiet (ARM 5.5.4)
-   HW_MFTL //Ra <- a trap-latched IPR (EXC_ADDR IVA_FORM EXC_SUM MM_STAT VA VA_FORM) : unordered
+   HW_MFTL, //Ra <- a trap-latched IPR (EXC_ADDR IVA_FORM EXC_SUM MM_STAT VA VA_FORM) : unordered
+   ITOFT, //Ra -> Fc raw, through the mem pipe (MEM_MOV)
+   FTOIT  //Fa -> Rc raw, through the mem pipe (MEM_MOV)
    } opcode_t;
 
 function logic uses_mul(opcode_t op);
@@ -215,8 +217,6 @@ function logic uses_mul(opcode_t op);
      MULHU:
        x = 1'b1;
      MULW:
-       x = 1'b1;
-     FPU:
        x = 1'b1;
      default:
        x = 1'b0;
@@ -238,6 +238,11 @@ typedef struct packed {
    
    logic [`LG_PRF_ENTRIES-1:0] dst;
    logic 		       dst_valid;
+   /* the same srcA / srcB / dst fields naming FP registers (f0-f31, and after
+    * rename the FP register file).  a field is int or FP, never both */
+   logic 		       fp_srcA_valid;
+   logic 		       fp_srcB_valid;
+   logic 		       fp_dst_valid;
 
    logic [`LG_RET_STACK_ENTRIES-1:0] rsb_ptr;
 
@@ -257,6 +262,7 @@ typedef struct packed {
    logic 		       is_store;
    logic [`LG_BPU_TBL_SZ-1:0]  bpu_idx;   
    logic 		       is_cheap_int;
+   logic 		       is_fp_uq;   /* goes to the FP queue (is_int / is_mem : the other two) */
    logic 		       is_fp;   /* a 21264 FP instruction (alpha_interp ev6_is_fp) */
    /* FP trap qualifiers {/S, /I, /U-or-/V} = func<10:8> and Fc, for the
     * arithmetic trap decision at retire */

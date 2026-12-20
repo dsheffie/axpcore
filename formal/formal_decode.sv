@@ -1,5 +1,6 @@
-// Prove the decoder never emits a valid integer dest of logical r31
-// (the alpha zero register).  This is the invariant that makes a
+// Prove the decoder never emits a valid dest of logical r31 or f31
+// (the alpha zero registers; fp_regfile treats name 0 the same way).
+// Nor a uop with both an integer and an FP dest (they share uop.dst).  This is the invariant that makes a
 // phys-reg-0 write impossible : reset maps r31 -> phys 0 forever and
 // rf6r3w hardwires reads of ptr 0 to zero, so a renamed r31 dest
 // would silently break the zero register.
@@ -16,7 +17,8 @@ module formal_decode(
    input logic [`M_WIDTH-1:0] 	insn_pred_target,
    input logic 			syscall_emu,
    output logic 		dv,     // dst_valid  (sanity: must be reachable =1)
-   output logic 		bad     // dst_valid & (dst[4:0]==31)  (invariant: must be unreachable =1)
+   output logic 		fdv,    // fp_dst_valid  (same)
+   output logic 		bad     // the violation  (invariant: must be unreachable =1)
 );
    uop_t uop;
    decode_alpha dec(
@@ -32,5 +34,7 @@ module formal_decode(
       .uop(uop)
    );
    assign dv  = uop.dst_valid;
-   assign bad = uop.dst_valid & (uop.dst[4:0] == 5'd31);
+   assign fdv = uop.fp_dst_valid;
+   assign bad = ((uop.dst_valid | uop.fp_dst_valid) & (uop.dst[4:0] == 5'd31)) |
+		(uop.dst_valid & uop.fp_dst_valid);
 endmodule

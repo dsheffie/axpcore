@@ -60,9 +60,11 @@
  * bits above it (l1d, l1i_2way, l2 probe colours) */
 `define LG_PG_SZ 13
 
-/* 8: 64 arch registers (r0-r31, f0-f31), each of the 128 rename names
- * has an ALU-bank and a MEM-bank copy */
-`define LG_PRF_ENTRIES 8
+/* physical register names, int and FP files alike.
+ * int (rf6r3w) : 40 arch registers (r0-r31 and 8 PALshadow) over 64 rename
+ *   names, each with an ALU-bank and a MEM-bank copy (the name's MSB)
+ * FP (fp_regfile) : f0-f31 over 64 FP-pipe + 64 mem-pipe names */
+`define LG_PRF_ENTRIES 7
 
 //queue between decode and alloc
 `define LG_DQ_ENTRIES 2
@@ -80,6 +82,9 @@
 /* mem uop queue */
 `define LG_MEM_UQ_ENTRIES 3
 
+/* fp scheduler (out of order, exec.sv) */
+`define LG_FP_SCHED_ENTRIES 3
+
 /* mem data queue */
 
 /* mem uop queue */
@@ -93,12 +98,13 @@
 
 `define MUL_LAT 3
 
-/* alpha_fdiv (iterative fp divide / sqrt) answers FDIV_LAT cycles after it
- * starts, on the multiplier's writeback port; the writeback-slot vector
- * reaches that far */
-`define FDIV_LAT 60
+`define MAX_LAT (`MUL_LAT+3)
 
-`define MAX_LAT (`FDIV_LAT+2)
+/* FP pipe (exec.sv), cycles from the operands to the result : alpha_fpu, and
+ * alpha_fdiv (iterative divide / sqrt).  the FP writeback-slot vector reaches
+ * that far */
+`define FPU_LAT 4
+`define FDIV_LAT 60
 
 
 // l1 cacheline length (in bytes)
@@ -209,6 +215,7 @@ typedef enum logic [5:0] {
    MEM_SCD  = 6'd23,   /* stq_c */
    MEM_INVL = 6'd24,   /* L2 line invalidate (flush_cl inval); a dirty L2 line (or a dirty
                         * other-colour L1D copy found by the alias probe) is written back first */
+   MEM_MOV  = 6'd25,   /* int <-> fp register move (ITOFx / FTOIx): no memory access, addr echoed as data */
    MEM_WB   = 6'd26,   /* writeback-through (flush_cl of a dirty line): L2 hit -> line to DRAM +
                         * invalidate; L2 miss -> the carried data straight to DRAM */
    MEM_SNOOP_INVL = 6'd30, /* DMA-coherence snoop (L2 internal: never from an L1) */

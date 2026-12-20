@@ -53,7 +53,9 @@ static bool classify(uint32_t insn, expect_t *e) {
     case 0x08: case 0x09: /* lda/ldah */
     case 0x10: case 0x11: case 0x12: case 0x13: /* int operates */
     case 0x18: /* misc */
-    case 0x1c: /* sextb/sextw/cix */
+      return true;
+    case 0x1c: /* sextb/sextw/cix, ftoit/ftois (moves through the lsu) */
+      e->is_mem = ((((insn >> 5) & 0x7f) == 0x70) || (((insn >> 5) & 0x7f) == 0x78)) && ((insn & 31) != 31);
       return true;
     default:
       return false; /* unmodeled (fp etc) - decoder should say II */

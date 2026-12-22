@@ -215,7 +215,7 @@ module l1i_2way(clk,
    logic [ITT_W-1:0] 			  t_ittu_ent;
 `endif
    /* direction bits after the TAGE override, in r_pht_out_vec's layout (bit 2k+1 = slot k) */
-   logic [7:0] 				  t_pht_pred_vec;
+   wire  [7:0] 				  w_pht_pred_vec;
 `ifdef ENABLE_TAGE
    /* r9999 mini-TAGE (l1i.sv 9a7e9df/3d0a7ab).  Tagged entry: [16] valid, [15:7] tag,
     * [6:5] slot, [4:2] 3b ctr, [1:0] useful */
@@ -223,7 +223,7 @@ module l1i_2way(clk,
    logic [`LG_TAGE_SZ-1:0] 		  t_t1_n_idx, r_t1_idx, t_t2_n_idx, r_t2_idx;
    logic [`TAGE_TAG_W-1:0] 		  t_t1_n_tag, r_t1_tag, t_t2_n_tag, r_t2_tag;
    logic [T1_W-1:0] 			  r_t1_out, r_t2_out;
-   logic 				  t_t1_hit, t_t2_hit;
+   wire  				  w_t1_hit, w_t2_hit;
    /* fetch-time copies per bpu entry (blind update at retire) */
    logic [`LG_TAGE_SZ-1:0] 		  r_bpu_t1_idx[N_BPU_TBL-1:0], r_bpu_t2_idx[N_BPU_TBL-1:0];
    logic [`TAGE_TAG_W-1:0] 		  r_bpu_t1_tag[N_BPU_TBL-1:0], r_bpu_t2_tag[N_BPU_TBL-1:0];
@@ -690,15 +690,15 @@ endfunction
 	t_insn_data  = select_cl32(w_array, t_insn_idx);
 	t_insn_data2 = select_cl32(w_array, t_insn_idx + 2'd1);
 
-	r_pht_out = t_insn_idx == 2'd0 ? t_pht_pred_vec[1:0] :
-		    t_insn_idx == 2'd1 ? t_pht_pred_vec[3:2] :
-		    t_insn_idx == 2'd2 ? t_pht_pred_vec[5:4] :
-		    t_pht_pred_vec[7:6];
+	r_pht_out = t_insn_idx == 2'd0 ? w_pht_pred_vec[1:0] :
+		    t_insn_idx == 2'd1 ? w_pht_pred_vec[3:2] :
+		    t_insn_idx == 2'd2 ? w_pht_pred_vec[5:4] :
+		    w_pht_pred_vec[7:6];
 	
-	t_tcb0 = (((t_pd0 == 'd1) & (t_pht_pred_vec[1]==1'b0)) | (t_pd0 == 'd0))==1'b0;
-	t_tcb1 = (((t_pd1 == 'd1) & (t_pht_pred_vec[3]==1'b0)) | (t_pd1 == 'd0))==1'b0;
-	t_tcb2 = (((t_pd2 == 'd1) & (t_pht_pred_vec[5]==1'b0)) | (t_pd2 == 'd0))==1'b0;
-	t_tcb3 = (((t_pd3 == 'd1) & (t_pht_pred_vec[7]==1'b0)) | (t_pd3 == 'd0))==1'b0;	
+	t_tcb0 = (((t_pd0 == 'd1) & (w_pht_pred_vec[1]==1'b0)) | (t_pd0 == 'd0))==1'b0;
+	t_tcb1 = (((t_pd1 == 'd1) & (w_pht_pred_vec[3]==1'b0)) | (t_pd1 == 'd0))==1'b0;
+	t_tcb2 = (((t_pd2 == 'd1) & (w_pht_pred_vec[5]==1'b0)) | (t_pd2 == 'd0))==1'b0;
+	t_tcb3 = (((t_pd3 == 'd1) & (w_pht_pred_vec[7]==1'b0)) | (t_pd3 == 'd0))==1'b0;	
 	
 	t_spec_branch_marker = ({1'b1,
 				 t_tcb3,
@@ -751,10 +751,10 @@ endfunction
 	endcase
 
 	t_branch_idx = t_taken_branch_idx[1:0] + t_insn_idx;
-	t_pht_out = t_branch_idx=='d0 ? t_pht_pred_vec[1:0] :
-		    t_branch_idx=='d1 ? t_pht_pred_vec[3:2] :
-		    t_branch_idx=='d2 ? t_pht_pred_vec[5:4] :
-		    t_pht_pred_vec[7:6];
+	t_pht_out = t_branch_idx=='d0 ? w_pht_pred_vec[1:0] :
+		    t_branch_idx=='d1 ? w_pht_pred_vec[3:2] :
+		    t_branch_idx=='d2 ? w_pht_pred_vec[5:4] :
+		    w_pht_pred_vec[7:6];
 	
 	t_first_pd = select_pd(w_jump, t_branch_idx);
 	
@@ -1269,11 +1269,11 @@ endfunction
 `ifdef ENABLE_TAGE
 	     r_bpu_t1_idx[r_bpu_idx] <= r_t1_idx;
 	     r_bpu_t1_tag[r_bpu_idx] <= r_t1_tag;
-	     r_bpu_t1_hit[r_bpu_idx] <= t_t1_hit;
+	     r_bpu_t1_hit[r_bpu_idx] <= w_t1_hit;
 	     r_bpu_t1_ent[r_bpu_idx] <= r_t1_out;
 	     r_bpu_t2_idx[r_bpu_idx] <= r_t2_idx;
 	     r_bpu_t2_tag[r_bpu_idx] <= r_t2_tag;
-	     r_bpu_t2_hit[r_bpu_idx] <= t_t2_hit;
+	     r_bpu_t2_hit[r_bpu_idx] <= w_t2_hit;
 	     r_bpu_t2_ent[r_bpu_idx] <= r_t2_out;
 `endif
 	  end
@@ -1391,10 +1391,30 @@ endfunction
      end
 `endif
 
+`ifdef ENABLE_TAGE
+   /* the prediction reads only flops.  wires, not the always_comb below: an
+    * event-driven sim (XSIM) ping-pongs a shared always_comb with the fetch block.
+    * the longest matching history (t2) wins its slot, then t1, then the PHT */
+   assign w_t1_hit = r_t1_out[16] && (r_t1_out[15:7] == r_t1_tag);
+   assign w_t2_hit = r_t2_out[16] && (r_t2_out[15:7] == r_t2_tag);
+   assign w_pht_pred_vec[0] = r_pht_out_vec[0];
+   assign w_pht_pred_vec[1] = (w_t2_hit && (r_t2_out[6:5] == 2'd0)) ? r_t2_out[4] :
+			      (w_t1_hit && (r_t1_out[6:5] == 2'd0)) ? r_t1_out[4] :
+			      r_pht_out_vec[1];
+   assign w_pht_pred_vec[2] = r_pht_out_vec[2];
+   assign w_pht_pred_vec[3] = (w_t2_hit && (r_t2_out[6:5] == 2'd1)) ? r_t2_out[4] :
+			      (w_t1_hit && (r_t1_out[6:5] == 2'd1)) ? r_t1_out[4] :
+			      r_pht_out_vec[3];
+   assign w_pht_pred_vec[4] = r_pht_out_vec[4];
+   assign w_pht_pred_vec[5] = (w_t2_hit && (r_t2_out[6:5] == 2'd2)) ? r_t2_out[4] :
+			      (w_t1_hit && (r_t1_out[6:5] == 2'd2)) ? r_t1_out[4] :
+			      r_pht_out_vec[5];
+   assign w_pht_pred_vec[6] = r_pht_out_vec[6];
+   assign w_pht_pred_vec[7] = (w_t2_hit && (r_t2_out[6:5] == 2'd3)) ? r_t2_out[4] :
+			      (w_t1_hit && (r_t1_out[6:5] == 2'd3)) ? r_t1_out[4] :
+			      r_pht_out_vec[7];
    always_comb
      begin
-	t_pht_pred_vec = r_pht_out_vec;
-`ifdef ENABLE_TAGE
 	/* index/tag from the same pc + history the PHT read uses, so the registered
 	 * reads line up with r_cache_pc (r9999 folds: 10b index, 9b tag) */
 	t_t1_n_idx = n_cache_pc[`LG_TAGE_SZ+3:4] ^ r_spec_gbl_hist[9:0] ^ {4'd0, r_spec_gbl_hist[15:10]};
@@ -1406,19 +1426,10 @@ endfunction
 	t_t2_n_tag = n_cache_pc[`LG_TAGE_SZ+`TAGE_TAG_W+3:`LG_TAGE_SZ+4] ^ r_spec_gbl_hist[47:39] ^
 		     r_spec_gbl_hist[38:30] ^ r_spec_gbl_hist[29:21] ^ r_spec_gbl_hist[20:12] ^
 		     r_spec_gbl_hist[11:3] ^ {r_spec_gbl_hist[2:0], 6'd0};
-	t_t1_hit = r_t1_out[16] && (r_t1_out[15:7] == r_t1_tag);
-	t_t2_hit = r_t2_out[16] && (r_t2_out[15:7] == r_t2_tag);
-	if(t_t1_hit)
-	  begin
-	     t_pht_pred_vec[{r_t1_out[6:5], 1'b1}] = r_t1_out[4];
-	  end
-	/* longest matching history wins its slot */
-	if(t_t2_hit)
-	  begin
-	     t_pht_pred_vec[{r_t2_out[6:5], 1'b1}] = r_t2_out[4];
-	  end
-`endif
      end // always_comb
+`else
+   assign w_pht_pred_vec = r_pht_out_vec;
+`endif
 
    //compute_pht_idx cpi0 (.pc(n_cache_pc), .hist(r_spec_gbl_hist), .idx(n_pht_idx));
    compute_pht_idx cpi0 (.pc({n_cache_pc[63:4], 4'd0}), .hist(r_spec_gbl_hist), .idx(n_pht_idx));

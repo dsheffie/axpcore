@@ -292,6 +292,8 @@ module exec(clk,
    
 
    input	      counters_t counters;
+   /* declared ahead of first use (strict tools such as XSIM reject use before declaration) */
+   wire w_exc_vpte;
    
 
    
@@ -3161,7 +3163,7 @@ module exec(clk,
    /* the faulting D-stream op (exc_mminfo) at exception entry */
    wire w_exc_dstream = (cause == ALPHA_UNALIGN) | (cause == ALPHA_DTBM) | (cause == ALPHA_DFAULT);
    wire [5:0] w_exc_opc = exc_mminfo[10:5];
-   wire w_exc_vpte = exc_mminfo[15] & (exc_mminfo[13:11] == 3'b010) & (w_exc_opc == 6'h1b);
+   assign w_exc_vpte = exc_mminfo[15] & (exc_mminfo[13:11] == 3'b010) & (w_exc_opc == 6'h1b);
    wire w_exc_double = (cause == ALPHA_DTBM) & w_exc_vpte;
    /* MM_STAT shows hw_ld as 3, hw_st as 7 */
    wire [5:0] w_exc_mm_opc = (w_exc_opc == 6'h1b) ? 6'h03 : (w_exc_opc == 6'h1f) ? 6'h07 : w_exc_opc;

@@ -105,6 +105,9 @@ module l1d(clk,
     * the TB-miss flows itself) */
    input logic			     clr_link_reg;
    output logic			     memq_empty;
+   /* declared ahead of first use (strict tools such as XSIM reject use before declaration) */
+   localparam N_ROB_ENTRIES = (1<<`LG_ROB_ENTRIES);
+   logic [2*N_ROB_ENTRIES-1:0] r_rob_inflight;   /* indexed {restart color, rob_ptr} */
    output logic [N_ROB_ENTRIES-1:0] dbg_rob_inflight;
    input logic 			     drain_ds_complete;
    input logic [(1<<`LG_ROB_ENTRIES)-1:0] dead_rob_mask;
@@ -640,9 +643,7 @@ endfunction
 	  end
      end // always_ff@ (posedge clk)
 
-   localparam N_ROB_ENTRIES = (1<<`LG_ROB_ENTRIES);
    logic [N_ROB_ENTRIES-1:0] r_missed;
-   logic [2*N_ROB_ENTRIES-1:0] r_rob_inflight;   /* indexed {restart color, rob_ptr} */
 
    /* 21264 LDx_L/STx_C lock: a lock flag and the 64-byte block it covers
     * (PA & ~63), from the translated PA.  Set by LDx_L, an STx_C succeeds iff the

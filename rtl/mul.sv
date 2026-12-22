@@ -61,6 +61,8 @@ module mul(clk,
    output logic [`LG_ROB_ENTRIES-1:0] 	  rob_ptr_out;
    output logic 			  prf_ptr_val_out;
    output logic [`LG_PRF_ENTRIES-1:0] prf_ptr_out;
+   /* declared ahead of first use (strict tools such as XSIM reject use before declaration) */
+   wire 			      w_fdiv_done;
 
    logic [`MUL_LAT:0] 		      r_is_high;
    logic [`MUL_LAT:0]		      r_is_mulw;
@@ -72,7 +74,6 @@ module mul(clk,
    assign fx = w_fdiv_done ? {w_fdiv_unm, w_fdiv_fx} :
 	       r_is_fp[`MUL_LAT] ? {w_fpu_unm, w_fpu_fx} :
 	       7'd0;
-   wire 			      w_fdiv_done;
    logic 			      r_fdiv_active;
    logic [`LG_ROB_ENTRIES-1:0] 	      r_fdiv_rob_ptr;
    logic [`LG_PRF_ENTRIES-1:0] 	      r_fdiv_prf_ptr;

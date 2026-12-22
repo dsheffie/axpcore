@@ -157,6 +157,8 @@ module l1i_2way(clk,
    output logic [63:0] 			  cache_hits;
    output logic [63:0] 			  tlb_accesses;
    output logic [63:0] 			  tlb_hits;   
+   /* declared ahead of first use (strict tools such as XSIM reject use before declaration) */
+   wire w_itb_iacv;
 
    logic [N_TAG_BITS-1:0]		  t_cache_tag, r_cache_tag;
 
@@ -1623,7 +1625,6 @@ endfunction
     * instruction (r_page_fault -> FETCH_PF), an access violation is
     * IACV (bad_page_permissions -> FETCH_NOT_EXEC).  PAL refills the
     * ITB through hw_mtpr (itb_ctl.op) */
-   wire w_itb_iacv;
    ev6_ixlate ixlate(
 		     .clk(clk),
 		     .reset(reset),

@@ -327,6 +327,42 @@ module core(clk,
    
    
    input	      counters_t counters;
+   /* declared ahead of first use (strict tools such as XSIM reject use before declaration) */
+   logic [`LG_ROB_ENTRIES:0] r_rob_next_head_ptr, n_rob_next_head_ptr;
+   logic [4:0] 		     n_cause, r_cause;
+   logic 		     t_arch_fault;
+   logic [`LG_ROB_ENTRIES:0] r_rob_head_ptr, n_rob_head_ptr;
+   logic [`LG_ROB_ENTRIES:0] r_rob_tail_ptr, n_rob_tail_ptr;
+   logic [`LG_ROB_ENTRIES:0] r_rob_next_tail_ptr, n_rob_next_tail_ptr;
+   logic 		     t_alloc, t_alloc_two, t_retire, t_retire_two, t_rat_copy, t_clr_rob;
+   logic 		     t_complete_valid_1, t_complete_valid_2;
+   logic 		     t_can_retire_rob_head;
+   logic r_update_csr_exc, n_update_csr_exc;
+   wire	w_dec_is_cmov;
+   wire	w_dec2_is_cmov;
+
+   typedef enum logic [4:0] {
+			     FLUSH_FOR_HALT = 'd0,
+			     HALT = 'd1, 
+			     ACTIVE = 'd2,
+			     DRAIN = 'd3, 
+			     RAT = 'd4, 
+			     ALLOC_FOR_SERIALIZE ='d5,
+			     FLUSH_CACHE = 'd6,
+			     HANDLE_MONITOR = 'd7,
+			     ALLOC_FOR_MONITOR = 'd8,			    
+			     WAIT_FOR_MONITOR = 'd9,
+			     HALT_WAIT_FOR_RESTART = 'd10,
+			     WAIT_FOR_SERIALIZE_AND_RESTART = 'd11,
+			     WAIT_FOR_ACK = 'd12,
+			     MONITOR_WAIT_FOR_ACK = 'd13,
+			     ARCH_FAULT = 'd14,
+			     WRITE_CSRS = 'd15,
+			     WAIT_FOR_CSR_WRITE = 'd16,
+			     WAIT_FOR_MMU = 'd17
+			     } state_t;
+   
+   state_t r_state, n_state;
    
    
    localparam N_PRF_ENTRIES = (1<<`LG_PRF_ENTRIES);
@@ -516,10 +552,6 @@ module core(clk,
    logic [`LG_PRF_ENTRIES-1:0]  n_prf_entry, n_prf_entry2;
 
    //rob
-   logic [`LG_ROB_ENTRIES:0] r_rob_head_ptr, n_rob_head_ptr;
-   logic [`LG_ROB_ENTRIES:0] r_rob_next_head_ptr, n_rob_next_head_ptr;
-   logic [`LG_ROB_ENTRIES:0] r_rob_tail_ptr, n_rob_tail_ptr;
-   logic [`LG_ROB_ENTRIES:0] r_rob_next_tail_ptr, n_rob_next_tail_ptr;
    logic 		     t_rob_empty, t_rob_full, t_rob_next_full, t_rob_next_empty;
 
    logic [`LG_RET_STACK_ENTRIES:0] r_rsb_head_ptr, r_rsb_next_head_ptr;
@@ -540,8 +572,6 @@ module core(clk,
 
    
    
-   logic 		     t_alloc, t_alloc_two, t_retire, t_retire_two,
-			     t_rat_copy, t_clr_rob;
    logic		     t_took_irq, r_took_irq;
    
    logic 		     t_possible_to_alloc;
@@ -587,14 +617,12 @@ module core(clk,
    logic 		     n_l2_flush_complete, r_l2_flush_complete;
    
    
-   logic [4:0] 		     n_cause, r_cause;
    logic [63:0]		     r_tval, n_tval;
    logic [63:0]		     r_epc, n_epc;
    
    
    
    complete_t t_complete_bundle_1, t_complete_bundle_2;
-   logic 		     t_complete_valid_1, t_complete_valid_2;
    
    logic 		     t_any_complete;
    
@@ -637,33 +665,9 @@ module core(clk,
    assign core_mark_dirty_addr = r_dirty_addr;
    assign clear_tlb = w_exec_clear_tlb | r_clear_tlb;
    
-   logic 		     t_can_retire_rob_head;
-   logic 		     t_arch_fault;
    logic		     n_arch_fault, r_arch_fault;
    
    
-   typedef enum logic [4:0] {
-			     FLUSH_FOR_HALT = 'd0,
-			     HALT = 'd1, 
-			     ACTIVE = 'd2,
-			     DRAIN = 'd3, 
-			     RAT = 'd4, 
-			     ALLOC_FOR_SERIALIZE ='d5,
-			     FLUSH_CACHE = 'd6,
-			     HANDLE_MONITOR = 'd7,
-			     ALLOC_FOR_MONITOR = 'd8,			    
-			     WAIT_FOR_MONITOR = 'd9,
-			     HALT_WAIT_FOR_RESTART = 'd10,
-			     WAIT_FOR_SERIALIZE_AND_RESTART = 'd11,
-			     WAIT_FOR_ACK = 'd12,
-			     MONITOR_WAIT_FOR_ACK = 'd13,
-			     ARCH_FAULT = 'd14,
-			     WRITE_CSRS = 'd15,
-			     WAIT_FOR_CSR_WRITE = 'd16,
-			     WAIT_FOR_MMU = 'd17
-			     } state_t;
-   
-   state_t r_state, n_state;
    assign core_state = r_state;
    
    logic 	r_pending_fault, n_pending_fault;
@@ -822,7 +826,6 @@ module core(clk,
 
    assign took_branch = r_took_branch;
    
-   logic r_update_csr_exc, n_update_csr_exc;
    logic r_mode64, n_mode64;
    assign mode64 = r_mode64;
    assign took_exc = r_update_csr_exc;
@@ -2756,8 +2759,8 @@ module core(clk,
     * passed-thru value using the predicate bit computed by the low
     * uop.  both uops architecturally target rd so rename chains them
     * through the existing intra-bundle bypass with no special cases. */
-   wire	w_dec_is_cmov = (t_dec_uop.op == CMOV_LO);
-   wire	w_dec2_is_cmov = (t_dec_uop2.op == CMOV_LO);
+   assign w_dec_is_cmov = (t_dec_uop.op == CMOV_LO);
+   assign w_dec2_is_cmov = (t_dec_uop2.op == CMOV_LO);
 
    uop_t t_dec_uop_lo, t_dec_uop_hi;
    always_comb

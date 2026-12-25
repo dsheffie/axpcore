@@ -229,7 +229,8 @@ next moves :
 
 ### side findings
 - TWO_SRC_CHEAP off wedges the alpha build (decode cheap-marking
-  assumes it) ; PERFECT_L1_CACHES doesn't compile with alpha changes.
+  assumes it) ; PERFECT_L1_CACHES doesn't compile with alpha changes
+  (deleted 2026-12-25).
   both noted, neither blocking
 - checker strengthened : every-retire 32-gpr compare on BOTH ports
   (was port-a + pc+4-only) ; rpcc divergence accepted via did_rpcc

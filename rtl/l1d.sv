@@ -2066,7 +2066,7 @@ endfunction
 	
 	/* store->load forward match is INDEX-ONLY (matches rv64core nu_l1d). The
 	 * incoming load's PHYSICAL tag is not available here: the dtlb pa output is
-	 * registered (tlb.sv), so w_mapped_addr/w_tlb_tag2 still hold the PREVIOUS
+	 * registered (ev6_dxlate.sv), so w_mapped_addr/w_tlb_tag2 still hold the PREVIOUS
 	 * request's translation this cycle -- any tag compare here is wrong. The old
 	 * code compared core_mem_req.addr's high bits (the untranslated VA tag), which
 	 * for a MAPPED access (VA != PA) wrongly fails -> no forward -> the load reads

@@ -301,7 +301,8 @@ l2_2way.sv, perfect_l1d.sv (the PERFECT_L1_CACHES L1D, old interface), the old
 mem scheduler / data queue / mdq, the store-data channel ports, the old flush
 sequencer, l1d_req_t / dq_t / mem_data_t and LG_MEM_DQ / LG_MDQ.  build : plain
 `make axpcore` (VFLAGS still takes extra defines, e.g. +define+LSU_TRACE).
-tlb.sv stays (perfect_l1i still instantiates it); l1i_2way keeps its unused
+tlb.sv stayed (perfect_l1i still instantiated it) until 2026-12-25, when both
+and mmu_cache.sv were deleted; l1i_2way keeps its unused
 page-walk ports, tied off.  regression unchanged from S2 knob-on (directed,
 PAL, PRESCHK clean, csmith 1-100 90 / 1 / 2 / 7).
 

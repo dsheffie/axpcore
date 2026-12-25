@@ -1053,11 +1053,7 @@ module
    assign mmu_state = 4'd0;
    
    
- `ifdef PERFECT_L1_CACHES
-   perfect_l1i icache (		       
- `else
    l1i_2way icache(
- `endif
 	      .clk(clk),
 	      .reset(reset),
 	      .l1i_state(l1i_state),

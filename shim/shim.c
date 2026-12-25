@@ -148,6 +148,12 @@ int printf(const char *fmt, ...) {
   return p - out;
 }
 
+/* toy_pal's UNALIGN handler lands here (registered in alpha_start_htif.S) */
+void unaligned_trap(uint64_t pc, uint64_t va) {
+  printf("unaligned access : pc %lx va %lx\n", pc, va);
+  exit(1);
+}
+
 int puts(const char *s) {
   printf("%s\n", s);
   return 0;

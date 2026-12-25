@@ -102,7 +102,7 @@ reset:
 	/* ---- handler bodies (free space below the CALL_PAL entries) ----
 	 * counters / records at phys 0x17f00 : +0 ITB misses, +8 IACV,
 	 * +0x10 DTB misses, +0x18 DFAULT, +0x20 UNALIGN, +0x28 last MM_STAT,
-	 * +0x30 last VA */
+	 * +0x30 last VA, +0x68 the guest's UNALIGN handler (0 = none) */
 	.org	0x0800
 dtbm_body:
 	/* DTB miss (HRM 5.3.8) : VA holds the address.  identity map 8 KB
@@ -175,6 +175,15 @@ unalign_body:
 	hw_ldq_p 7, 0x20, 6
 	addq	$7, 1, $7
 	hw_stq_p 7, 0x20, 6
+	/* a guest handler (pal_set_una) : go there with a0 = the faulting pc,
+	 * a1 = VA, pv = the handler (its ldgp needs it).  it must not return -
+	 * those registers are lost */
+	hw_ldq_p 7, 0x68, 6
+	beq	$7, record_skip
+	hw_mfpr	16, EV6_EXC_ADDR
+	hw_mfpr	17, EV6_VA
+	bis	$7, $7, $27
+	hw_ret	7
 record_skip:
 	hw_mfpr	5, EV6_MM_STAT
 	hw_stq_p 5, 0x28, 6
@@ -342,4 +351,12 @@ pal_set_ast:
 pal_set_mctl:
 	/* M_CTL <- a0 (SPE<3:1> : D-stream superpages, es40_test) */
 	hw_mtpr	16, EV6_M_CTL
+	hw_ret	23
+
+	.org	PAL_CALLPAL_UNPRIV + (0x1e << 6)
+pal_set_una:
+	/* UNALIGN handler <- a0 : see unalign_body */
+	ldah	$5, 1($31)
+	lda	$5, 0x7f00($5)
+	hw_stq_p 16, 0x68, 5
 	hw_ret	23

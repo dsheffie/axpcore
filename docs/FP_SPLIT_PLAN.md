@@ -4,8 +4,8 @@ Today f0-f31 are arch 32-63 of one rename space.  The register file
 (`rf6r3w`) has three write ports, FP operations issue from the integer
 scheduler into pipe 0 and write back through the multiplier's port.  This
 change moves the *plumbing* to the r9999 shape : a second rename table and
-free list, an FP register file, a small out-of-order FP scheduler (r9999 has
-an in-order queue) and an FP pipe that
+free list, an FP register file, a small FP scheduler (r9999's in-order queue,
+or out of order : see Knobs) and an FP pipe that
 completes on port 2.  `alpha_fp.sv` (alpha_fpu, alpha_fdiv), the results and
 the IEEE behaviour do not change.
 
@@ -17,7 +17,7 @@ the IEEE behaviour do not change.
 | FP rename | 32-entry `r_fp_alloc_rat` / `r_fp_retire_rat`, 128 names in two banks by writer : bank 0 FP pipe, bank 1 load / ITOF.  At most 32 arch + 32 ROB = 64 names are live, so a bank cannot run dry except transiently.  One FP destination is allocated, and one retired, per cycle |
 | f31 | never a destination (decode folds it).  Reset maps f31 to phys 0, which reads as zero; f0 gets phys 31 |
 | FP regfile | `fp_regfile.sv`, two single-writer arrays selected by the name's MSB.  Registered read ports : A, B for the FP pipe, one for store / FTOI data |
-| FP scheduler | 8 entries, out of order, oldest ready first : the int scheduler's age matrix and wakeup, filled straight from the core (up to two a cycle, no FIFO in front).  An entry waits for its sources to be written and for the writeback slot of its latency; a divide also for the divider.  mt/mf_fpcr wait until nothing older is left in the scheduler.  No result bypass (below) |
+| FP scheduler | (`FP_OOO_SCHED`) 8 entries, out of order, oldest ready first : the int scheduler's age matrix and wakeup, filled straight from the core (up to two a cycle, no FIFO in front).  An entry waits for its sources to be written and for the writeback slot of its latency; a divide also for the divider.  mt/mf_fpcr wait until nothing older is left in the scheduler.  Without the knob, an 8-entry in-order queue in two LUTRAM banks, where only the head issues |
 | FP pipe | arithmetic, compare, cpys*, cvtlq/ql, fcmov, FP branches, mt/mf_fpcr.  One writeback port, reserved by `r_fp_wb_bitvec` at issue.  Completes on `complete_bundle_2`, the port `SECOND_EXEC_PORT` uses; with that define, int pipe 2 is held off on an FP completion cycle |
 | fcmov | stays cracked (CMOV_LO, CMOV_HI); both halves and the predicate bit live in the FP scheduler / pipe |
 | FP branches | resolved in the FP pipe.  A branch restarts only when mispredicted, so its ROB entry gets that address (the way not predicted) at allocation, and the pipe returns only the direction |
@@ -67,8 +67,9 @@ ops and 3 for the single-cycle class.  horner is a mult + add chain (12 cycles
 an iteration), maxv is cmptlt + the two fcmov halves (9), and dot carries its
 sum through an addt and a cpys (9).
 
-Two csmith programs (seeds 1073, 1198) stop retiring, on the unified core
-too, with the same cycle count.
+Two csmith programs (seeds 1073, 1198) stopped retiring, on the unified core
+too : unaligned accesses in `#pragma pack` code, not a core bug.  csmith now
+runs under toy_pal and reports them.
 
 Exec alone through yosys (relative only, no timing) : LUTs 26754 unified,
 27491 in-order, 27874 OOO; flops 10451, 11644, 11701; RAM64M8 80 -> 160,
@@ -116,13 +117,44 @@ Step 1 : the ROB's data field feeds only the retire trace (retire_reg_data).
 The checker compares it, so simulation still writes it; in synthesis an FP
 pipe result retires with data 0.  FP loads and moves still carry theirs.
 
-## Future fix : FP result bypass
+## Knobs (2026-12-25)
 
-There is none : a dependent FP op waits for the register file write and then
-reads it.  Forwarding the writeback (t_fp_result) and the FP load response to
-the operands, as r_fwd_* do for the int pipes, takes a cycle off every
-dependence, and is the next step for chains such as horner and maxv.  Marked
-at the fp_regfile instance in exec.sv.
+Two defines in machine.vh, both off : the Ultra96-v2 is short of LUTs.  A big
+part (AWS) can turn both on.
+
+* `FP_OOO_SCHED` : the out-of-order scheduler; off = r9999's in-order queue
+* `FP_BYPASS` : an op picked in the cycle its source is written takes the FP
+  result or FP load data from a register instead of the register file, one cycle
+  sooner.  FP store data and ftoix still read the register file
+
+Cycles, 20 passes of each loop, setup included (not the loops of the table
+above) :
+
+| loop | in-order | in-order + bypass | OOO | OOO + bypass | unified |
+|---|---|---|---|---|---|
+| daxpy | 61543 | 61459 | 61505 | 61459 | 66597 |
+| dot | 61594 | 56425 | 56493 | 56408 | 63180 |
+| horner | 85108 | 74639 | 84958 | 74642 | 74699 |
+| matmul | 613878 | 544772 | 545753 | 544772 | 652248 |
+| maxv | 71425 | 56140 | 71421 | 56140 | 56133 |
+
+csmith seeds 1000-1199 (int) take the same cycles in all four.
+
+Vivado, core_l1d_l1i out of context, clock known to synthesis :
+
+| | in-order | in-order + bypass | OOO | OOO + bypass |
+|---|---|---|---|---|
+| exec LUTs, synthesis | 32527 | 32810 | 33086 | 34224 |
+| core LUTs, placed | 61079 | 60453 | 59803 | 60839 |
+| WNS, placed | 1.739 | 0.841 | 1.517 | 0.977 |
+
+exec is the only module that changes; the core totals are within the noise noted
+above.  The worst path starts in the FP scheduler for OOO and is the dstream
+address translation for the other three.  One run each.
+
+Checked by breaking one path at a time, 11 in all : each bypass operand with
+both schedulers, and the queue's source wait, full test and bank select.  All
+are caught.
 
 ## Bypass test : tests/gen_bypass.py
 

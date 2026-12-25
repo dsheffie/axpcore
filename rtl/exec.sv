@@ -325,6 +325,10 @@ module exec(clk,
    logic 			  t_fp_issue, r_fp_iss_valid;
    logic 			  t_fp_sched_empty, t_fp_sched_full;
    wire [63:0] 			  w_fp_srcA, w_fp_srcB, w_fp_mov_src, w_fp_sd_src;
+   wire [63:0] 			  w_fp_rf_srcA, w_fp_rf_srcB;
+`ifdef FP_BYPASS
+   logic 			  t_fwd_fp_srcA, t_fwd_fp_srcB, t_fwd_fp_mem_srcA, t_fwd_fp_mem_srcB;
+`endif
    logic 			  t_fp_complete, t_wr_fp_prf, t_fp_mispred;
    logic [63:0] 		  t_fp_result;
    logic [`LG_PRF_ENTRIES-1:0] 	  t_fp_dst;
@@ -2147,9 +2151,10 @@ module exec(clk,
    assign mem_req_valid = !mem_q_empty;
 `endif
    /* ---------------- FP pipe (r9999's, plus alpha's FP branches) ----------------
-    * an out-of-order scheduler in front of one pipe : the int scheduler's age
-    * matrix and wakeup, filled straight from the core (up to two a cycle).  an
-    * entry is ready once its FP sources have been written and the writeback
+    * a scheduler in front of one pipe, filled straight from the core (up to two
+    * a cycle).  FP_OOO_SCHED : out of order, the int scheduler's age matrix and
+    * wakeup; else r9999's in-order queue.  an entry is ready once its FP
+    * sources have been written (FP_BYPASS : are being written) and the writeback
     * slot its latency needs is free; the oldest ready one is picked at t, has
     * its operands at t+1 (r_fp_iss_*), and writes bank 0 of fp_regfile and
     * completes on complete_bundle_2 at
@@ -2159,7 +2164,9 @@ module exec(clk,
     * a flush empties the scheduler but not the pipe : a picked op runs to
     * completion, so its r_rob_inflight bit clears and DRAIN finishes. */
    localparam FP_SC_DIST = 2;
+   wire w_fp_iss_is_fdiv = r_fp_iss_valid & (r_fp_iss_uop.op == FDIV);
 
+`ifdef FP_OOO_SCHED
    uop_t r_fp_sched_uops[N_FP_SCHED_ENTRIES-1:0];
    logic [N_FP_SCHED_ENTRIES-1:0] r_fp_sched_valid;
    logic [N_FP_SCHED_ENTRIES-1:0] r_fp_sched_matrix [N_FP_SCHED_ENTRIES-1:0];
@@ -2242,7 +2249,6 @@ module exec(clk,
 			      (mem_rsp_fp_dst_valid & (mem_rsp_dst_ptr == uq_uop_two.srcB))));
      end // always_comb
 
-   wire w_fp_iss_is_fdiv = r_fp_iss_valid & (r_fp_iss_uop.op == FDIV);
    generate
       for(genvar i = 0; i < N_FP_SCHED_ENTRIES; i=i+1)
 	begin
@@ -2255,7 +2261,12 @@ module exec(clk,
 				     (mem_rsp_fp_dst_valid & (mem_rsp_dst_ptr == r_fp_sched_uops[i].srcB));
 		/* the fpcr moves wait for everything older to issue.  (nothing
 		 * reserves further out than a divide, so its slot is free) */
-		t_fp_entry_rdy[i] = r_fp_sched_valid[i] & r_fp_srcA_rdy[i] & r_fp_srcB_rdy[i] &
+		t_fp_entry_rdy[i] = r_fp_sched_valid[i] &
+ `ifdef FP_BYPASS
+				    (r_fp_srcA_rdy[i] | t_fp_srcA_match[i]) & (r_fp_srcB_rdy[i] | t_fp_srcB_match[i]) &
+ `else
+				    r_fp_srcA_rdy[i] & r_fp_srcB_rdy[i] &
+ `endif
 				    ((r_fp_sched_uops[i].op == FDIV) ? (w_fdiv_free & !w_fp_iss_is_fdiv) :
 				     (r_fp_sched_uops[i].op == FPU) ? !r_fp_wb_bitvec[`FPU_LAT+1] :
 				     !r_fp_wb_bitvec[FP_SC_DIST]) &
@@ -2309,6 +2320,77 @@ module exec(clk,
 	     end // always_ff@ (posedge clk)
 	end // for (genvar i = 0; i < N_FP_SCHED_ENTRIES; i=i+1)
    endgenerate
+`else // !`ifdef FP_OOO_SCHED
+   /* in-order queue (r9999) : only the head can issue.  two LUTRAM banks by the
+    * pointer's LSB, so two pushes in a cycle write one entry in each */
+   (* ram_style = "distributed" *) uop_t r_fp_q_even[(N_FP_SCHED_ENTRIES/2)-1:0];
+   (* ram_style = "distributed" *) uop_t r_fp_q_odd[(N_FP_SCHED_ENTRIES/2)-1:0];
+   logic [`LG_FP_SCHED_ENTRIES:0] r_fp_q_head_ptr, n_fp_q_head_ptr;
+   logic [`LG_FP_SCHED_ENTRIES:0] r_fp_q_tail_ptr, n_fp_q_tail_ptr;
+   logic t_fp_push_one, t_fp_push_two, t_fp_q_wr_even, t_fp_q_wr_odd;
+   logic t_fp_srcA_rdy, t_fp_srcB_rdy, t_fp_slot_free;
+   uop_t t_fp_push_uop;
+   wire [`LG_FP_SCHED_ENTRIES:0] w_fp_q_next_tail_ptr = r_fp_q_tail_ptr + 'd1;
+   wire [`LG_FP_SCHED_ENTRIES:0] w_fp_q_cnt = r_fp_q_tail_ptr - r_fp_q_head_ptr;
+   /* the first push goes to the tail's bank, the second to the other one */
+   wire [`LG_FP_SCHED_ENTRIES-2:0] w_fp_q_even_ptr = r_fp_q_tail_ptr[0] ? w_fp_q_next_tail_ptr[`LG_FP_SCHED_ENTRIES-1:1] :
+				   r_fp_q_tail_ptr[`LG_FP_SCHED_ENTRIES-1:1];
+
+   always_comb
+     begin
+	t_fp_sched_empty = (w_fp_q_cnt == 'd0);
+	t_fp_sched_full = (w_fp_q_cnt == N_FP_SCHED_ENTRIES);
+	t_fp_sched_next_full = (w_fp_q_cnt >= (N_FP_SCHED_ENTRIES-1));
+	t_fp_push_two = uq_push & uq_uop.is_fp_uq & uq_push_two & uq_uop_two.is_fp_uq;
+	t_fp_push_one = (uq_push & uq_uop.is_fp_uq) | (uq_push_two & uq_uop_two.is_fp_uq);
+	t_fp_push_uop = (uq_push & uq_uop.is_fp_uq) ? uq_uop : uq_uop_two;
+	t_fp_q_wr_even = t_fp_push_two | (t_fp_push_one & !r_fp_q_tail_ptr[0]);
+	t_fp_q_wr_odd = t_fp_push_two | (t_fp_push_one & r_fp_q_tail_ptr[0]);
+	n_fp_q_tail_ptr = t_fp_push_two ? (r_fp_q_tail_ptr + 'd2) :
+			  t_fp_push_one ? w_fp_q_next_tail_ptr :
+			  r_fp_q_tail_ptr;
+	n_fp_q_head_ptr = t_fp_issue ? (r_fp_q_head_ptr + 'd1) : r_fp_q_head_ptr;
+	t_picked_fp_uop = r_fp_q_head_ptr[0] ? r_fp_q_odd[r_fp_q_head_ptr[`LG_FP_SCHED_ENTRIES-1:1]] :
+			  r_fp_q_even[r_fp_q_head_ptr[`LG_FP_SCHED_ENTRIES-1:1]];
+     end // always_comb
+
+   always_comb
+     begin
+	t_fp_srcA_rdy = !t_picked_fp_uop.fp_srcA_valid | !r_fp_prf_inflight[t_picked_fp_uop.srcA];
+	t_fp_srcB_rdy = !t_picked_fp_uop.fp_srcB_valid | !r_fp_prf_inflight[t_picked_fp_uop.srcB];
+ `ifdef FP_BYPASS
+	t_fp_srcA_rdy = t_fp_srcA_rdy | t_fwd_fp_srcA | t_fwd_fp_mem_srcA;
+	t_fp_srcB_rdy = t_fp_srcB_rdy | t_fwd_fp_srcB | t_fwd_fp_mem_srcB;
+ `endif
+	/* (nothing reserves further out than a divide, so its slot is free) */
+	t_fp_slot_free = (t_picked_fp_uop.op == FDIV) ? (w_fdiv_free & !w_fp_iss_is_fdiv) :
+			 (t_picked_fp_uop.op == FPU) ? !r_fp_wb_bitvec[`FPU_LAT+1] :
+			 !r_fp_wb_bitvec[FP_SC_DIST];
+	t_fp_issue = !t_fp_sched_empty & !t_flash_clear & t_fp_srcA_rdy & t_fp_srcB_rdy & t_fp_slot_free;
+     end // always_comb
+
+   always_ff@(posedge clk)
+     begin
+	r_fp_q_head_ptr <= (reset | t_flash_clear) ? 'd0 : n_fp_q_head_ptr;
+	r_fp_q_tail_ptr <= (reset | t_flash_clear) ? 'd0 : n_fp_q_tail_ptr;
+     end // always_ff@ (posedge clk)
+
+   always_ff@(posedge clk)
+     begin
+	if(t_fp_q_wr_even)
+	  begin
+	     r_fp_q_even[w_fp_q_even_ptr] <= r_fp_q_tail_ptr[0] ? uq_uop_two : t_fp_push_uop;
+	  end
+     end // always_ff@ (posedge clk)
+
+   always_ff@(posedge clk)
+     begin
+	if(t_fp_q_wr_odd)
+	  begin
+	     r_fp_q_odd[r_fp_q_tail_ptr[`LG_FP_SCHED_ENTRIES-1:1]] <= r_fp_q_tail_ptr[0] ? t_fp_push_uop : uq_uop_two;
+	  end
+     end // always_ff@ (posedge clk)
+`endif // !`ifdef FP_OOO_SCHED
 
    /* waiting in the FP scheduler : will not complete if the machine flushes now
     * (t_clr_mask, core.sv).  cleared at issue - from there it completes */
@@ -2661,11 +2743,39 @@ module exec(clk,
 	  end
      end // always_ff@ (posedge clk)
 
-   /* future fix : there is no FP result bypass.  a dependent FP op waits for
-    * the register file write and then reads it here, so a result is usable one
-    * cycle after the writeback.  forwarding t_fp_result (and the FP load
-    * response) to the operands, as r_fwd_* do for the int pipes, is the next
-    * step for dependency chains such as horner's rule. */
+   /* without FP_BYPASS a dependent FP op waits for the register file write and
+    * then reads it here.  with it, an op picked in the cycle its source is
+    * written takes the value from r_fp_result / r_mem_result instead, as
+    * r_fwd_* do for the int pipes.  (FP store data and ftoix still read the
+    * register file) */
+`ifdef FP_BYPASS
+   logic 	       r_fwd_fp_srcA, r_fwd_fp_srcB, r_fwd_fp_mem_srcA, r_fwd_fp_mem_srcB;
+   logic [63:0]        r_fp_result;
+   always_comb
+     begin
+	t_fwd_fp_srcA = t_wr_fp_prf & (t_fp_dst == t_picked_fp_uop.srcA);
+	t_fwd_fp_srcB = t_wr_fp_prf & (t_fp_dst == t_picked_fp_uop.srcB);
+	t_fwd_fp_mem_srcA = mem_rsp_fp_dst_valid & (mem_rsp_dst_ptr == t_picked_fp_uop.srcA);
+	t_fwd_fp_mem_srcB = mem_rsp_fp_dst_valid & (mem_rsp_dst_ptr == t_picked_fp_uop.srcB);
+     end // always_comb
+   always_ff@(posedge clk)
+     begin
+	r_fwd_fp_srcA <= t_fwd_fp_srcA;
+	r_fwd_fp_srcB <= t_fwd_fp_srcB;
+	r_fwd_fp_mem_srcA <= t_fwd_fp_mem_srcA;
+	r_fwd_fp_mem_srcB <= t_fwd_fp_mem_srcB;
+	r_fp_result <= t_fp_result;
+     end // always_ff@ (posedge clk)
+   assign w_fp_srcA = r_fwd_fp_srcA ? r_fp_result :
+		      r_fwd_fp_mem_srcA ? r_mem_result :
+		      w_fp_rf_srcA;
+   assign w_fp_srcB = r_fwd_fp_srcB ? r_fp_result :
+		      r_fwd_fp_mem_srcB ? r_mem_result :
+		      w_fp_rf_srcB;
+`else
+   assign w_fp_srcA = w_fp_rf_srcA;
+   assign w_fp_srcB = w_fp_rf_srcB;
+`endif
    fp_regfile #(.WIDTH(`M_WIDTH), .LG_DEPTH(`LG_PRF_ENTRIES))
    fpprf (.clk(clk),
 	  .rdptr0(t_picked_fp_uop.srcA),
@@ -2678,8 +2788,8 @@ module exec(clk,
 	  .wen1(mem_rsp_fp_dst_valid),
 	  .wr0(t_fp_result),
 	  .wr1(mem_rsp_load_data),
-	  .rd0(w_fp_srcA),
-	  .rd1(w_fp_srcB),
+	  .rd0(w_fp_rf_srcA),
+	  .rd1(w_fp_rf_srcB),
 	  .rd2(w_fp_mov_src),
 	  .rd3(w_fp_sd_src)
 	  );

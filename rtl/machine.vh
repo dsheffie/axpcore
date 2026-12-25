@@ -82,7 +82,15 @@
 /* mem uop queue */
 `define LG_MEM_UQ_ENTRIES 3
 
-/* fp scheduler (out of order, exec.sv) */
+/* FP pipe (exec.sv).  both off for the Ultra96-v2, which is short of LUTs; on
+ * for a big part (AWS), or VFLAGS="+define+FP_OOO_SCHED +define+FP_BYPASS".
+ *   FP_OOO_SCHED : out-of-order FP scheduler; off = r9999's in-order queue
+ *   FP_BYPASS    : forward FP results and FP loads to FP operands; off = a
+ *                  dependent op waits for the register file write */
+//`define FP_OOO_SCHED 1
+//`define FP_BYPASS 1
+
+/* fp scheduler / queue */
 `define LG_FP_SCHED_ENTRIES 3
 
 /* mem data queue */

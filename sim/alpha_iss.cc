@@ -4,6 +4,7 @@
 #include "alpha_interp.hh"
 #include "es40_board.hh"
 #include "fast_iss.hh"
+#include "inst_record.hh"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -14,6 +15,7 @@
 #include <elf.h>
 #include <string>
 #include <iostream>
+#include <unordered_map>
 #include <boost/program_options.hpp>
 
 #ifndef EM_ALPHA_UNOFFICIAL
@@ -580,6 +582,119 @@ static void golden_fetch_hook(alpha_state_t *s, uint32_t ins) {
   g_matched++;
 }
 
+/* ---------------------------------------------------------------
+ * alpha-analyzer inputs (the interp_mips formats, see
+ * ~/code/interp_mips main.cc --retiretrace / --mempcs / --memout) :
+ *   --retiretrace : boost binary retire_trace, one inst_record {pc =
+ *     physical, vpc = virtual, inst} per RETIRED instruction (a trapping
+ *     one is not : it re-executes after PAL), PAL code included; tip[pa]
+ *     counts executions (the ISS has no timing : one "cycle" per insn).
+ *   --mempcs/--memout : per load/store/hint vpc of interest, the address
+ *     range touched, the first inter-instance stride and how many deltas
+ *     broke it.  ea from the registers BEFORE the op runs.
+ * both start at icnt --rt-start; --rt-count caps the records (the run
+ * stops there).  with --fast the run gets to --rt-start on the fast loop
+ * and switches to the reference loop (which has the hooks) for the window.
+ * ------------------------------------------------------------- */
+struct mem_stat_t {
+  uint64_t count = 0, lo = ~0UL, hi = 0, last = 0, breaks = 0;
+  int64_t stride = 0;
+  uint32_t bytes = 0;
+};
+static retire_trace *g_rt = nullptr;
+static std::unordered_map<uint64_t, mem_stat_t> *g_mem_stats = nullptr;
+static uint64_t g_rt_start = 0, g_rt_count = ~0UL;
+/* the executing instruction, stashed by the exec hook until it retires */
+static struct {
+  bool live;
+  uint64_t pa, vpc, ea;
+  uint32_t ins;
+  mem_stat_t *ms;
+} g_pend;
+
+/* alpha-analyzer alpha.hh isMemOp / memBytes / memDisp / memAlignMask, kept
+ * in step by hand (separate repos) : loads, stores, hw_ld/hw_st and the
+ * misc-format hints FETCH/FETCH_M/ECB/WH64/WH64EN */
+static bool trace_mem_op(uint32_t ins, uint64_t rbv, uint64_t *ea, uint32_t *bytes) {
+  uint32_t op = ins >> 26;
+  int64_t disp = static_cast<int16_t>(ins & 0xffff);
+  uint64_t mask = ~0UL;
+  switch(op)
+    {
+    case 0x0a: case 0x0e: *bytes = 1; break;
+    case 0x0c: case 0x0d: *bytes = 2; break;
+    case 0x20: case 0x22: case 0x24: case 0x26:
+    case 0x28: case 0x2a: case 0x2c: case 0x2e: *bytes = 4; break;
+    case 0x0b: case 0x0f: *bytes = 8; mask = ~7UL; break;
+    case 0x21: case 0x23: case 0x25: case 0x27:
+    case 0x29: case 0x2b: case 0x2d: case 0x2f: *bytes = 8; break;
+    case 0x1b: case 0x1f:
+      *bytes = ((ins >> 12) & 1) ? 8 : 4;
+      mask = ~static_cast<uint64_t>(*bytes - 1);
+      disp = static_cast<int32_t>(ins << 20) >> 20;
+      break;
+    case 0x18:
+      switch(ins & 0xffff)
+	{
+	case 0x8000: case 0xa000: case 0xe800: *bytes = 0; break;
+	case 0xf800: case 0xfc00: *bytes = 64; mask = ~63UL; break;
+	default: return false;
+	}
+      disp = 0;
+      break;
+    default:
+      return false;
+    }
+  *ea = (rbv + disp) & mask;
+  return true;
+}
+
+static void trace_exec_hook(alpha_state_t *s, uint64_t pc, uint32_t ins) {
+  g_pend.live = s->icnt >= g_rt_start;
+  if(!g_pend.live) {
+    return;
+  }
+  g_pend.vpc = pc;
+  g_pend.ins = ins;
+  g_pend.pa = alpha_trace_ipa(s, pc);
+  g_pend.ms = nullptr;
+  if(g_mem_stats) {
+    auto it = g_mem_stats->find(pc);
+    uint32_t bytes = 0;
+    if((it != g_mem_stats->end()) && trace_mem_op(ins, s->gpr[(ins >> 16) & 31], &g_pend.ea, &bytes)) {
+      g_pend.ms = &it->second;
+      g_pend.ms->bytes = bytes;
+    }
+  }
+}
+
+static void trace_retire_hook(alpha_state_t *s) {
+  if(!g_pend.live) {
+    return;
+  }
+  g_pend.live = false;
+  if(mem_stat_t *m = g_pend.ms) {
+    uint64_t ea = g_pend.ea;
+    if(m->count == 1) {
+      m->stride = static_cast<int64_t>(ea - m->last);
+    }
+    else if((m->count > 1) && (static_cast<int64_t>(ea - m->last) != m->stride)) {
+      m->breaks++;
+    }
+    m->lo = std::min(m->lo, ea);
+    m->hi = std::max(m->hi, ea + (m->bytes ? m->bytes - 1 : 0));
+    m->last = ea;
+    m->count++;
+  }
+  if(g_rt) {
+    g_rt->records.emplace_back(g_pend.pa, g_pend.vpc, g_pend.ins);
+    g_rt->tip[static_cast<int64_t>(g_pend.pa)] += 1.0;
+    if(g_rt->records.size() >= g_rt_count) {
+      s->maxicnt = s->icnt;   /* execAlpha's icnt++ ends runAlpha's loop */
+    }
+  }
+}
+
 int main(int argc, char *argv[]) {
   namespace po = boost::program_options;
   std::string binary, palimage, kernel, initrd, srm, golden;
@@ -601,6 +716,8 @@ int main(int argc, char *argv[]) {
   bool dump_icnt = false;
   bool fast = false;
   uint64_t state_hash_every = 0;
+  std::string retire_name, mempcs_name, memout_name;
+  double rt_start_d = 0, rt_count_d = 0;
   try {
     po::options_description desc("options");
     desc.add_options()
@@ -637,6 +754,11 @@ int main(int argc, char *argv[]) {
       ("maxicnt,m", po::value<uint64_t>(&maxicnt)->default_value(~0UL), "maximum icnt")
       ("icnt,i", po::value<bool>(&dump_icnt)->default_value(false), "report icnt at exit")
       ("fast", po::bool_switch(&fast), "board mode : the fast run loop (fast_iss.cc : decoded instructions, soft TLB, board event horizon); same results as the reference loop")
+      ("retiretrace", po::value<std::string>(&retire_name), "write a boost retire_trace (alpha-analyzer -i input) of the retired instructions, PAL included")
+      ("rt-start", po::value<double>(&rt_start_d)->default_value(0), "--retiretrace / --memout start at this icnt (1e9 notation ok; with --fast the run gets there on the fast loop)")
+      ("rt-count", po::value<double>(&rt_count_d)->default_value(1e6), "--retiretrace : stop the run after this many records (0 = no cap)")
+      ("mempcs", po::value<std::string>(&mempcs_name), "load/store vpcs of interest (hex, one per line; alpha-analyzer --mempcs output)")
+      ("memout", po::value<std::string>(&memout_name), "with --mempcs : per-pc address range + stride summary from --rt-start on, written at exit")
       ("state-hash-every", po::value<uint64_t>(&state_hash_every)->default_value(0), "debug : print icnt, pc and a hash of the architectural state every N insns (and a RAM hash at exit), to diff --fast against the reference");
     po::variables_map vm;
     po::store(po::parse_command_line(argc, argv, desc), vm);
@@ -775,6 +897,42 @@ int main(int argc, char *argv[]) {
     s->gpr[30] = sp;
   }
 
+  retire_trace rt;
+  std::unordered_map<uint64_t, mem_stat_t> mem_stats;
+  if(mempcs_name.empty() != memout_name.empty()) {
+    fprintf(stderr, "alpha_iss: --mempcs and --memout go together\n");
+    return -1;
+  }
+  if(!mempcs_name.empty()) {
+    FILE *fp = fopen(mempcs_name.c_str(), "r");
+    if(fp == nullptr) {
+      fprintf(stderr, "alpha_iss: can't open %s\n", mempcs_name.c_str());
+      return -1;
+    }
+    char line[256];
+    while(fgets(line, sizeof(line), fp)) {
+      if((line[0] == '#') || (line[0] == '\n')) {
+	continue;
+      }
+      mem_stats[strtoull(line, nullptr, 16)];
+    }
+    fclose(fp);
+    g_mem_stats = &mem_stats;
+    fprintf(stderr, "alpha_iss: mempcs : watching %zu pcs\n", mem_stats.size());
+  }
+  g_rt_start = static_cast<uint64_t>(rt_start_d);
+  g_rt_count = (rt_count_d > 0) ? static_cast<uint64_t>(rt_count_d) : ~0UL;
+  bool tracing = !retire_name.empty() || g_mem_stats;
+  if(!retire_name.empty()) {
+    g_rt = &rt;
+  }
+  auto arm_trace = [&]() {
+    if(tracing) {
+      s->exec_hook = trace_exec_hook;
+      s->retire_hook = trace_retire_hook;
+    }
+  };
+
   if(fast) {
     /* the reference-only debug paths : lockstep, pc ring, the --es40-tb
      * TB lookup order, the per-insn trace */
@@ -782,9 +940,23 @@ int main(int argc, char *argv[]) {
       fprintf(stderr, "alpha_iss: --fast needs --srm and excludes --golden, --pc-ring-stop, --es40-tb, AXP_TRACE\n");
       return -1;
     }
-    fast_run(s, g_board, state_hash_every);
+    if(tracing) {
+      /* fast to the window (its event horizon stops exactly at maxicnt),
+       * then the reference loop : the hooks live in execAlpha only */
+      uint64_t end = s->maxicnt;
+      s->maxicnt = std::min(end, g_rt_start);
+      fast_run(s, g_board, state_hash_every);
+      s->maxicnt = end;
+      fprintf(stderr, "alpha_iss: trace window starts at icnt %lu, pc %lx\n", s->icnt, s->pc);
+      arm_trace();
+      runAlpha(s);
+    }
+    else {
+      fast_run(s, g_board, state_hash_every);
+    }
   }
   else if(state_hash_every) {
+    arm_trace();
     uint64_t next_hash = ((s->icnt / state_hash_every) + 1) * state_hash_every;
     while((s->brk == 0) && (s->icnt < s->maxicnt)) {
       execAlpha(s);
@@ -795,6 +967,7 @@ int main(int argc, char *argv[]) {
     }
   }
   else {
+    arm_trace();
     runAlpha(s);
   }
   if(state_hash_every && s->board_mode) {
@@ -838,6 +1011,27 @@ int main(int argc, char *argv[]) {
   /* debug : the board's I/O ring (ES40_IO_RING=<file>) */
   if((g_board != nullptr) && (getenv("ES40_IO_RING") != nullptr)) {
     g_board->io_ring_dump(getenv("ES40_IO_RING"));
+  }
+  if(g_mem_stats) {
+    FILE *fp = fopen(memout_name.c_str(), "w");
+    if(fp == nullptr) {
+      fprintf(stderr, "alpha_iss: can't open %s\n", memout_name.c_str());
+      return -1;
+    }
+    fprintf(fp, "# vpc count bytes lo hi stride breaks\n");
+    for(auto &p : mem_stats) {
+      const mem_stat_t &m = p.second;
+      fprintf(fp, "%lx %lu %u %lx %lx %ld %lu\n", p.first, m.count, m.bytes,
+	      m.count ? m.lo : 0UL, m.hi, m.stride, m.breaks);
+    }
+    fclose(fp);
+  }
+  if(g_rt) {
+    std::ofstream ofs(retire_name, std::ios::binary);
+    boost::archive::binary_oarchive oa(ofs);
+    oa << rt;
+    fprintf(stderr, "alpha_iss: wrote %zu retire_trace records (icnt %lu..%lu) to %s\n",
+	    rt.records.size(), g_rt_start, s->icnt, retire_name.c_str());
   }
   if(dump_icnt) {
     fprintf(stderr, "alpha_iss: %lu insns retired, exit code %d\n",

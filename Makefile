@@ -65,7 +65,7 @@ $(EXE) : $(OBJ) obj_dir/Vcore_l1d_l1i__ALL.a $(SF_LIB)
 ISS_SRC = sim/alpha_iss.cc sim/alpha_interp.cc sim/fast_iss.cc board/es40_board.cc board/sym810.cc board/s3vga.cc \
 	board/axfb.cc board/vnc.cc board/scsi_disk.cc
 alpha_iss : $(ISS_SRC) $(wildcard sim/*.hh board/*.hh) $(SF_LIB)
-	$(CXX) -O2 -std=c++17 -Isim -Iboard -I$(SF_DIR) -Isoftfloat/source/include -o alpha_iss $(ISS_SRC) $(SF_LIB) -lboost_program_options
+	$(CXX) -O2 -std=c++17 -Isim -Iboard -I$(SF_DIR) -Isoftfloat/source/include -o alpha_iss $(ISS_SRC) $(SF_LIB) -lboost_program_options -lboost_serialization
 
 top.o: sim/top.cc obj_dir/Vcore_l1d_l1i__ALL.a
 	$(CXX) -MMD $(CXXFLAGS) -Iobj_dir -c $< 

@@ -771,6 +771,28 @@ static uint32_t ev6_fetch(alpha_state_t *s, uint64_t pc) {
   return x.data[(pc >> 2) & 15];
 }
 
+/* alpha_iss --retiretrace : the physical address of the instruction at pc.
+ * palmode fetch is physical; otherwise the I-stream superpage, else the ITB
+ * entry (lookup is const).  the Icache is virtually tagged and outlives its
+ * ITB entry, so a hit can find no translation : fall back to the virtual pc
+ * then (the analyzer keys blocks by this address, and a VA never collides
+ * with RAM PAs below ram_size in practice).  user / system mode : flat or
+ * xlate(). */
+uint64_t alpha_trace_ipa(const alpha_state_t *s, uint64_t pc) {
+  if(!s->board_mode) {
+    return s->xlate(pc);
+  }
+  if(s->palmode) {
+    return pc & EV6_PA_MASK;
+  }
+  uint64_t pa;
+  if(ev6_superpage((s->ipr[EV6_I_CTL] >> 3) & 7, pc, &pa)) {
+    return pa;
+  }
+  int i = s->itb.lookup(pc, (s->ipr[EV6_PCTX] >> 39) & 0xff);
+  return (i < 0) ? pc : s->itb.pa(i, pc);
+}
+
 /* physical access : RAM below ram_size, everything else is the board */
 static uint64_t ev6_phys_read(alpha_state_t *s, uint64_t pa, int bytes) {
   pa &= EV6_PA_MASK;
@@ -1015,6 +1037,7 @@ void execAlpha(alpha_state_t *s) {
   alpha_t m;
   uint64_t pc = s->pc;
   uint64_t npc = pc + 4;
+  bool retired = true;
   s->last_pc = pc;
   s->did_rpcc = false;
   s->did_isum = false;
@@ -1046,6 +1069,9 @@ void execAlpha(alpha_state_t *s) {
     m.raw = s->load32(pc);
   }
   s->cur_ins = m.raw;
+  if(s->exec_hook) {
+    s->exec_hook(s, pc, m.raw);
+  }
 
   if(g_trace) {
     fprintf(stderr, "%lx : %08x\n", pc, m.raw);
@@ -1067,12 +1093,16 @@ void execAlpha(alpha_state_t *s) {
     }
     catch(ev6_trap_t &t) {
       npc = enter_pal(s, pc, t.off);
+      retired = false;
     }
   }
   else {
     exec_body(s, m, pc, npc);
   }
   s->gpr[31] = 0;
+  if(retired && s->retire_hook) {
+    s->retire_hook(s);
+  }
   s->icnt++;
   s->pc = npc;
 }

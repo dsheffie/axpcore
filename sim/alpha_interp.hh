@@ -190,6 +190,13 @@ struct alpha_state_t {
    * instruction leaves (valid while from_trace) */
   void (*pre_hook)(alpha_state_t *s);                  /* each boundary, before the interrupt check */
   void (*fetch_hook)(alpha_state_t *s, uint32_t ins);  /* after each good fetch */
+  /* alpha_iss --retiretrace / --memout (alpha-analyzer inputs).  exec_hook
+   * runs just before an instruction executes (registers and palmode still
+   * as the instruction sees them); retire_hook after it, only if it did
+   * not trap (a faulting load re-executes after PAL's hw_ret and would be
+   * counted twice).  null = off, the only per-instruction cost a test. */
+  void (*exec_hook)(alpha_state_t *s, uint64_t pc, uint32_t ins);
+  void (*retire_hook)(alpha_state_t *s);
   bool from_trace;
   uint64_t trace_result;
 
@@ -364,6 +371,9 @@ void alpha_force_trap(alpha_state_t *s, uint64_t off);
 /* fast_iss.cc hooks into the reference interpreter (no side effects) */
 bool ev6_dxlate_probe(alpha_state_t *s, uint64_t va, bool write, uint64_t *pa);
 uint64_t alpha_isum(const alpha_state_t *s);
+/* alpha_iss --retiretrace : the physical address of the instruction at pc,
+ * without side effects (no fault, no TB update) -- see the definition */
+uint64_t alpha_trace_ipa(const alpha_state_t *s, uint64_t pc);
 void alpha_sync_shadow(alpha_state_t *s);
 void runAlpha(alpha_state_t *s);
 

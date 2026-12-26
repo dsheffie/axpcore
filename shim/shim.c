@@ -13,6 +13,27 @@ asm(".globl stack_end\nstack_end = stack+32768");
 
 static volatile uint64_t htif_buf[8] __attribute__((aligned(64)));
 
+#ifdef ES40_BARE
+/* no HTIF on the board : print on the ES40's COM1, through the superpage */
+#define IO(pa) (0xfffffc0000000000UL | (1UL << 40) | (pa))
+#define COM1 0x801fc0003f8UL
+
+static void htif_write(const char *buf, uint64_t len) {
+  uint64_t lsr;
+  for(uint64_t i = 0; i < len; i++) {
+    do {
+      asm volatile(".arch ev56\n\tldbu %0, 0(%1)" : "=r"(lsr) : "r"(IO(COM1 + 5)) : "memory");
+    } while((lsr & 0x20) == 0);
+    asm volatile(".arch ev56\n\tstb %0, 0(%1)\n\tmb" : : "r"((uint64_t)buf[i]), "r"(IO(COM1)) : "memory");
+  }
+}
+
+int printf(const char *fmt, ...);
+void exit(int code) {
+  printf("EXIT %d\n", code);
+  for(;;);
+}
+#else
 static void htif_write(const char *buf, uint64_t len) {
   htif_buf[0] = 64;
   htif_buf[1] = 1;
@@ -27,6 +48,7 @@ void exit(int code) {
   asm volatile("call_pal 0xb0" ::: "memory");
   for(;;);
 }
+#endif
 
 size_t strlen(const char *s) {
   size_t n = 0;

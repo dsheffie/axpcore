@@ -13,6 +13,7 @@ axpcore
 *-tip.txt
 *-branch_info.txt
 csmith_alpha_rtl/
+es40_bare/
 mem.csv
 pal/*.o
 pal/toy_pal

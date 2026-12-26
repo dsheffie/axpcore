@@ -16,7 +16,17 @@
 #include "pal_macros.h"
 	.arch	ev6
 
+#ifdef ES40_BARE
+	/* linked into the program as the ES40 reset image (scripts/es40_bare.sh) */
+	.section .startvec,"aw",@progbits
+	.quad	_start
+	.section .paltext,"ax",@progbits
+	.globl _pal_entry
+_pal_entry:
+	br	$31, bare_init
+#else
 	.text
+#endif
 
 	.org	PAL_FEN
 fen:
@@ -258,6 +268,19 @@ interrupt_body:
 	hw_mtpr	31, EV6_PCTX | 0x04
 	hw_ret	4
 
+#ifdef ES40_BARE
+bare_init:
+	/* from reset (PALmode, PAL_BASE and I_CTL from the straps) : FP on, D-stream
+	 * superpage for the I/O ports, then the program's _start in kernel mode */
+	lda	$5, 4($31)
+	hw_mtpr	5, EV6_PCTX | 0x10
+	lda	$5, 4($31)
+	hw_mtpr	5, EV6_M_CTL
+	ldah	$7, 0x200($31)
+	hw_ldq_p 7, 0, 7		/* .startvec at 0x2000000 : &_start */
+	hw_ret	7
+
+#endif
 	.org	PAL_CALLPAL_UNPRIV + (0x06 << 6)
 pal_imb:
 	/* imb : the Icache is not coherent with stores - flush it */

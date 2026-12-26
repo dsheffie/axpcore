@@ -31,7 +31,9 @@ module ev6_ixlate(clk,
 		  hit,
 		  retry,
 		  pa,
-		  iacv);
+		  iacv,
+		  kesu,
+		  asm_o);
    input logic clk;
    input logic reset;
    input logic req;
@@ -41,6 +43,12 @@ module ev6_ixlate(clk,
    output logic retry;
    output logic [`PA_WIDTH-1:0] pa;
    output logic iacv;
+   /* VIVT L1I (l1i_2way.sv, the 21264 Icache): registered with pa, the access-check bits and
+    * ASM a line filled by this fetch carries (ISS ev6_icache.hh / ev6_fetch): PALmode
+    * all four and global, a superpage kernel-only and global, else the ITB entry's read
+    * enables and ASM */
+   output logic [3:0] kesu;
+   output logic asm_o;
 
    localparam NU = `EV6_UITB_ENTRIES;
    localparam LG_NU = (NU > 1) ? $clog2(NU) : 1;
@@ -68,6 +76,13 @@ module ev6_ixlate(clk,
 			   .hit_asn(w_tb_asn),
 			   .hit_gh(w_tb_gh),
 			   .hit_pfn(w_tb_pfn),
+			   .hit_idx(),
+			   .ok_mode(2'd0),
+			   .okr(),
+			   .okw(),
+			   .wr_valid(),
+			   .wr_idx(),
+			   .wr_xl(),
 			   .kre(w_kre),
 			   .ere(w_ere),
 			   .sre(w_sre),
@@ -142,6 +157,8 @@ module ev6_ixlate(clk,
    logic t_sp2, t_sp1, t_sp0;
    logic t_re;
    logic t_hit, t_retry, t_iacv;
+   logic [3:0] t_kesu;
+   logic t_asm;
    logic [43:0] t_pa;
 
    always_comb
@@ -158,6 +175,8 @@ module ev6_ixlate(clk,
 	t_hit = 1'b1;
 	t_retry = 1'b0;
 	t_iacv = 1'b0;
+	t_kesu = 4'hf;
+	t_asm = 1'b1;
 	t_pa = va[43:0];
 	if(itb_ctl.palmode)
 	  begin
@@ -171,16 +190,19 @@ module ev6_ixlate(clk,
 	  begin
 	     t_pa = va[43:0];
 	     t_iacv = (itb_ctl.cm != 2'd0);
+	     t_kesu = 4'h1;
 	  end
 	else if(t_sp1)
 	  begin
 	     t_pa = {{3{va[40]}}, va[40:0]};
 	     t_iacv = (itb_ctl.cm != 2'd0);
+	     t_kesu = 4'h1;
 	  end
 	else if(t_sp0)
 	  begin
 	     t_pa = {14'd0, va[29:0]};
 	     t_iacv = (itb_ctl.cm != 2'd0);
+	     t_kesu = 4'h1;
 	  end
 	else
 	  begin
@@ -188,6 +210,8 @@ module ev6_ixlate(clk,
 	     t_retry = req & !t_u_hit & !(r_bigmiss & (r_bigmiss_vpn == va[47:13]));
 	     t_pa = {t_u_pfn_gh, va[12:0]};
 	     t_iacv = t_u_hit & !t_re;
+	     t_kesu = t_u_re;
+	     t_asm = |(t_u_match & r_u_asm);
 	  end
      end // always_comb
 
@@ -214,6 +238,8 @@ module ev6_ixlate(clk,
 	     hit <= 1'b0;
 	     retry <= 1'b0;
 	     iacv <= 1'b0;
+	     kesu <= 4'd0;
+	     asm_o <= 1'b0;
 	     pa <= 'd0;
 	     r_va <= 'd0;
 	     r_retry <= 1'b0;
@@ -226,6 +252,8 @@ module ev6_ixlate(clk,
 	     hit <= t_hit;
 	     retry <= t_retry;
 	     iacv <= t_iacv;
+	     kesu <= t_kesu;
+	     asm_o <= t_asm;
 	     pa <= t_pa[`PA_WIDTH-1:0];
 	     r_va <= va;
 	     r_retry <= t_retry;

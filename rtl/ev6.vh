@@ -34,4 +34,48 @@ typedef struct packed {
    logic [63:0] op_data;
 } ev6_dtb_ctl_t;
 
+/* VIVT L1D: a "plain" D-stream access -- translated by DTB array 0 in mode IER_CM, the
+ * case the VIVT keys cover.  Physical, VPTE, /a and /w accesses, non-canonical VAs and
+ * superpages are not plain (ev6_dxlate's priority order) */
+function automatic logic ev6_d_plain(input logic [63:0] va, input logic phys, input logic vpte,
+				     input logic alt, input logic wrchk, input ev6_dtb_ctl_t c);
+   logic t_canon, t_sp;
+   t_canon = c.va48 ? ((&va[63:47]) | (~(|va[63:47]))) :
+	     ((&va[63:42]) | (~(|va[63:42])));
+   t_sp = (c.spe[2] & (va[47:46] == 2'b10)) |
+	  (c.spe[1] & (va[47:41] == 7'b1111110)) |
+	  (c.spe[0] & (va[47:30] == 18'h3fffe));
+   return c.en & !phys & !vpte & !alt & !wrchk & t_canon & !t_sp;
+endfunction
+
+/* VIVT L1D stage B: the D-stream translations that need no DTB lookup (ev6_dxlate's
+ * order): physical (hw_ld/st, or no PAL image) -> PA = VA; a canonical superpage VA ->
+ * its fixed PA, ACV outside kernel mode.  {direct, acv, pa[43:0]} */
+function automatic logic [45:0] ev6_d_direct(input logic [63:0] va, input logic phys,
+					     input logic vpte, input logic alt,
+					     input ev6_dtb_ctl_t c);
+   logic t_canon, t_sp2, t_sp1, t_sp0;
+   logic [1:0] t_mode;
+   logic [43:0] t_pa;
+   t_mode = vpte ? 2'd0 : alt ? c.altmode : c.cm;
+   t_canon = c.va48 ? ((&va[63:47]) | (~(|va[63:47]))) :
+	     ((&va[63:42]) | (~(|va[63:42])));
+   t_sp2 = c.spe[2] & (va[47:46] == 2'b10);
+   t_sp1 = c.spe[1] & (va[47:41] == 7'b1111110);
+   t_sp0 = c.spe[0] & (va[47:30] == 18'h3fffe);
+   t_pa = t_sp2 ? va[43:0] :
+	  t_sp1 ? {{3{va[40]}}, va[40:0]} :
+	  {14'd0, va[29:0]};
+   if(phys | !c.en)
+     begin
+	return {1'b1, 1'b0, va[43:0]};
+     end
+   else if(t_canon & (t_sp2 | t_sp1 | t_sp0))
+     begin
+	return {1'b1, (t_mode != 2'd0), t_pa};
+     end
+   return {1'b0, 1'b0, va[43:0]};
+endfunction
+
+
 `endif

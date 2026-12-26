@@ -29,7 +29,15 @@ module ev6_dxlate(clk,
 		  miss,
 		  acv,
 		  fo_r,
-		  fo_w);
+		  fo_w,
+		  tb,
+		  hit_idx,
+		  okr,
+		  okw,
+		  wr_valid,
+		  wr_idx,
+		  wr_xl);
+   localparam LG_TB = $clog2(`EV6_TB_ENTRIES);
    input logic clk;
    input logic reset;
    input logic [63:0] va;
@@ -44,12 +52,24 @@ module ev6_dxlate(clk,
    output logic acv;
    output logic fo_r;
    output logic fo_w;
+   /* VIVT L1D (ev6_vivt_key.sv, l1d.sv).  tb and hit_idx are registered with pa: the
+    * access was translated by DTB array 0 (a hit, no ACV / fault-on), and the entry that
+    * did it.  okr / okw are the array's per-entry ok vectors for mode IER_CM (registered
+    * from the current entries); wr_* is the PTE write, combinational with the op */
+   output logic tb;
+   output logic [LG_TB-1:0] hit_idx;
+   output logic [`EV6_TB_ENTRIES-1:0] okr;
+   output logic [`EV6_TB_ENTRIES-1:0] okw;
+   output logic wr_valid;
+   output logic [LG_TB-1:0] wr_idx;
+   output logic [76:0] wr_xl;
 
    wire w_tb_hit;
    wire [43:0] w_tb_pa;
    wire w_kre, w_ere, w_sre, w_ure;
    wire w_kwe, w_ewe, w_swe, w_uwe;
    wire w_for, w_fow;
+   wire [LG_TB-1:0] w_tb_idx;
 
    ev6_tlb #(.ISIDE(0)) dtb0(
 			    .clk(clk),
@@ -63,6 +83,13 @@ module ev6_dxlate(clk,
 			    .hit_asn(),
 			    .hit_gh(),
 			    .hit_pfn(),
+			    .hit_idx(w_tb_idx),
+			    .ok_mode(dtb_ctl.cm),
+			    .okr(okr),
+			    .okw(okw),
+			    .wr_valid(wr_valid),
+			    .wr_idx(wr_idx),
+			    .wr_xl(wr_xl),
 			    .kre(w_kre),
 			    .ere(w_ere),
 			    .sre(w_sre),
@@ -80,7 +107,7 @@ module ev6_dxlate(clk,
 
    logic [1:0] t_mode;
    logic t_canon, t_sp2, t_sp1, t_sp0, t_re, t_we, t_wr;
-   logic t_miss, t_acv, t_for, t_fow;
+   logic t_miss, t_acv, t_for, t_fow, t_tb;
    logic [43:0] t_pa;
 
    always_comb
@@ -99,6 +126,7 @@ module ev6_dxlate(clk,
 	t_acv = 1'b0;
 	t_for = 1'b0;
 	t_fow = 1'b0;
+	t_tb = 1'b0;
 	if(phys | !dtb_ctl.en)
 	  begin
 	     t_pa = va[43:0];
@@ -124,6 +152,7 @@ module ev6_dxlate(clk,
 	     t_acv = (!write & !t_re) | (t_wr & !t_we);
 	     t_for = !t_acv & !write & w_for;
 	     t_fow = !t_acv & t_wr & w_fow;
+	     t_tb = !t_acv & !t_for & !t_fow;
 	  end
      end // always_comb
 
@@ -136,6 +165,7 @@ module ev6_dxlate(clk,
 	     acv <= 1'b0;
 	     fo_r <= 1'b0;
 	     fo_w <= 1'b0;
+	     tb <= 1'b0;
 	  end
 	else
 	  begin
@@ -144,6 +174,8 @@ module ev6_dxlate(clk,
 	     acv <= t_acv;
 	     fo_r <= t_for;
 	     fo_w <= t_fow;
+	     tb <= t_tb;
 	  end
+	hit_idx <= w_tb_idx;
      end // always_ff@ (posedge clk)
 endmodule // ev6_dxlate

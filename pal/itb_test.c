@@ -6,7 +6,7 @@
  *    an identity map, from the first instruction on
  *  - translation : a function called through its 0x3xxxxxxx alias
  *    (toy_pal maps it to pa - 0x10000000) returns the same value
- *  - ITB_IA : after an invalidate, fetch misses again
+ *  - ITB_IA : after an invalidate (and an imb), fetch misses again
  *  - IACV : the 0x4xxxxxxx alias maps without read enables; calling
  *    through it takes exactly one IACV, which returns to the caller
  *  - IMB (IC_FLUSH) : rewritten code runs after an imb
@@ -99,6 +99,9 @@ int main(void) {
   print_hex("mix", via);
 
   itb_ia();
+  /* imb : the 21264 Icache outlives its ITB entries, so the lines fetched
+   * (speculatively or not) before the invalidate would still hit */
+  asm volatile("call_pal 0x86" ::: "memory");
   uint64_t m1 = itb_misses();
   g_sink = mix(1);   /* a pure call with its result unused is deleted */
   uint64_t m2 = itb_misses();

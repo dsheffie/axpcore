@@ -90,6 +90,24 @@
 //`define FP_OOO_SCHED 1
 //`define FP_BYPASS 1
 
+/* VIVT L1D (ev6_vivt_key.sv, l1d.sv; r9999's scheme): lines also carry a key {VA tag, DTB
+ * index, epoch}.  Stage A = shadow only: the key state is kept and checked (sim) against the
+ * DTB, which still decides every access.  Off by default. */
+//`define VIVT_L1D 1
+/* Stage B: the VIVT result decides port 2; the DTB moves a cycle later (r_req2) and a VIVT
+ * miss parks and replays.  Physical and superpage accesses translate without the DTB.
+ * Turns on VIVT_L1D. */
+//`define VIVT_L1D_FAST 1
+/* VIVT L1I (l1i_2way.sv): the 21264's own Icache -- lines tagged {VA, ASN, ASM, PAL, KESU},
+ * the ITB consulted only on a miss (off the fetch recurrence), kept coherent by software
+ * (IC_FLUSH / IC_FLUSH_ASM), as the ISS models it (sim/ev6_icache.hh).  No epochs. */
+//`define VIVT_L1I 1
+`ifdef VIVT_L1D_FAST
+`ifndef VIVT_L1D
+`define VIVT_L1D 1
+`endif
+`endif
+
 /* fp scheduler / queue */
 `define LG_FP_SCHED_ENTRIES 3
 

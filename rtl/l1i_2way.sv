@@ -433,6 +433,10 @@ endfunction
    wire [`PA_WIDTH-1:0]	  w_tlb_pc;
    wire			  w_tlb_hit;
    wire			  w_itb_retry;
+`ifdef VIVT_L1I
+   wire			  w_ixl_hit, w_ixl_retry, w_ixl_iacv, w_ixl_asm;
+   wire [3:0]		  w_ixl_kesu;
+`endif
    logic		  t_reload_tlb;
    
    logic 		  t_clear_fq;
@@ -607,11 +611,136 @@ endfunction
      end
 
 
+`ifdef VIVT_L1I
+   /* ---------------- VIVT L1I: the 21264 Icache (HRM 2.1.5.1; ISS ev6_icache.hh) ----------------
+    * Each way also holds {VA[47:IDX_STOP], ASN, ASM, PAL, KESU} (iv_tag).  A fetch hits when
+    * the line is valid, its VA tag matches, it was filled in the same PALmode, and (PAL
+    * lines and ASM lines aside) its ASN is PCTX's -- no translation.  A non-PAL hit whose
+    * KESU bit for IER_CM is clear is an IACV.  The PA tag is no longer compared.
+    *
+    * A miss re-presents the pc through TLB_MISS_TURNAROUND, where ev6_ixlate (PALmode,
+    * superpages, the ITB behind the micro-ITB, as before) translates the registered miss
+    * pc; the slow pass after it (r_iv_slow) reports its retry / ITB miss / IACV as before,
+    * or fills the line, tagged with the context that translated it.  As on the chip the
+    * lines outlive their ITB entries: software keeps the Icache coherent with remaps and
+    * code writes through IC_FLUSH / IC_FLUSH_ASM (core.sv flushes the whole L1I for both,
+    * which only drops more lines than IC_FLUSH_ASM must). */
+   localparam IV_VT_BITS = 48 - IDX_STOP;   /* VA[47:IDX_STOP]: the set index holds the rest */
+   typedef struct packed {
+      logic [IV_VT_BITS-1:0] vt;
+      logic [7:0] 	     asn;
+      logic 		     asm_;
+      logic 		     pal;
+      logic [3:0] 	     kesu;   /* {U,S,E,K} read enables */
+   } iv_t;
+
+   iv_t r_iv_out0, r_iv_out1, r_iv_fill, n_iv_fill;
+   logic r_iv_slow;    /* this pass follows a turnaround: the ixlate outputs are its */
+
+   ram1r1w #(.WIDTH($bits(iv_t)), .LG_DEPTH(`LG_L1I_NUM_SETS)) iv_tag0
+     (
+      .clk(clk),
+      .rd_addr(t_cache_idx),
+      .wr_addr(r_miss_pc[IDX_STOP-1:IDX_START]),
+      .wr_data(r_iv_fill),
+      .wr_en(mem_rsp_valid & (r_reload == 1'b0)),
+      .rd_data(r_iv_out0)
+      );
+
+   ram1r1w #(.WIDTH($bits(iv_t)), .LG_DEPTH(`LG_L1I_NUM_SETS)) iv_tag1
+     (
+      .clk(clk),
+      .rd_addr(t_cache_idx),
+      .wr_addr(r_miss_pc[IDX_STOP-1:IDX_START]),
+      .wr_data(r_iv_fill),
+      .wr_en(mem_rsp_valid & (r_reload == 1'b1)),
+      .rd_data(r_iv_out1)
+      );
+
+   /* the way a fetch hits (a miss fills only after both ways missed, so at most one) */
+   function automatic logic iv_match(input logic v, input iv_t t, input logic [IV_VT_BITS-1:0] vt,
+				     input ev6_itb_ctl_t c);
+      return v && (t.vt == vt) && (t.pal == c.palmode) && (t.pal || t.asm_ || (t.asn == c.asn));
+   endfunction
+   wire [IV_VT_BITS-1:0] w_iv_vt = r_cache_pc[47:IDX_STOP];
+   wire w_hit0_iv = iv_match(w_valid_out0, r_iv_out0, w_iv_vt, itb_ctl);
+   wire w_hit1_iv = iv_match(w_valid_out1, r_iv_out1, w_iv_vt, itb_ctl);
+   wire w_iv_hit = w_hit0_iv | w_hit1_iv;
+   wire [3:0] w_iv_kesu = w_hit1_iv ? r_iv_out1.kesu : r_iv_out0.kesu;
+   wire w_iv_pal = w_hit1_iv ? r_iv_out1.pal : r_iv_out0.pal;
+   wire w_iv_iacv = !w_iv_pal && !w_iv_kesu[itb_ctl.cm];
+   /* the slow pass's translation (a VIVT hit on it -- the line arrived meanwhile -- wins) */
+   wire w_slowxl = r_iv_slow && !w_iv_hit;
+   wire w_iv_goslow = r_req && !r_iv_slow && !w_iv_hit;
+   assign w_itb_retry = w_slowxl && w_ixl_retry;
+   assign w_tlb_hit = w_slowxl ? w_ixl_hit : 1'b1;
+   assign w_itb_iacv = w_slowxl ? w_ixl_iacv : (w_iv_hit && w_iv_iacv);
+   /* an IACV on the slow pass is pushed as a faulting fetch without filling the line */
+   wire w_hit0 = w_hit0_iv || (w_slowxl && w_ixl_iacv);
+   wire w_hit1 = w_hit1_iv;
+   wire	w_hit = w_hit0 | w_hit1;
+   wire [127:0]	w_array = w_hit1_iv ? w_array_out1 : w_array_out0;
+   wire [(`N_PD_BITS*WORDS_PER_CL)-1:0] w_jump = w_hit1_iv ? w_jump_out1 : w_jump_out0;
+
+   always_comb
+     begin
+	/* the slow pass that starts a fill tags the line with the context it was translated in */
+	n_iv_fill = r_iv_fill;
+	if((r_state == ACTIVE) && t_qual_miss)
+	  begin
+	     n_iv_fill.vt = w_iv_vt;
+	     n_iv_fill.asn = itb_ctl.asn;
+	     n_iv_fill.asm_ = w_ixl_asm;
+	     n_iv_fill.pal = itb_ctl.palmode;
+	     n_iv_fill.kesu = w_ixl_kesu;
+	  end
+     end // always_comb
+
+   always_ff@(posedge clk)
+     begin
+	r_iv_fill <= n_iv_fill;
+	/* through the turnaround and the pass after it */
+	r_iv_slow <= reset ? 1'b0 : ((n_state == TLB_MISS_TURNAROUND) || (r_state == TLB_MISS_TURNAROUND));
+     end // always_ff
+
+`ifdef VERILATOR
+   longint unsigned r_iv_fast, r_iv_slowp, r_iv_fills;
+   always_ff@(posedge clk)
+     begin
+	if(reset)
+	  begin
+	     r_iv_fast <= 0;
+	     r_iv_slowp <= 0;
+	     r_iv_fills <= 0;
+	  end
+	else
+	  begin
+	     if((r_state == ACTIVE) && t_qual_hit && w_iv_hit)
+	       begin
+		  r_iv_fast <= r_iv_fast + 1;
+	       end
+	     if((r_state == ACTIVE) && w_iv_goslow)
+	       begin
+		  r_iv_slowp <= r_iv_slowp + 1;
+	       end
+	     if(mem_rsp_valid)
+	       begin
+		  r_iv_fills <= r_iv_fills + 1;
+	       end
+	  end
+     end // always_ff
+   final
+     begin
+	$display("VIVT-I: hit %0d miss %0d fill %0d", r_iv_fast, r_iv_slowp, r_iv_fills);
+     end
+`endif // VERILATOR
+`else // !VIVT_L1I
    wire w_hit0 = w_valid_out0 ? w_tag_out0 == w_tlb_pc[`PA_WIDTH-1:TAG_LSB] : 1'b0;
    wire	w_hit1 = w_valid_out1 ? w_tag_out1 == w_tlb_pc[`PA_WIDTH-1:TAG_LSB] : 1'b0;   
    wire	w_hit = w_hit0 | w_hit1;
    wire [127:0]	w_array = w_hit0 ? w_array_out0 : w_array_out1;
    wire [(`N_PD_BITS*WORDS_PER_CL)-1:0] w_jump = w_hit0 ? w_jump_out0 : w_jump_out1;
+`endif // VIVT_L1I
 
    
    logic			r_reload, n_reload;
@@ -851,6 +980,17 @@ endfunction
 			 n_cache_pc = r_cache_pc;
 		      end
 		 end
+`ifdef VIVT_L1I
+	       else if(w_iv_goslow)
+		 begin
+		    /* Icache miss : re-present the pc through the turnaround,
+		     * where the ITB translates it (r_iv_slow) */
+		    n_pc = r_pc;
+		    n_req = 1'b0;
+		    n_miss_pc = r_cache_pc;
+		    n_state = TLB_MISS_TURNAROUND;
+		 end
+`endif
 	       else if(w_itb_retry & r_req)
 		 begin
 		    /* micro-ITB miss : the 48-way installs the entry this
@@ -1608,6 +1748,24 @@ endfunction
     * instruction (r_page_fault -> FETCH_PF), an access violation is
     * IACV (bad_page_permissions -> FETCH_NOT_EXEC).  PAL refills the
     * ITB through hw_mtpr (itb_ctl.op) */
+`ifdef VIVT_L1I
+   /* VIVT: the ITB is consulted only on a miss, so it looks up the REGISTERED miss pc,
+    * and only while the turnaround re-presents it (off the next-pc recurrence); its outputs
+    * belong to the slow pass after that (r_iv_slow) */
+   ev6_ixlate ixlate(
+		     .clk(clk),
+		     .reset(reset),
+		     .req(r_state == TLB_MISS_TURNAROUND),
+		     .va(r_miss_pc),
+		     .itb_ctl(itb_ctl),
+		     .hit(w_ixl_hit),
+		     .retry(w_ixl_retry),
+		     .pa(w_tlb_pc),
+		     .iacv(w_ixl_iacv),
+		     .kesu(w_ixl_kesu),
+		     .asm_o(w_ixl_asm)
+		     );
+`else
    ev6_ixlate ixlate(
 		     .clk(clk),
 		     .reset(reset),
@@ -1617,8 +1775,11 @@ endfunction
 		     .hit(w_tlb_hit),
 		     .retry(w_itb_retry),
 		     .pa(w_tlb_pc),
-		     .iacv(w_itb_iacv)
+		     .iacv(w_itb_iacv),
+		     .kesu(),
+		     .asm_o()
 		     );
+`endif
    assign tlb_hits = 64'd0;
    assign tlb_accesses = 64'd0;
    

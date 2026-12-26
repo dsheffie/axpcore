@@ -30,6 +30,13 @@ module ev6_tlb(clk,
 	      hit_asn,
 	      hit_gh,
 	      hit_pfn,
+	      hit_idx,
+	      ok_mode,
+	      okr,
+	      okw,
+	      wr_valid,
+	      wr_idx,
+	      wr_xl,
 	      kre,
 	      ere,
 	      sre,
@@ -67,6 +74,20 @@ module ev6_tlb(clk,
    output logic [7:0] hit_asn;
    output logic [1:0] hit_gh;
    output logic [30:0] hit_pfn;
+   /* VIVT L1D (ev6_vivt_key.sv): the matched entry's index; per-entry "a fast hit through this
+    * entry may proceed" vectors for an access in mode ok_mode, registered from the current
+    * entries + ASN (valid & (ASM | ASN match) & the mode's read enable & !FOR, or its write
+    * enable & !FOW), so one cycle behind an op or an ASN / mode change -- the consumer blocks
+    * fast hits across that (ev6_vivt_key stale); and the PTE write: the slot it fills and the
+    * translation it writes (everything but the enables and fault-on bits, which the ok
+    * vectors carry) */
+   output logic [LG_N-1:0] hit_idx;
+   input logic [1:0] ok_mode;
+   output logic [N-1:0] okr;
+   output logic [N-1:0] okw;
+   output logic wr_valid;
+   output logic [LG_N-1:0] wr_idx;
+   output logic [76:0] wr_xl;   /* {VA[47:13] tag, ASN, ASM, GH, PFN} */
    output logic kre;
    output logic ere;
    output logic sre;
@@ -143,6 +164,7 @@ module ev6_tlb(clk,
 	hit_asn = r_asn[t_idx];
 	hit_gh = t_gh;
 	hit_pfn = r_pfn[t_idx];
+	hit_idx = t_idx;
 	kre = r_re[t_idx][0];
 	ere = r_re[t_idx][1];
 	sre = r_re[t_idx][2];
@@ -163,6 +185,22 @@ module ev6_tlb(clk,
 	t_commit = op_valid & (op == OP_PTE);
 	t_new_pfn = IS_I ? op_data[43:13] : op_data[62:32];
      end // always_comb
+
+   always_comb
+     begin
+	wr_valid = t_commit;
+	wr_idx = r_rr;
+	wr_xl = {r_tag_latch, asn, op_data[4], op_data[6:5], t_new_pfn};
+     end
+
+   always_ff@(posedge clk)
+     begin
+	for(integer k = 0; k < N; k = k + 1)
+	  begin
+	     okr[k] <= r_valid[k] & (r_asm[k] | (r_asn[k] == asn)) & r_re[k][ok_mode] & !r_fo[k][0];
+	     okw[k] <= r_valid[k] & (r_asm[k] | (r_asn[k] == asn)) & r_we[k][ok_mode] & !r_fo[k][1];
+	  end
+     end // always_ff
 
    /* round-robin pointer : bumps on every commit, wraps at N; DTB_IA resets it (ITB_IA does not) */
    always_comb

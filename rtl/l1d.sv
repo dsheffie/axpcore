@@ -399,6 +399,33 @@ endfunction
    /* DTB fault outputs, registered in lockstep with w_mapped_addr (see the DTB
     * PLACEHOLDER below): constant 0 until the 21264 DTB stage drives them */
    wire        r_dtb_miss, r_dtb_acv, r_dtb_fo_r, r_dtb_fo_w;
+   /* VIVT L1D: registered with them, the access went through DTB array 0 (no fault) and
+    * the entry that translated it; the DTB's ok vectors and PTE write (ev6_dxlate) */
+   wire        r_dtb_tb;
+   wire [$clog2(`EV6_TB_ENTRIES)-1:0] r_dtb_idx;
+   wire [`EV6_TB_ENTRIES-1:0] w_dtb_okr, w_dtb_okw;
+   wire        w_dtb_wr_valid;
+   wire [$clog2(`EV6_TB_ENTRIES)-1:0] w_dtb_wr_idx;
+   wire [76:0] w_dtb_wr_xl;
+`ifdef VIVT_L1D_FAST
+   /* stage B: the DTB translates the REGISTERED port-2 request (r_req2) and its registered
+    * outputs (w_cam_*) belong to the replay cycle.  The names the port-2 logic reads
+    * (w_mapped_addr, r_dtb_*) are a mux: a physical or superpage access -> its direct
+    * translation; a VIVT fast hit -> the line (PA tag, translation legal by the key); the
+    * replay cycle -> the CAM. */
+   wire [`IO_PA_WIDTH-1:0] w_cam_pa;
+   wire        w_cam_miss, w_cam_acv, w_cam_for, w_cam_fow, w_cam_tb;
+   wire [$clog2(`EV6_TB_ENTRIES)-1:0] w_cam_idx;
+   logic       w_p2_stall;    /* port-2 pass with no translation yet: say nothing, replay */
+   logic       r_park;        /* r_req2 is held for a re-inject (r_got_req2 is low) */
+   logic       r_vv_replay;   /* this port-2 pass is the replay: the CAM outputs are its */
+   logic       t_reinj2;      /* port 2 re-reads the set for the held r_req2 */
+   /* always park: a stalled pass re-injects no earlier than the next cycle, so the hold
+    * mux and the accept below see only the r_park flop */
+   wire        w_p2_hold = r_park;
+`else
+   wire        w_p2_hold = 1'b0;   /* no stage B: port 2 never holds a request */
+`endif
 
       
    mem_req_t n_req, r_req, t_req;
@@ -648,6 +675,17 @@ endfunction
    logic [`PA_WIDTH-1:LG_LOCK_BLK] r_link_reg;
    wire w_match_link2 = r_link_reg_val &&
                         (r_link_reg == w_mapped_addr[`PA_WIDTH-1:LG_LOCK_BLK]);
+   /* the port-2 op belongs to a flushed path: the drain is still on, or (VIVT stage B: it
+    * was held in r_park across the restart) its era is over.  Answer and forget it on this
+    * pass -- replaying it into the new era loses its answer, and a store would write a
+    * store-buffer slot the new era may own (r9999 e5d1871).  Commits are never dead. */
+`ifdef VIVT_L1D_FAST
+   wire w_p2_dead = !r_req2.commit && (drain_ds_complete || (r_req2.restart_id != restart_color));
+   wire w_p2_go = !w_p2_stall;
+`else
+   wire w_p2_dead = drain_ds_complete;
+   wire w_p2_go = 1'b1;
+`endif
 
 
    always_ff@(posedge clk)
@@ -660,12 +698,12 @@ endfunction
 	/* tracked at the IN-ORDER first pass (port 2 = core_mem_req ingress); misses
 	 * replay via port 1, which is OOO and must NOT touch the lock.  An LDx_L that
 	 * blocks re-issues and sets it again on its next port-2 pass. */
-	else if(r_got_req2 && (r_req2.op == MEM_LL || r_req2.op == MEM_LLD))
+	else if(r_got_req2 && w_p2_go && !w_p2_dead && (r_req2.op == MEM_LL || r_req2.op == MEM_LLD))
 	  begin
 	     r_link_reg_val <= 1'b1;
 	     r_link_reg <= w_mapped_addr[`PA_WIDTH-1:LG_LOCK_BLK];
 	  end
-	else if(n_core_mem_rsp_valid && r_got_req2 && !r_req2.commit &&
+	else if(n_core_mem_rsp_valid && r_got_req2 && w_p2_go && !r_req2.commit &&
 		(r_req2.op == MEM_SC || r_req2.op == MEM_SCD))
 	  begin
 	     /* STx_C: clear at its response, after the w_match_link2 check */
@@ -1100,7 +1138,11 @@ endfunction
 	/* independent of the color counters: the queue is empty, no pass or fill is
 	 * in progress and no answer is on its way out */
 	mem_quiet = mem_q_empty && (r_state == ACTIVE) && !r_got_req && !r_got_req2 &&
-		    !r_fill_rsp_pend && !w_rsp_v && !w_blk_v && !w_wake_v;
+		    !r_fill_rsp_pend && !w_rsp_v && !w_blk_v && !w_wake_v
+`ifdef VIVT_L1D_FAST
+		    && !r_park
+`endif
+		    ;
      end // always_comb
 
 `ifdef VERILATOR
@@ -1204,7 +1246,11 @@ endfunction
    always_comb
      begin
 	t_mq_mask = make_mask(t_mq_push_req);
+`ifdef VIVT_L1D_FAST
+	t_req_mask = w_p2_hold ? make_mask(r_req2) : make_mask(core_mem_req);
+`else
 	t_req_mask = make_mask(core_mem_req);
+`endif
      end
 
    always_ff@(posedge clk)
@@ -1278,9 +1324,15 @@ endfunction
 	r_hit_busy_addr2 <= reset ? 1'b0 : |w_hit_busy_addrs2;
 	/* hit-under-miss: the port-2 read raced the outstanding fill (or the dirty
 	 * victim writeback) of its set -- its RAM output is not trustworthy */
+`ifdef VIVT_L1D_FAST
+	r_fill_conflict2 <= reset ? 1'b0 : ((t_got_req2 || t_reinj2) && (r_state == INJECT_RELOAD) &&
+					    (t_cache_idx2 == r_mem_req_idx));
+	r_hit_busy_addrs2 <= (t_got_req2 || t_reinj2) ? w_hit_busy_addrs2 : {{N_MQ_ENTRIES{1'b1}}};
+`else
 	r_fill_conflict2 <= reset ? 1'b0 : (t_got_req2 && (r_state == INJECT_RELOAD) &&
 					    (t_cache_idx2 == r_mem_req_idx));
 	r_hit_busy_addrs2 <= t_got_req2 ? w_hit_busy_addrs2 : {{N_MQ_ENTRIES{1'b1}}};
+`endif
      end
 
 
@@ -1385,7 +1437,11 @@ endfunction
 	     r_miss_idx <= t_miss_idx;
 	     r_miss_addr <= t_miss_addr;
 	     r_got_req <= t_got_req;
+`ifdef VIVT_L1D_FAST
+	     r_got_req2 <= t_got_req2 | t_reinj2;
+`else
 	     r_got_req2 <= t_got_req2;
+`endif
 	     
 	     rr_got_req <= r_got_req;
 	     r_lock_cache <= n_lock_cache;
@@ -1424,7 +1480,11 @@ endfunction
 	     
 	     r_q_priority <= n_q_priority;
 	     r_must_forward  <= t_mh_block & t_pop_mq;
+`ifdef VIVT_L1D_FAST
+	     r_must_forward2 <= t_cm_block & (core_mem_req_ack | t_reinj2);
+`else
 	     r_must_forward2 <= t_cm_block & core_mem_req_ack;
+`endif
 	  end
      end // always_ff@ (posedge clk)
 
@@ -1893,6 +1953,27 @@ endfunction
     * registers the result, which is read only in the cycle after an accept
     * (r_got_req2) - keeping the port-2 accept decision off the CAM path.  a
     * commit's address comes from the store buffer, not from here */
+`ifdef VIVT_L1D_FAST
+   /* stage B: translate the registered port-2 request; the outputs are read only on its
+    * replay pass, the cycle after it was (re-)injected */
+   ev6_dxlate dxlate(
+		     .clk(clk),
+		     .reset(reset),
+		     .va(r_req2.addr),
+		     .phys(r_req2.dx_phys),
+		     .vpte(r_req2.dx_vpte),
+		     .alt(r_req2.dx_alt),
+		     .write(r_req2.is_store),
+		     .wrchk(r_req2.dx_wrchk),
+		     .dtb_ctl(dtb_ctl),
+		     .pa(w_cam_pa),
+		     .miss(w_cam_miss),
+		     .acv(w_cam_acv),
+		     .fo_r(w_cam_for),
+		     .fo_w(w_cam_fow),
+		     .tb(w_cam_tb),
+		     .hit_idx(w_cam_idx),
+`else
    ev6_dxlate dxlate(
 		     .clk(clk),
 		     .reset(reset),
@@ -1907,8 +1988,341 @@ endfunction
 		     .miss(r_dtb_miss),
 		     .acv(r_dtb_acv),
 		     .fo_r(r_dtb_fo_r),
-		     .fo_w(r_dtb_fo_w)
+		     .fo_w(r_dtb_fo_w),
+		     .tb(r_dtb_tb),
+		     .hit_idx(r_dtb_idx),
+`endif
+		     .okr(w_dtb_okr),
+		     .okw(w_dtb_okw),
+		     .wr_valid(w_dtb_wr_valid),
+		     .wr_idx(w_dtb_wr_idx),
+		     .wr_xl(w_dtb_wr_xl)
 		     );
+
+`ifdef VIVT_L1D
+   /* ---------------- VIVT L1D binding (stage A: SHADOW; r9999 l1d.sv) ----------------
+    * Each set also holds {kv, vtag, ti, ep} (dc_vtag; kv = the key is valid).  A plain
+    * port-2 access (ev6_d_plain: DTB array 0, mode IER_CM) "fast-hits" when the line is valid
+    * and key-valid, the VA tag matches, ep == epoch[ti], and DTB entry ti still allows the
+    * access (ev6_tlb's ok vectors: ASN / ASM, the mode's enable, no FOR / FOW).  The line's PA
+    * tag is unchanged and still supplies the PA.  Physical and superpage accesses never use
+    * or write a key: their PA is a function of the VA alone.
+    *
+    * Stage A changes no behaviour: the DTB still decides everything.  The key state evolves
+    * as the real design's would -- a fill clears the set's key (the MQ carries only the PA),
+    * a plain access the DTB hit and VIVT missed REBINDS the line (writes vtag + the key read
+    * at CAM time) -- and a sim-only checker asserts that every VIVT fast hit agrees with the
+    * DTB: same PA tag, translation legal for the access.
+    *
+    * No key is ever captured across a miss (fills install key-invalid; only a rebind sets a
+    * key, the cycle after its own CAM), so the in-flight-miss ABA the Murphi model found
+    * cannot arise, and a DTB fill need not wait for the L1D to go quiet. */
+   localparam VV_VT_BITS = 48 - IDX_STOP;   /* VA[47:IDX_STOP]: the set index holds the rest */
+`ifdef VIVT_EP_BITS
+   localparam VV_EP_BITS = `VIVT_EP_BITS;   /* sim: tiny epochs to exercise the wrap */
+`else
+   localparam VV_EP_BITS = 10;
+`endif
+   localparam VV_TI_BITS = $clog2(`EV6_TB_ENTRIES);
+   typedef struct packed {
+      logic 		     kv;     /* the key is valid */
+      logic [VV_VT_BITS-1:0] vt;
+      logic [VV_TI_BITS-1:0] ti;
+      logic [VV_EP_BITS-1:0] ep;
+   } vv_t;
+
+   vv_t r_vv_out2, t_vv_wr;
+   logic t_vv_wr_en;
+   logic r_tagwr_conflict2;
+   logic t_vv_ram_we;
+   logic [`LG_L1D_NUM_SETS-1:0] t_vv_ram_idx;
+   vv_t t_vv_ram_data;
+   wire w_vv_sweep_req;
+   wire [`LG_L1D_NUM_SETS-1:0] w_vv_sweep_idx;
+   wire [VV_EP_BITS-1:0] w_vv_ep_cur, w_vv_ep_cap;
+   wire w_vv_wrap, w_vv_stale;
+   wire [`LG_L1D_NUM_SETS-1:0] w_req2_set = r_req2.addr[IDX_STOP-1:IDX_START];
+   wire [VV_VT_BITS-1:0] w_req2_vt = r_req2.addr[47:IDX_STOP];
+   wire w_req2_plain = ev6_d_plain(r_req2.addr, r_req2.dx_phys, r_req2.dx_vpte, r_req2.dx_alt,
+				   r_req2.dx_wrchk, dtb_ctl);
+   /* the translation controls: a change makes the ok vectors and a CAM result stale */
+   wire [16:0] w_vv_ctl = {dtb_ctl.en, dtb_ctl.cm, dtb_ctl.altmode, dtb_ctl.spe, dtb_ctl.va48,
+			   dtb_ctl.asn};
+
+   ev6_vivt_key #(.EP_BITS(VV_EP_BITS), .LG_SETS(`LG_L1D_NUM_SETS)) vkey
+     (
+      .clk(clk),
+      .reset(reset),
+      .ctl(w_vv_ctl),
+      .op_valid(dtb_ctl.op_valid),
+      .wr_valid(w_dtb_wr_valid),
+      .wr_idx(w_dtb_wr_idx),
+      .wr_xl(w_dtb_wr_xl),
+      .rd_ti(r_vv_out2.ti),
+      .rd_ep(w_vv_ep_cur),
+      .cap_ti(r_dtb_idx),
+      .cap_ep(w_vv_ep_cap),
+      .rd2_ti('d0),
+      .rd2_ep(),
+      .wrap(w_vv_wrap),
+      .stale(w_vv_stale),
+      .sweep_req(w_vv_sweep_req),
+      .sweep_idx(w_vv_sweep_idx),
+      .sweep_ack(!w_cacheable_mem_rsp_valid)
+      );
+
+   /* dc_vtag's one write port: a fill replaces the line, so it clears the key (and wins); a
+    * sweep clears a set (no rebind then: stale holds); else a rebind */
+   always_comb
+     begin
+	t_vv_ram_we = w_cacheable_mem_rsp_valid || w_vv_sweep_req || t_vv_wr_en;
+	t_vv_ram_idx = w_cacheable_mem_rsp_valid ? r_mem_req_idx :
+		       w_vv_sweep_req ? w_vv_sweep_idx : w_req2_set;
+	t_vv_ram_data = t_vv_wr;
+	t_vv_ram_data.kv = !(w_cacheable_mem_rsp_valid || w_vv_sweep_req);
+     end // always_comb
+
+   ram1r1w #(.WIDTH($bits(vv_t)), .LG_DEPTH(`LG_L1D_NUM_SETS)) dc_vtag
+     (
+      .clk(clk),
+      .rd_addr(t_cache_idx2),
+      .wr_addr(t_vv_ram_idx),
+      .wr_data(t_vv_ram_data),
+      .wr_en(t_vv_ram_we),
+      .rd_data(r_vv_out2)
+      );
+
+   always_ff@(posedge clk)
+     begin
+	/* the port-2 read raced a fill's tag write to the same set: its outputs are old */
+	r_tagwr_conflict2 <= w_cacheable_mem_rsp_valid && (r_mem_req_idx == t_cache_idx2);
+     end // always_ff
+
+   logic w_vv_hit2, t_vv_cand2, t_conv_ok2;
+   always_comb
+     begin
+	w_vv_hit2 = r_valid_out2 && r_vv_out2.kv && (r_vv_out2.vt == w_req2_vt) &&
+		    (r_vv_out2.ep == w_vv_ep_cur) &&
+		    (r_req2.is_store ? w_dtb_okw[r_vv_out2.ti] : w_dtb_okr[r_vv_out2.ti]) &&
+		    !w_vv_stale && !r_tagwr_conflict2;
+     end // always_comb
+
+   always_comb
+     begin
+	/* a plain port-2 first pass that looks the line up for a cacheable access */
+	t_vv_cand2 = r_got_req2 && w_p2_go && ((r_state == ACTIVE) || (r_state == INJECT_RELOAD)) &&
+		     !r_req2.commit && !w_p2_dead && !r_req2.bad_addr &&
+		     (r_req2.op != MEM_MOV) && w_req2_plain &&
+		     t_remapped_req2.cached && !r_fill_conflict2;
+	/* the conventional path: the DTB translated the access legally, and the line's PA tag */
+	t_conv_ok2 = r_dtb_tb && r_valid_out2 && (r_tag_out2 == w_tlb_tag2);
+	/* rebind: the conventional path hit a line VIVT did not */
+	t_vv_wr_en = t_vv_cand2 && !w_vv_hit2 && t_conv_ok2 && !r_tagwr_conflict2 && !w_vv_stale;
+	t_vv_wr.kv = 1'b1;
+	t_vv_wr.vt = w_req2_vt;
+	t_vv_wr.ti = r_dtb_idx;
+	t_vv_wr.ep = w_vv_ep_cap;
+`ifdef VIVT_L1D_FAST
+	/* the CAM outputs are this request's only on its replay pass */
+	if(!r_vv_replay)
+	  begin
+	     t_vv_wr_en = 1'b0;
+	  end
+`endif
+     end // always_comb
+
+`ifdef VIVT_L1D_FAST
+   /* ---------------- stage B: the VIVT result decides port 2 ----------------
+    * A plain port-2 pass goes ahead on a VIVT fast hit; a physical or superpage access on
+    * its direct translation (ev6_d_direct, no CAM); a pass that needs no translation
+    * (commit, prefetch, GPR<->FPR move, misaligned) as it is.  Anything else says nothing
+    * this cycle (w_p2_stall), always parks, and re-injects from the park -- re-reading its
+    * set while the DTB translates r_req2 -- and the replay pass runs the old logic on the
+    * CAM outputs (and rebinds).  DTB misses, faults, VPTE / alt / wrchk accesses and
+    * uncached TB-mapped accesses all replay.  A held request goes ahead of any new one. */
+   wire w_p2_state_ok = (r_state == ACTIVE) || (r_state == INJECT_RELOAD);
+   wire [45:0] w_req2_direct = ev6_d_direct(r_req2.addr, r_req2.dx_phys, r_req2.dx_vpte,
+					    r_req2.dx_alt, dtb_ctl);
+   wire w_dir2 = w_req2_direct[45];
+   wire w_p2_need_xl = !r_req2.commit && !r_req2.bad_addr && (r_req2.op != MEM_MOV) &&
+		       (r_req2.op != MEM_PREFETCH);
+   wire w_vv_fast2 = w_vv_hit2 && w_req2_plain && !r_fill_conflict2;
+   always_comb
+     begin
+	w_p2_stall = r_got_req2 && w_p2_state_ok && !r_vv_replay && w_p2_need_xl && !w_dir2 &&
+		     !w_vv_fast2 && !w_p2_dead;   /* a dead op needs no translation */
+     end
+   assign w_mapped_addr = r_vv_replay ? w_cam_pa :
+			  w_dir2 ? w_req2_direct[43:0] :
+			  {{(`IO_PA_WIDTH-`PA_WIDTH){1'b0}}, r_tag_out2, r_req2.addr[TAG_LSB-1:0]};
+   assign r_dtb_miss = r_vv_replay ? w_cam_miss : 1'b0;
+   assign r_dtb_acv = r_vv_replay ? w_cam_acv : w_dir2 ? w_req2_direct[44] : 1'b0;
+   assign r_dtb_fo_r = r_vv_replay ? w_cam_for : 1'b0;
+   assign r_dtb_fo_w = r_vv_replay ? w_cam_fow : 1'b0;
+   assign r_dtb_tb = r_vv_replay ? w_cam_tb : !w_dir2;
+   assign r_dtb_idx = r_vv_replay ? w_cam_idx : r_vv_out2.ti;
+
+   always_ff@(posedge clk)
+     begin
+	if(reset)
+	  begin
+	     r_park <= 1'b0;
+	     r_vv_replay <= 1'b0;
+	  end
+	else
+	  begin
+	     r_park <= w_p2_stall || (r_park && !t_reinj2);
+	     r_vv_replay <= t_reinj2;
+	  end
+     end // always_ff
+
+`ifdef VERILATOR
+   /* sim-only reference: a second DTB on the pre-stage-B timing (the request as it is
+    * accepted), so every fast-hit and direct pass is checked against a real lookup in its
+    * own cycle.  Its array follows the same ops, so it holds the same entries. */
+   wire [`IO_PA_WIDTH-1:0] w_chk_pa;
+   wire w_chk_miss, w_chk_acv, w_chk_for, w_chk_fow, w_chk_tb;
+   ev6_dxlate dxlate_chk(
+		     .clk(clk),
+		     .reset(reset),
+		     .va(core_mem_req.addr),
+		     .phys(core_mem_req.dx_phys),
+		     .vpte(core_mem_req.dx_vpte),
+		     .alt(core_mem_req.dx_alt),
+		     .write(core_mem_req.is_store),
+		     .wrchk(core_mem_req.dx_wrchk),
+		     .dtb_ctl(dtb_ctl),
+		     .pa(w_chk_pa),
+		     .miss(w_chk_miss),
+		     .acv(w_chk_acv),
+		     .fo_r(w_chk_for),
+		     .fo_w(w_chk_fow),
+		     .tb(w_chk_tb),
+		     .hit_idx(),
+		     .okr(),
+		     .okw(),
+		     .wr_valid(),
+		     .wr_idx(),
+		     .wr_xl()
+		     );
+   /* the reference is good only on a fresh accept's pass (its input was this request) */
+   logic r_chk_fresh;
+   always_ff@(posedge clk)
+     begin
+	r_chk_fresh <= reset ? 1'b0 : t_got_req2;
+     end
+   longint unsigned r_b_fast, r_b_dir, r_b_stall, r_b_park, r_b_viol;
+   wire w_b_pass = r_got_req2 && w_p2_go && w_p2_state_ok && !r_vv_replay && w_p2_need_xl &&
+		   !w_p2_dead && r_chk_fresh;
+   always_ff@(posedge clk)
+     begin
+	if(reset)
+	  begin
+	     r_b_fast <= 0;
+	     r_b_dir <= 0;
+	     r_b_stall <= 0;
+	     r_b_park <= 0;
+	     r_b_viol <= 0;
+	  end
+	else
+	  begin
+	     if(w_b_pass && !w_dir2)
+	       begin
+		  r_b_fast <= r_b_fast + 1;
+		  if(!(w_chk_tb && (w_chk_pa[`IO_PA_WIDTH-1:`LG_L1D_CL_LEN] == w_mapped_addr[`IO_PA_WIDTH-1:`LG_L1D_CL_LEN])))
+		    begin
+		       r_b_viol <= r_b_viol + 1;
+		       $display("VIVT-B-VIOLATION cyc=%0d pc=%x va=%x st=%b pa=%x chk_pa=%x tb=%b miss=%b acv=%b for=%b fow=%b",
+				r_cycle, r_req2.pc, r_req2.addr, r_req2.is_store, w_mapped_addr, w_chk_pa,
+				w_chk_tb, w_chk_miss, w_chk_acv, w_chk_for, w_chk_fow);
+		    end
+	       end
+	     if(w_b_pass && w_dir2)
+	       begin
+		  r_b_dir <= r_b_dir + 1;
+		  if((w_chk_pa != w_mapped_addr) || (w_chk_acv != r_dtb_acv) || w_chk_miss ||
+		     w_chk_for || w_chk_fow)
+		    begin
+		       r_b_viol <= r_b_viol + 1;
+		       $display("VIVT-B-DIRECT-VIOLATION cyc=%0d pc=%x va=%x st=%b pa=%x chk_pa=%x acv=%b chk_acv=%b miss=%b",
+				r_cycle, r_req2.pc, r_req2.addr, r_req2.is_store, w_mapped_addr, w_chk_pa,
+				r_dtb_acv, w_chk_acv, w_chk_miss);
+		    end
+	       end
+	     if(w_p2_stall)
+	       begin
+		  r_b_stall <= r_b_stall + 1;
+	       end
+	     if(r_park)
+	       begin
+		  r_b_park <= r_b_park + 1;
+	       end
+	  end
+     end // always_ff
+   final
+     begin
+	$display("VIVT-B: fast %0d direct %0d stall %0d park-cycles %0d VIOLATIONS %0d",
+		 r_b_fast, r_b_dir, r_b_stall, r_b_park, r_b_viol);
+     end
+`endif
+`endif //  VIVT_L1D_FAST
+
+`ifdef VERILATOR
+   longint unsigned r_vv_cand, r_vv_conv, r_vv_hit, r_vv_rebind, r_vv_viol, r_vv_wraps;
+   always_ff@(posedge clk)
+     begin
+	if(reset)
+	  begin
+	     r_vv_cand <= 0;
+	     r_vv_conv <= 0;
+	     r_vv_hit <= 0;
+	     r_vv_rebind <= 0;
+	     r_vv_viol <= 0;
+	     r_vv_wraps <= 0;
+	  end
+	else
+	  begin
+	     if(t_vv_cand2)
+	       begin
+		  r_vv_cand <= r_vv_cand + 1;
+	       end
+	     if(t_vv_cand2 && t_conv_ok2)
+	       begin
+		  r_vv_conv <= r_vv_conv + 1;
+	       end
+	     if(t_vv_cand2 && w_vv_hit2)
+	       begin
+		  r_vv_hit <= r_vv_hit + 1;
+	       end
+	     if(t_vv_wr_en)
+	       begin
+		  r_vv_rebind <= r_vv_rebind + 1;
+	       end
+	     if(w_vv_wrap)
+	       begin
+		  r_vv_wraps <= r_vv_wraps + 1;
+	       end
+`ifndef VIVT_L1D_FAST
+	     if(t_vv_cand2 && w_vv_hit2 && !t_conv_ok2)
+`else
+	     if(1'b0)   /* stage B: the fast pass's "conventional" view is the line itself; dxlate_chk checks it */
+`endif
+	       begin
+		  r_vv_viol <= r_vv_viol + 1;
+		  $display("VIVT-VIOLATION cyc=%0d pc=%x va=%x st=%b ti=%0d ep=%0d cur=%0d dtb_tb=%b miss=%b acv=%b for=%b fow=%b dtb_idx=%0d tag=%x dtbtag=%x",
+			   r_cycle, r_req2.pc, r_req2.addr, r_req2.is_store,
+			   r_vv_out2.ti, r_vv_out2.ep, w_vv_ep_cur, r_dtb_tb, r_dtb_miss, r_dtb_acv,
+			   r_dtb_fo_r, r_dtb_fo_w, r_dtb_idx, r_tag_out2, w_tlb_tag2);
+	       end
+	  end
+     end // always_ff
+   final
+     begin
+	$display("VIVT: cand %0d conv_hit %0d vivt_hit %0d rebind %0d wraps %0d VIOLATIONS %0d",
+		 r_vv_cand, r_vv_conv, r_vv_hit, r_vv_rebind, r_vv_wraps, r_vv_viol);
+     end
+`endif
+`endif //  `ifdef VIVT_L1D
    
 
 
@@ -1964,6 +2378,9 @@ endfunction
 	
 	t_got_req = 1'b0;
 	t_got_req2 = 1'b0;
+`ifdef VIVT_L1D_FAST
+	t_reinj2 = 1'b0;
+`endif
 	
 	t_got_non_mem = 1'b0;
 	n_last_wr = 1'b0;
@@ -2008,6 +2425,19 @@ endfunction
 		  (core_mem_req.is_atomic ? mem_q_empty : 1'b1) &&
 		  w_one_memop_ok &&
 		  (core_mem_req.commit || !r_rob_inflight[{core_mem_req.restart_id, core_mem_req.rob_ptr}]);
+`ifdef VIVT_L1D_FAST
+	/* a held port-2 request (stall/park) re-injects ahead of anything new: it was
+	 * accepted already, so it needs only the MQ room a fresh accept would */
+	if(w_p2_hold)
+	  begin
+	     t_p2_ok = !(mem_q_almost_full||mem_q_full);
+	  end
+	/* the stall cycle takes nothing new: r_req2 is parked into r_park */
+	if(w_p2_stall)
+	  begin
+	     t_p2_ok = 1'b0;
+	  end
+`endif
 	
 	/* whole-struct default first: every field is set just below, but Verilator 4.200's
 	 * latch check does not count field-by-field assignment as assigning the struct */
@@ -2066,8 +2496,14 @@ endfunction
 	 * The index is within the page offset (VA index == PA index); the physical tag
 	 * is enforced one cycle later by the hit-test (r_tag_out2 == w_tlb_tag2), which
 	 * gates whether the forwarded data is actually used. */
+`ifdef VIVT_L1D_FAST
+	t_cm_block = r_got_req && r_last_wr &&
+		     (r_cache_idx == (w_p2_hold ? r_req2.addr[IDX_STOP-1:IDX_START] :
+				      core_mem_req.addr[IDX_STOP-1:IDX_START]));
+`else
 	t_cm_block = r_got_req && r_last_wr &&
 		     (r_cache_idx == core_mem_req.addr[IDX_STOP-1:IDX_START]);
+`endif
 
 
 	t_cm_block_stall = t_cm_block && !(r_did_reload||r_is_retry);//1'b0;
@@ -2077,7 +2513,7 @@ endfunction
 	 * clean and not just written by port 1 (rr_last_wr: the port-2 read could predate
 	 * that write) starts its fill here.  Anything else takes the MQ path. */
 	t_direct_fill = 1'b0;
-	t_direct_fill_ok = (r_state == ACTIVE) && r_got_req2 && !drain_ds_complete &&
+	t_direct_fill_ok = (r_state == ACTIVE) && r_got_req2 && !w_p2_dead &&
 			   r_req2.lsu_hold && !r_req2.is_store && t_remapped_req2.cached &&
 			   !t_port2_hit_cache && !r_hit_busy_addr2 &&
 			   mem_q_empty && !r_got_req && !rr_last_wr && !r_lock_cache &&
@@ -2104,7 +2540,7 @@ endfunction
 	 * fill is outstanding (INJECT_RELOAD): port 2 only READS the arrays and the
 	 * fill is the only writer, so the two never collide.  A request to the set
 	 * being filled is treated as a miss (r_fill_conflict2). */
-	if(r_got_req2 && ((r_state == ACTIVE) || (r_state == INJECT_RELOAD)))
+	if(r_got_req2 && w_p2_go && ((r_state == ACTIVE) || (r_state == INJECT_RELOAD)))
 		 begin
 		    n_core_mem_rsp.data = r_req2.addr;
 		    n_core_mem_rsp.rob_ptr = r_req2.rob_ptr;
@@ -2118,7 +2554,7 @@ endfunction
 			 /* retired plain store: queue its write (fires at the MQ head) */
 			 t_push_miss = 1'b1;
 		      end
-		    else if(drain_ds_complete)
+		    else if(w_p2_dead)
 		      begin
 			 n_core_mem_rsp.dst_valid = r_req2.dst_valid;
 			 n_core_mem_rsp.bad_addr = r_req2.bad_addr;
@@ -2529,7 +2965,7 @@ endfunction
 		 begin
 		    /* stage B: a probe is waiting for the port-1/port-2 pipes to drain */
 		 end
-	       else if(core_mem_req_valid &&
+	       else if((core_mem_req_valid || w_p2_hold) &&
 		  /* port2 is a 2-stage pipe: the request is ACKed here in ACTIVE but
 		   * PROCESSED next cycle under `ACTIVE:`.  If this cycle's logic already
 		   * decided to leave ACTIVE (a miss, a flush -> FLUSH_CL_WAIT, ...), the
@@ -2624,7 +3060,7 @@ endfunction
 		     if(w_fill_bypass)
 		       begin
 			  t_pt1 = "P";
-			  if(r_got_req2)
+			  if(r_got_req2 && w_p2_go)
 			    begin
 			       n_fill_rsp_pend = 1'b1;
 			    end
@@ -2642,7 +3078,7 @@ endfunction
 		     n_inhibit_write = 1'b0;
 		     n_reload_issue = 1'b0;
 		  end
-		else if(t_p2_ok && !core_mem_req.is_atomic && !t_prb_pend)
+		else if(t_p2_ok && (w_p2_hold || !core_mem_req.is_atomic) && !t_prb_pend)
 		  begin
 		     /* hit-under-miss: keep taking port-2 requests while the fill is out */
 		     t_p2_accept = 1'b1;
@@ -2833,6 +3269,18 @@ endfunction
 	  begin
 	     core_mem_req_ack = 1'b1;
 	  end
+`ifdef VIVT_L1D_FAST
+	if(t_p2_accept && w_p2_hold)
+	  begin
+	     /* re-inject the held request: re-read its set; the DTB has its PA next cycle */
+	     t_cache_idx2 = r_req2.addr[IDX_STOP-1:IDX_START];
+	     t_cache_tag2 = r_req2.addr[`PA_WIDTH-1:TAG_LSB];
+	     t_reinj2 = 1'b1;
+	     n_last_wr2 = r_last_wr2;
+	     n_last_rd2 = r_last_rd2;
+	  end
+	else
+`endif
 	if(t_p2_accept)
 	  begin
 		  //use 2nd read port

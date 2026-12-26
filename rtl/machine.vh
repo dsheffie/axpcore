@@ -106,7 +106,7 @@
 
 `define MUL_LAT 3
 
-`define MAX_LAT (`MUL_LAT+3)
+`define MAX_LAT (`MUL_LAT)
 
 /* FP pipe (exec.sv), cycles from the operands to the result : alpha_fpu, and
  * alpha_fdiv (iterative divide / sqrt).  the FP writeback-slot vector reaches

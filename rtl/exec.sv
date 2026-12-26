@@ -1030,10 +1030,8 @@ module exec(clk,
 	     n_wb_bitvec[i] = r_wb_bitvec[i+1];	     
 	  end
 	
-	if(t_start_mul&r_start_int)
-	  begin
-	     n_wb_bitvec[`MUL_LAT] = 1'b1;
-	  end
+	/* the top bit : a multiply is the longest op that reserves a slot */
+	n_wb_bitvec[`MUL_LAT] = t_start_mul&r_start_int;
      end // always_comb
 
    
@@ -1428,7 +1426,7 @@ module exec(clk,
 									 );
 		
 		t_alu_entry_rdy[i] = r_alu_sched_valid[i] &&
-				     (uses_mul(r_alu_sched_uops[i].op) ?  !r_wb_bitvec[`MUL_LAT+2] : !r_wb_bitvec[1])
+				     (uses_mul(r_alu_sched_uops[i].op) | !r_wb_bitvec[1])
 				     ? (
 					(t_alu_srcA_match[i] |r_alu_srcA_rdy[i]) & 
 					(t_alu_srcB_match[i] |r_alu_srcB_rdy[i]) &

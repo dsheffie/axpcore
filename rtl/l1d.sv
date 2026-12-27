@@ -909,8 +909,10 @@ endfunction
       return e;
    endfunction
 
-   logic [N_LSU-1:0] t_sb_row, t_sb_older, t_sb_match, t_sb_youngest;
-   logic [15:0] 	 t_ld_mask2;
+   logic [N_LSU-1:0] r_sb_row, t_sb_older, t_sb_match, t_sb_youngest;
+   logic [N_LSU-1:0] t_sb_omatch, t_sb_tageq;
+   logic 				   t_sb_yfull;
+   logic [15:0] 	 r_ld_mask2;
    logic [`LG_MEM_SCHED_ENTRIES-1:0] t_sb_y;
    logic 				   t_sb_fwd, t_sb_blk;
    blk_code_t				   t_sb_code;
@@ -918,10 +920,19 @@ endfunction
    logic [L1D_CL_LEN_BITS-1:0] 		   t_sb_line, t_sb_bytes;
    logic 				   w_sb_fwd_op;
 
+   /* r_req2's byte mask and LSU age-matrix row, computed a cycle early so the
+    * store-buffer compare starts from flops.  A row one cycle stale is safe under the
+    * live mask: a freed slot is invalid for at least a cycle before it is reallocated. */
+   always_ff@(posedge clk)
+     begin
+	/* this is n_req2, written as a late select: the accept (t_got_req2) arrives last */
+	r_sb_row <= t_got_req2 ? lsu_sb.matrix[core_mem_req.lsu_idx*N_LSU +: N_LSU] :
+		    lsu_sb.matrix[r_req2.lsu_idx*N_LSU +: N_LSU];
+	r_ld_mask2 <= t_got_req2 ? make_mask(core_mem_req) : r_ld_mask2;
+     end // always_ff@ (posedge clk)
+
    always_comb
      begin
-	t_ld_mask2 = make_mask(r_req2);
-	t_sb_row = lsu_sb.matrix[r_req2.lsu_idx*N_LSU +: N_LSU];
 	t_sb_y = 'd0;
 	for(integer j = 0; j < N_LSU; j = j + 1)
 	  begin
@@ -929,17 +940,25 @@ endfunction
 	      * the slot is freed and a reuse never sets it again.  (A 1-bit slot epoch aliases
 	      * when the slot is reused twice while the load waits to compare: the load then
 	      * blocks on a store younger than itself.) */
-	     t_sb_older[j] = r_req2.lsu_older_st[j] & lsu_sb.live[j] & t_sb_row[j];
-	     t_sb_match[j] = t_sb_older[j] &
-			     /* the full PA : an I/O store must not match a DRAM load with the same low bits */
-			     (r_sb_pa[j][`IO_PA_WIDTH-1:`LG_L1D_CL_LEN] == w_mapped_addr[`IO_PA_WIDTH-1:`LG_L1D_CL_LEN]) &
-			     (|(r_sb_mask[j] & t_ld_mask2));
+	     t_sb_older[j] = r_req2.lsu_older_st[j] & lsu_sb.live[j] & r_sb_row[j];
+	     /* split the line compare: the in-page part comes from r_req2 (a flop, and the
+	      * same in the VA and the PA), the tag part from w_mapped_addr (under VIVT the
+	      * L1D tag BRAM output).  Only the cheap tag compare sits after the BRAM. */
+	     t_sb_omatch[j] = t_sb_older[j] &
+			      (r_sb_pa[j][TAG_LSB-1:`LG_L1D_CL_LEN] == r_req2.addr[TAG_LSB-1:`LG_L1D_CL_LEN]) &
+			      (|(r_sb_mask[j] & r_ld_mask2));
+	     /* the full PA : an I/O store must not match a DRAM load with the same low bits */
+	     t_sb_tageq[j] = (r_sb_pa[j][`IO_PA_WIDTH-1:TAG_LSB] == w_mapped_addr[`IO_PA_WIDTH-1:TAG_LSB]);
+	     t_sb_match[j] = t_sb_omatch[j] & t_sb_tageq[j];
 	  end
-	/* the youngest overlapping older store: no other match is younger than it */
+	/* the youngest page-offset-overlapping older store, picked without the tag (so the
+	 * select and the store-buffer reads below start from flops).  It forwards only if
+	 * its tag matches too; a full match behind a younger offset-only match (page-offset
+	 * aliasing) cannot forward and blocks, as any unforwardable match does. */
 	for(integer j = 0; j < N_LSU; j = j + 1)
 	  begin
-	     t_sb_youngest[j] = t_sb_match[j] &
-				((t_sb_match & ~lsu_sb.matrix[j*N_LSU +: N_LSU] & ~(1 << j)) == 'd0);
+	     t_sb_youngest[j] = t_sb_omatch[j] &
+				((t_sb_omatch & ~lsu_sb.matrix[j*N_LSU +: N_LSU] & ~(1 << j)) == 'd0);
 	     if(t_sb_youngest[j])
 	       begin
 		  t_sb_y = j[`LG_MEM_SCHED_ENTRIES-1:0];
@@ -951,18 +970,19 @@ endfunction
 		      (r_sb_op[t_sb_y] == MEM_SW) | (r_sb_op[t_sb_y] == MEM_SD);
 	t_sb_line = sb_line(r_sb_op[t_sb_y], r_sb_pa[t_sb_y][3:0], r_sb_data[t_sb_y]);
 	t_sb_bytes = expand_mask(r_sb_mask[t_sb_y]);
+	t_sb_yfull = |(t_sb_youngest & t_sb_tageq);
 	/* forward when the youngest overlapping older store covers every load byte */
-	t_sb_fwd = (|t_sb_match) & lsu_sb.data_ok[t_sb_y] & r_sb_cached[t_sb_y] & t_remapped_req2.cached &
+	t_sb_fwd = t_sb_yfull & lsu_sb.data_ok[t_sb_y] & r_sb_cached[t_sb_y] & t_remapped_req2.cached &
 		   w_sb_fwd_op &
-		   ((t_ld_mask2 & ~r_sb_mask[t_sb_y]) == 16'd0);
+		   ((r_ld_mask2 & ~r_sb_mask[t_sb_y]) == 16'd0);
 	/* an uncached load waits for EVERY older store (device ordering); a cached
 	 * one only for overlapping stores it cannot forward from */
 	t_sb_blk = r_req2.lsu_hold & !r_req2.is_store &
 		   (t_remapped_req2.cached ? ((|t_sb_match) & !t_sb_fwd) : (|t_sb_older));
 	t_sb_code = BLK_SB_CONFLICT;
 	t_sb_blk_st = t_remapped_req2.cached ? t_sb_match : t_sb_older;
-	if(t_remapped_req2.cached && !lsu_sb.data_ok[t_sb_y] && r_sb_cached[t_sb_y] && w_sb_fwd_op &&
-	   ((t_ld_mask2 & ~r_sb_mask[t_sb_y]) == 16'd0))
+	if(t_remapped_req2.cached && t_sb_yfull && !lsu_sb.data_ok[t_sb_y] && r_sb_cached[t_sb_y] && w_sb_fwd_op &&
+	   ((r_ld_mask2 & ~r_sb_mask[t_sb_y]) == 16'd0))
 	  begin
 	     /* only the data is missing: wait for it, not for the drain */
 	     t_sb_code = BLK_SB_DATA;

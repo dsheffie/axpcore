@@ -17,14 +17,7 @@
 #include "interpret.hh"
 #include "globals.hh"
 
-#ifdef __APPLE__
-#include "TargetConditionals.h"
-#ifdef TARGET_OS_MAC
-#include "osx_elf.h"
-#endif
-#else
-#include <elf.h>
-#endif
+#include "elf64.hh"
 
 static const uint8_t magicArr[4] = {0x7f, 'E', 'L', 'F'};
 

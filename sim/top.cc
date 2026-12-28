@@ -1,7 +1,6 @@
 
 #include "top.hh"
 #include "alpha_interp.hh"
-#include "es40_board.hh"
 #include <deque>
 #include <queue>
 #include <signal.h>
@@ -71,7 +70,7 @@ static std::map<int,uint64_t> fault_to_restart_distribution;
 static std::map<int,uint64_t> mmu_walk_lat;
 
 static uint64_t l1d_stall_reasons[8] = {0};
-static bool enable_checker = true, use_checkpoint = false, use_es40 = false;
+static bool enable_checker = true, use_checkpoint = false;
 
 static long long mispred_cycle = -1L;
 void record_exec_mispred(long long curr_cycle) {
@@ -591,120 +590,9 @@ static bool uc_logs_equal() {
   }
   return ok;
 }
-/* --es40 : the ES40 platform behind the RTL - the core is RTL, the platform
- * is C++ (es40_board_t, the board alpha_iss boots SRM + Linux on).  there is
- * ONE board and the RTL owns it : its uncached beats become device accesses
- * (the byte enables give offset and size, for loads too, so side-effecting
- * reads see their real width).  the checker models no devices : its device
- * reads replay the values the RTL's reads got, in order (uncached loads wait
- * for the ROB head, so the RTL's reads are in program order and land before
- * the checker retires them), and its device writes are compared with the
- * RTL's in order (the RTL's land after retirement, so either side may lead).
- * the board's view of the CPU (g_plat_s) carries its time base, the
- * interrupt lines and the pc for its diagnostics. */
-static alpha_state_t g_plat_s;
-static es40_board_t *g_plat = nullptr;
-struct io_op_t {
-  uint64_t pa;
-  int bytes;
-  uint64_t v;
-};
-static std::deque<io_op_t> g_rtl_io_rd, g_rtl_io_wr, g_chk_io_wr;
-static uint64_t g_io_reads = 0, g_io_writes = 0;
-
-static void io_mismatch(const char *what, const io_op_t *chk, const io_op_t *rtl) {
-  std::cout << "device " << what << " differs :";
-  if(chk) {
-    std::cout << std::hex << " checker pa " << chk->pa << " (" << std::dec << chk->bytes << ")" << std::hex << " v " << chk->v;
-  }
-  else {
-    std::cout << " checker none";
-  }
-  if(rtl) {
-    std::cout << std::hex << " rtl pa " << rtl->pa << " (" << std::dec << rtl->bytes << ")" << std::hex << " v " << rtl->v;
-  }
-  else {
-    std::cout << " rtl none";
-  }
-  std::cout << std::dec << std::endl;   /* abort() drops buffered output */
-  abort();
-}
-
-/* match the oldest unmatched device writes of each side */
-static void io_writes_match() {
-  while(not(g_rtl_io_wr.empty()) and not(g_chk_io_wr.empty())) {
-    const io_op_t &a = g_chk_io_wr.front(), &b = g_rtl_io_wr.front();
-    if((a.pa != b.pa) or (a.bytes != b.bytes) or (a.v != b.v)) {
-      io_mismatch("write", &a, &b);
-    }
-    g_chk_io_wr.pop_front();
-    g_rtl_io_wr.pop_front();
-    ++g_io_writes;
-  }
-}
-
-/* one RTL uncached beat : 16-byte aligned addr, mask = byte enables */
-static void plat_beat(uint64_t addr, bool st, uint8_t *data, uint16_t mask) {
-  int off = (mask == 0) ? 0 : __builtin_ctz(mask);
-  int bytes = __builtin_popcount(mask);
-  bool ok = (mask != 0) && ((mask >> off) == ((1U << bytes) - 1)) &&
-    ((bytes == 1) || (bytes == 2) || (bytes == 4) || (bytes == 8)) && ((off % bytes) == 0);
-  if(not(ok)) {
-    std::cerr << "es40 : uncached beat " << std::hex << addr << " mask " << mask << std::dec
-	      << " is not one aligned 1/2/4/8-byte access\n";
-    abort();
-  }
-  io_op_t op;
-  op.pa = addr + off;
-  op.bytes = bytes;
-  op.v = 0;
-  if(st) {
-    memcpy(&op.v, data + off, bytes);
-    g_plat->io_write(op.pa, op.v, bytes);
-    g_rtl_io_wr.push_back(op);
-    io_writes_match();
-  }
-  else {
-    op.v = g_plat->io_read(op.pa, bytes);
-    memcpy(data + off, &op.v, bytes);
-    g_rtl_io_rd.push_back(op);
-  }
-}
-
-/* the checker's board : no devices, the RTL's results */
-struct replay_board_t : public board_t {
-  uint64_t io_read(uint64_t pa, int bytes) override {
-    io_op_t chk;
-    chk.pa = pa;
-    chk.bytes = bytes;
-    chk.v = 0;
-    if(g_rtl_io_rd.empty()) {
-      io_mismatch("read", &chk, nullptr);
-    }
-    io_op_t rtl = g_rtl_io_rd.front();
-    if((rtl.pa != pa) or (rtl.bytes != bytes)) {
-      io_mismatch("read", &chk, &rtl);
-    }
-    g_rtl_io_rd.pop_front();
-    ++g_io_reads;
-    return rtl.v;
-  }
-  void io_write(uint64_t pa, uint64_t v, int bytes) override {
-    io_op_t op;
-    op.pa = pa;
-    op.bytes = bytes;
-    op.v = v & ((bytes == 8) ? ~0UL : ((1UL << (8*bytes)) - 1));
-    g_chk_io_wr.push_back(op);
-    io_writes_match();
-  }
-};
-static replay_board_t g_replay_board;
-
 static bool g_pal_en = false;
 static uint64_t g_pal_base = 0;
 static uint64_t g_i_ctl = 0;
-/* --srm : the RTL resets in PALmode at the SROM stub (pal/srom_stub) */
-static bool g_reset_palmode = false;
 
 uint64_t schedules[2] = {0};
 uint64_t schedules_alloc[2] = {0};
@@ -1491,7 +1379,6 @@ int main(int argc, char **argv) {
   std::string sysArgs, pipelog, dma_seq_s;
   std::string rv32_binary = "dhrystone3";
   std::string palimage;
-  std::string srm_rom, flash_img, toy_img, dpr_img, disk0, console_in, console_prompt;
   std::string retire_name;
   bool window, retiretrace = false, verbose = false;
   uint64_t heartbeat = 1UL<<36, start_trace_at = ~0UL;
@@ -1516,14 +1403,6 @@ int main(int argc, char **argv) {
       ("isdump,d", po::value<bool>(&use_checkpoint)->default_value(false), "is a dump")
       ("file,f", po::value<std::string>(&rv32_binary), "mips binary")
       ("palcode", po::value<std::string>(&palimage), "alpha PAL image (ELF, 32KB-aligned entry = PAL_BASE) : real CALL_PAL / OPCDEC dispatch")
-      ("es40", po::value<bool>(&use_es40)->default_value(false), "with --palcode : the ES40 platform (es40_board_t) on the uncached port, not the test device")
-      ("srm", po::value<std::string>(&srm_rom), "with --palcode/-f pal/srom_stub --es40 true : ES40 SRM ROM (cl67srmrom.exe) booted from reset")
-      ("flash", po::value<std::string>(&flash_img), "ES40 boot flash image (2MB raw) : SRM environment (and console, if partitioned)")
-      ("toy", po::value<std::string>(&toy_img), "ES40 CMOS image (256 bytes)")
-      ("dpr", po::value<std::string>(&dpr_img), "ES40 DPR image (ES40-Emu dpr.rom)")
-      ("dqa0", po::value<std::string>(&disk0), "disk image (read-only) for the primary IDE master")
-      ("console-input", po::value<std::string>(&console_in), "typed into COM1 at the first P00>>> prompt (\\r appended)")
-      ("console-prompt", po::value<std::string>(&console_prompt), "COM1 output that triggers --console-input (default P00>>>)")
       ("heartbeat,h", po::value<uint64_t>(&heartbeat)->default_value(1UL<<24), "heartbeat for stats")
       ("memlat,m", po::value<uint64_t>(&mem_lat)->default_value(4), "memory latency")
       ("pipelog,p", po::value<std::string>(&pipelog), "log for pipeline tracing")
@@ -1637,45 +1516,6 @@ int main(int argc, char **argv) {
       ssa->board_mode = true;
       ssa->ram_size = 1UL << 32;
       ssa->board = &g_iss_dev;
-      if(use_es40) {
-	g_plat = new es40_board_t(&g_plat_s, 28);
-	ssa->board = &g_replay_board;
-      }
-      if(not(srm_rom.empty())) {
-	/* ES40 SRM from reset : the console where the SROM leaves it (in
-	 * both memories), the board's images, and the reset state the stub
-	 * (-f / --palcode pal/srom_stub) does not set : PALmode and I_CTL
-	 * (alpha_iss boot_srm, ES40-Emu Ev68Reset) */
-	if(not(use_es40)) {
-	  std::cerr << "--srm needs --es40 true\n";
-	  return -1;
-	}
-	if(not(es40_load_srm_rom(s->mem, srm_rom.c_str()) and es40_load_srm_rom(ssa->mem, srm_rom.c_str()))) {
-	  return -1;
-	}
-	if((not(flash_img.empty()) and not(g_plat->load_flash(flash_img.c_str()))) or
-	   (not(toy_img.empty()) and not(g_plat->load_toy(toy_img.c_str()))) or
-	   (not(dpr_img.empty()) and not(g_plat->load_dpr(dpr_img.c_str()))) or
-	   (not(disk0.empty()) and not(g_plat->attach_disk(0, 0, disk0.c_str())))) {
-	  return -1;
-	}
-	if(not(flash_img.empty()) and es40_load_srm_flash(s->mem, g_plat->flash.mem)) {
-	  es40_load_srm_flash(ssa->mem, g_plat->flash.mem);
-	  std::cerr << "console loaded from the flash SRM partition\n";
-	}
-	if(not(console_in.empty())) {
-	  g_plat->console_input = console_in + "\r";
-	}
-	if(not(console_prompt.empty())) {
-	  g_plat->console_prompt = console_prompt;
-	}
-	g_reset_palmode = true;
-	g_i_ctl = 0x502086;            /* IC_EN, SDE1, SL_XMIT, ST_WAIT_64K, TB_MB_EN */
-	ssa->ipr[EV6_I_CTL] = g_i_ctl;
-	ssa->palmode = true;
-	ssa->shadow_active = true;     /* palmode && SDE1 */
-	ssa->ram_size = 1UL << 28;     /* the board's memory (es40_board_t mem_bits) */
-      }
       ssa->dtb_identity = false;
       /* the l1d answers a load to R31 (prefetch) before any fault check;
        * the 21264 "may" fault it (HRM 2.6) - keep the checker with the RTL */
@@ -1714,7 +1554,7 @@ int main(int argc, char **argv) {
   /* the PAL substrate's reset state : core_l1d_l1i's reset_* ports (the FPGA
    * drives them from its control registers) */
   tb->reset_pal_en = g_pal_en;
-  tb->reset_palmode = g_reset_palmode;
+  tb->reset_palmode = 0;
   tb->reset_pal_base = g_pal_base;
   tb->reset_i_ctl = g_i_ctl;
   reset_core(tb, cycle, s->pc);
@@ -2374,13 +2214,7 @@ int main(int argc, char **argv) {
       //req.addr, req.tag);
 
       if(req.uncached) {
-	if(g_plat) {
-	  g_plat_s.icnt = cycle;
-	  plat_beat(req.addr, req.is_store, reinterpret_cast<uint8_t*>(req.data), req.mask);
-	}
-	else {
-	  g_rtl_dev.beat(req.addr, req.is_store, reinterpret_cast<uint8_t*>(req.data), req.mask);
-	}
+	g_rtl_dev.beat(req.addr, req.is_store, reinterpret_cast<uint8_t*>(req.data), req.mask);
 	if(not(req.is_store)) {
 	  memcpy(tb->mem_rsp_load_data, req.data, 16);
 	}
@@ -2442,13 +2276,6 @@ int main(int argc, char **argv) {
       got_putchar = false;
     }
     ++cycle;
-    /* the board's clocked events (the interval timer) run on RTL cycles;
-     * its irq_h<5:0> feed ISUM EI<38:33> */
-    if(g_plat) {
-      g_plat_s.icnt = cycle;
-      g_plat->board_tick();
-      tb->alpha_eir = g_plat_s.eir & 0x3f;
-    }
     /* HW_TOPDOWN: sweep the select; pmu_value is the select of two cycles ago */
     g_pmu_val[(cycle - 2) & 31] = tb->pmu_value;
     tb->pmu_sel = cycle & 31;
@@ -2489,17 +2316,6 @@ int main(int argc, char **argv) {
 	std::cout << "checker I/O equal rtl I/O (" << g_rtl_dev.log.size() << " ops)\n";
       }
       else {
-	mem_eq = 1;
-      }
-    }
-    if(g_plat) {
-      /* every RTL device read was replayed and every write matched */
-      if(g_rtl_io_rd.empty() and g_rtl_io_wr.empty() and g_chk_io_wr.empty()) {
-	std::cout << "checker device ops equal rtl device ops (" << g_io_reads << " reads, " << g_io_writes << " writes)\n";
-      }
-      else {
-	std::cout << "device ops left unmatched : rtl reads " << g_rtl_io_rd.size() << ", rtl writes "
-		  << g_rtl_io_wr.size() << ", checker writes " << g_chk_io_wr.size() << "\n";
 	mem_eq = 1;
       }
     }

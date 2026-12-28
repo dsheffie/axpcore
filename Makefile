@@ -1,10 +1,9 @@
 UNAME_S = $(shell uname -s)
 
-OBJ = top.o verilated.o verilated_fst_c.o loadelf.o interpret.o alpha_interp.o es40_board.o sym810.o s3vga.o axfb.o vnc.o scsi_disk.o disassemble.o helper.o saveState.o syscall.o temu_code.o
+OBJ = top.o verilated.o verilated_fst_c.o loadelf.o interpret.o alpha_interp.o disassemble.o helper.o saveState.o syscall.o temu_code.o
 
-# rtl/ : the core RTL ; sim/ : the C++ simulators (Verilator harness, ISS) ;
-# board/ : the ES40 platform model (shared with electric-vlasic's es40_arm)
-VPATH = sim board
+# rtl/ : the core RTL ; sim/ : the C++ simulators (Verilator harness, ISS)
+VPATH = sim
 
 SV_SRC = $(addprefix rtl/,core_l1d_l1i.sv core.sv exec.sv decode_alpha.sv alpha_zapper.sv shiftregbit.sv shift_right.sv mul.sv find_first_set.sv l1d.sv machine.vh predecode.sv rob.vh uop.vh ram1r1w.sv ram2r1w.sv popcount.sv count_leading_zeros.sv fair_sched.sv csa.sv rf6r3w.sv fp_regfile.sv reg_ram1rw.sv l2.sv mwidth_add.sv addsub.sv l1i_2way.sv compute_pht_idx.sv clz64.sv ctz64.sv alpha_fp.sv alpha_fp.vh ev6.vh ev6_ixlate.sv ev6_dxlate.sv ev6_tlb.sv)
 
@@ -41,7 +40,7 @@ endif
 OPT = -O3 -g -std=c++14 -fomit-frame-pointer
 SF_DIR = softfloat/build/Linux-x86_64-GCC
 SF_LIB = $(SF_DIR)/softfloat.a
-CXXFLAGS = -std=c++11 -g  $(OPT) -Isim -Iboard -I$(VERILATOR_INC) -I$(VERILATOR_DPI_INC) -I$(SF_DIR) -Isoftfloat/source/include #-DLINUX_SYSCALL_EMULATION=1
+CXXFLAGS = -std=c++11 -g  $(OPT) -Isim -I$(VERILATOR_INC) -I$(VERILATOR_DPI_INC) -I$(SF_DIR) -Isoftfloat/source/include #-DLINUX_SYSCALL_EMULATION=1
 LIBS =  $(EXTRA_LD) -lpthread
 
 DEP = $(OBJ:.o=.d)
@@ -62,10 +61,9 @@ $(EXE) : $(OBJ) obj_dir/Vcore_l1d_l1i__ALL.a $(SF_LIB)
 	$(CXX) $(CXXFLAGS) $(OBJ) obj_dir/*.o $(SF_LIB) $(LIBS) -o $(EXE)
 
 # standalone alpha ISS engine (no RTL) - the OS-boot scoping vehicle
-ISS_SRC = sim/alpha_iss.cc sim/alpha_interp.cc sim/fast_iss.cc board/es40_board.cc board/sym810.cc board/s3vga.cc \
-	board/axfb.cc board/vnc.cc board/scsi_disk.cc
-alpha_iss : $(ISS_SRC) $(wildcard sim/*.hh board/*.hh) $(SF_LIB)
-	$(CXX) -O2 -std=c++17 -Isim -Iboard -I$(SF_DIR) -Isoftfloat/source/include -o alpha_iss $(ISS_SRC) $(SF_LIB) -lboost_program_options -lboost_serialization
+ISS_SRC = sim/alpha_iss.cc sim/alpha_interp.cc sim/iss_trace.cc
+alpha_iss : $(ISS_SRC) $(wildcard sim/*.hh) $(SF_LIB)
+	$(CXX) -O2 -std=c++17 -Isim -I$(SF_DIR) -Isoftfloat/source/include -o alpha_iss $(ISS_SRC) $(SF_LIB) -lboost_program_options -lboost_serialization
 
 top.o: sim/top.cc obj_dir/Vcore_l1d_l1i__ALL.a
 	$(CXX) -MMD $(CXXFLAGS) -Iobj_dir -c $< 

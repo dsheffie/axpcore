@@ -496,6 +496,11 @@ PAL, PRESCHK clean, csmith 1-100 90 / 1 / 2 / 7).
   fills to see dirty L1D lines (the probe); revisit when the SRM
   decompressor runs on the RTL (2f).
 
+**2026-12-28 : the ES40 platform moved to electric-vlasic** : es40_board_t
+(board/), the board-mode ISS (iss/es40_iss, was alpha_iss --srm), the --es40
+co-sim (sim/es40/es40_tb) and its tests (tests/).  the 2f / phase 3 notes
+below describe it as built here.
+
 **status 2026-11-30 : step 2f, part 1 (ES40 platform behind the RTL) done.**
 the core is RTL, the platform is C++ : es40_board_t (the board alpha_iss
 boots SRM + Linux on) is linked into the simulator, now named axpcore (was
@@ -650,8 +655,6 @@ alpha-linux-gnu-gcc-10 $AF tests/alpha_start.S pal/arith_test.c -o pal/arith_tes
 alpha-linux-gnu-gcc-10 $AF tests/alpha_start.S pal/iov_test.c -o pal/iov_test
 alpha-linux-gnu-gcc-10 $AF tests/alpha_start.S pal/uc_test.c -o pal/uc_test
 alpha-linux-gnu-gcc-10 $AF tests/alpha_start.S pal/restart_test.c -o pal/restart_test
-alpha-linux-gnu-gcc-10 $AF tests/alpha_start.S pal/es40_test.c -o pal/es40_test
-alpha-linux-gnu-gcc-10 $AF tests/alpha_start.S pal/es40_irq_test.c -o pal/es40_irq_test
 ./axpcore -f pal/phase1_pal --palcode pal/toy_pal
 ./axpcore -f pal/itb_test --palcode pal/toy_pal
 ./axpcore -f pal/dtb_test --palcode pal/toy_pal
@@ -660,8 +663,6 @@ alpha-linux-gnu-gcc-10 $AF tests/alpha_start.S pal/es40_irq_test.c -o pal/es40_i
 ./axpcore -f pal/iov_test --palcode pal/toy_pal
 ./axpcore -f pal/uc_test --palcode pal/toy_pal
 ./axpcore -f pal/restart_test --palcode pal/toy_pal
-./axpcore -f pal/es40_test --palcode pal/toy_pal --es40 true
-./axpcore -f pal/es40_irq_test --palcode pal/toy_pal --es40 true
 ```
 
 

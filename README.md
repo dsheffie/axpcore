@@ -32,11 +32,9 @@ Known working with Verilator 4.210
 ```
 rtl/        the core RTL (core_l1d_l1i.sv top, *.vh configuration)
 sim/        C++ simulators : the Verilator co-sim harness (top.cc -> ./axpcore) and the
-            Alpha ISS (alpha_iss.cc, interpret / alpha_interp, fast_iss)
-board/      the ES40 platform model (es40_board_t, 53C810, S3 Trio64, axfb, VNC, SCSI disk),
-            shared with electric-vlasic's es40_arm
+            Alpha ISS (alpha_iss.cc, interpret / alpha_interp)
 tests/      directed Alpha test programs (alpha_*_test.c, alpha_start.S) and RTL unit testbenches (tb_*)
-pal/        PAL-mode and ES40 platform tests, the SROM stub
+pal/        PAL-mode tests
 fpu_tb/     alpha_fp bit-exact testbench, mutation and synthesis scripts
 formal/     decode formal check
 csmith/, csmith_alpha_rtl/, shim/   random-program co-sim (scripts/csmith_*.sh)
@@ -46,3 +44,11 @@ softfloat/  Berkeley SoftFloat (the FPU reference)
 ```
 
 Build from the root : `make` (co-sim, ./axpcore), `make alpha_iss` (ISS).
+
+The ES40 platform (its board model, the SRM / OS boots, the FPGA SoC) is in
+[electric-vlasic](https://github.com/dsheffie/electric-vlasic), which builds on this repo.
+
+## License
+
+BSD-3-Clause (`LICENSE`), except the third-party code listed in `THIRD_PARTY.md`.  Both describe
+the current tree : older commits also hold GPL, LGPL and AGPL files that have since been removed.

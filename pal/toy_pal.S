@@ -17,7 +17,7 @@
 	.arch	ev6
 
 #ifdef ES40_BARE
-	/* linked into the program as the ES40 reset image (scripts/es40_bare.sh) */
+	/* linked into the program as the ES40 reset image (electric-vlasic tests/es40_bare.sh) */
 	.section .startvec,"aw",@progbits
 	.quad	_start
 	.section .paltext,"ax",@progbits

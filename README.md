@@ -48,6 +48,26 @@ Build from the root : `make` (co-sim, ./axpcore), `make alpha_iss` (ISS).
 The ES40 platform (its board model, the SRM / OS boots, the FPGA SoC) is in
 [electric-vlasic](https://github.com/dsheffie/electric-vlasic), which builds on this repo.
 
+## Acknowledgments
+
+- **[ES40-Emu](https://github.com/ES40-Emu/es40)** (Camiel Vanderhoeven, gdwnldsKSC and
+  contributors) is the reference the ISS was checked against, instruction by instruction, on real
+  firmware.  Its collection of manuals helped too.  The board model that builds on it is in
+  electric-vlasic, with [fuller credits](https://github.com/dsheffie/electric-vlasic#acknowledgments).
+- **[QEMU](https://www.qemu.org)**'s Alpha target (Jocelyn Mayer, Richard Henderson and
+  contributors) is the reference for user-mode and csmith testing.
+- **The Linux/Alpha developers**, whose kernel was the first OS to boot here.
+- **Berkeley SoftFloat** (John R. Hauser), the FPU reference.
+- **TinyEMU** (Fabrice Bellard), **xv6** (Frans Kaashoek, Robert Morris, Russ Cox and contributors)
+  and **riscv-isa-sim** (UC Berkeley), for code used here.
+- **Csmith** (Xuejun Yang, Yang Chen, Eric Eide, John Regehr) and **Verilator** (Wilson Snyder and
+  contributors), which the testing depends on.
+- **[uiCA](https://uica.uops.info)** (Andreas Abel), whose trace page earlier versions used, and
+  Doug Carmean, whose Pentium 4 pipetrace viewer the current page's layout follows.
+- **The document archives** : [bitsavers.org](http://bitsavers.org) (Al Kossow), the Internet
+  Archive and the Open Watcom project, for keeping the DEC manuals available.
+- **The engineers and writers at DEC and Compaq**, whose manuals made this possible.
+
 ## License
 
 BSD-3-Clause (`LICENSE`), except the third-party code listed in `THIRD_PARTY.md`.  Both describe

@@ -90,7 +90,7 @@
 //`define FP_OOO_SCHED 1
 //`define FP_BYPASS 1
 
-/* VIVT L1D (ev6_vivt_key.sv, l1d.sv; r9999's scheme): lines also carry a key {VA tag, DTB
+/* VIVT L1D (ev6_vivt_key.sv, l1d.sv): lines also carry a key {VA tag, DTB
  * index, epoch}.  Stage A = shadow only: the key state is kept and checked (sim) against the
  * DTB, which still decides every access.  Off by default. */
 //`define VIVT_L1D 1

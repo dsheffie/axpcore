@@ -70,6 +70,9 @@ int main(void) {
     x = fns[i % 5](x);
     if(i == 200) {
       itb_ia();
+      /* imb : the Icache outlives its ITB entries, and the RTL and the ISS
+       * need not hold the same lines (see itb_test) */
+      asm volatile("call_pal 0x86" ::: "memory");
     }
     /* alias pages too : 0x3xxxxxxx maps to pa - 0x10000000 */
     if((i & 31) == 7) {

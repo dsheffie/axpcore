@@ -1,6 +1,6 @@
 `include "machine.vh"
 
-/* VIVT binding keys for a 21264 TB (r9999 vivt_key.sv; Murphi r9999_vivt.m, BUMP=1 LASTVALID).
+/* VIVT binding keys for a 21264 TB.
  *
  * One epoch per TB entry.  A cache line is bound to {ti, ep}; it may fast-hit only while
  * ep == epoch[ti] and entry ti still allows the access (the TB's registered ok vectors).

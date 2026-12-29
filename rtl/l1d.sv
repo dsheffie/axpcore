@@ -678,7 +678,7 @@ endfunction
    /* the port-2 op belongs to a flushed path: the drain is still on, or (VIVT stage B: it
     * was held in r_park across the restart) its era is over.  Answer and forget it on this
     * pass -- replaying it into the new era loses its answer, and a store would write a
-    * store-buffer slot the new era may own (r9999 e5d1871).  Commits are never dead. */
+    * store-buffer slot the new era may own.  Commits are never dead. */
 `ifdef VIVT_L1D_FAST
    wire w_p2_dead = !r_req2.commit && (drain_ds_complete || (r_req2.restart_id != restart_color));
    wire w_p2_go = !w_p2_stall;
@@ -2020,7 +2020,7 @@ endfunction
 		     );
 
 `ifdef VIVT_L1D
-   /* ---------------- VIVT L1D binding (stage A: SHADOW; r9999 l1d.sv) ----------------
+   /* ---------------- VIVT L1D binding (stage A: SHADOW) ----------------
     * Each set also holds {kv, vtag, ti, ep} (dc_vtag; kv = the key is valid).  A plain
     * port-2 access (ev6_d_plain: DTB array 0, mode IER_CM) "fast-hits" when the line is valid
     * and key-valid, the VA tag matches, ep == epoch[ti], and DTB entry ti still allows the

@@ -52,7 +52,8 @@ The ES40 platform (its board model, the SRM / OS boots, the FPGA SoC) is in
 - **Csmith** (Xuejun Yang, Yang Chen, Eric Eide, John Regehr) and **Verilator** (Wilson Snyder and
   contributors), which the testing depends on.
 - **[uiCA](https://uica.uops.info)** (Andreas Abel), whose trace page earlier versions used, and
-  Doug Carmean, whose Pentium 4 pipetrace viewer the current page's layout follows.
+  Doug Carmean, whose [Pentium 4 presentation](https://files.serialport.org/Intel/download.intel.com/education/highered/research/carmean_slides.pdf)
+  includes screenshots of a pipetrace viewer that inspired the current page's layout scheme.
 - **The document archives** : [bitsavers.org](http://bitsavers.org) (Al Kossow), the Internet
   Archive and the Open Watcom project, for keeping the DEC manuals available.
 - **The engineers and writers at DEC and Compaq**, whose manuals made this possible.

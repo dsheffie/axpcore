@@ -12,8 +12,8 @@
  *                       (hit = 0); an entry without read enable for the
  *                       current mode = IACV
  *
- * the ITB is looked up through a EV6_UITB_ENTRIES micro-ITB (as r9999's
- * itlb.sv) so the 48-way CAM is off the fetch recurrence.  a micro miss
+ * the ITB is looked up through a EV6_UITB_ENTRIES micro-ITB
+ * so the 48-way CAM is off the fetch recurrence.  a micro miss
  * reports retry : the cycle after, the 48-way looks up the registered va
  * and installs its entry (round robin), while l1i re-presents the pc.  a
  * 48-way miss is remembered for that one replay, which then reports the

@@ -1,5 +1,4 @@
-/* load->load ordering against DMA (the polling-driver case), after
- * superdupersparc's sparc_tests/ldld_dma.S :
+/* load->load ordering against DMA (the polling-driver case) :
  *     ldq a, SEQ      uncached : the "device" says DMA number a has landed
  *     [mb]
  *     ldq b, seql     cached   : the DMA'd data

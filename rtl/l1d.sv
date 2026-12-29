@@ -3,18 +3,14 @@
 `include "rob.vh"
 `include "alpha_fp.vh"
 
-/* r9999's L1D (store buffer, LSU block/wake, inclusive-L2 probes, restart colour),
- * stripped for the Alpha 21264 (axpcore, R9999_MEM):
+/* L1D : store buffer, LSU block/wake, inclusive-L2 probes, restart colour.
  *   - little endian: byte k of a line is bits 8k+7:8k and every load/store lane
- *     select uses the address directly (r9999's BIG_ENDIAN bswaps are gone);
- *   - cacheability = !PA<43> (alpha_pa_cached), no MIPS segment / CCA / I/O range;
- *   - translation is an IDENTITY PLACEHOLDER with the r9999 dtlb's registered
- *     timing (search DTB PLACEHOLDER) until the 21264 DTB stage replaces it;
+ *     select uses the address directly;
+ *   - cacheability = !PA<43> (alpha_pa_cached);
+ *   - translation is the 21264 DTB (ev6_dxlate.sv), its result registered;
  *   - LDx_L/STx_C use the 21264 lock: one 64-byte block, not broken by this
  *     core's ordinary stores, cleared by the STx_C or clr_link_reg;
- *   - no MIPS CACHE ops, XPG page walk, DMA line invalidate, R10000 block ops,
- *     unaligned-merge ops (LDQ_U/STQ_U are aligned LD/SD), TLBP, GPR<->FPR moves
- *     or FR=0 FP fields. */
+ *   - LDQ_U/STQ_U are aligned LD/SD : there are no unaligned-merge ops. */
 
 `ifdef VERILATOR
 import "DPI-C" function void record_l1d(input int req, 
@@ -96,9 +92,7 @@ module l1d(clk,
    input logic reset;
    output logic [3:0] state;
 
-   /* (Alpha has no branch delay slots: r9999's head_of_rob_has_delay_slot /
-    * next_head_of_rob_ptr / head_of_rob_ds_committable are gone; the head alone
-    * makes an op non-speculative.  The DTB stage adds the mode / ASN inputs.) */
+   /* being at the ROB head is what makes an op non-speculative */
    input logic [`LG_ROB_ENTRIES-1:0] head_of_rob_ptr;
    input logic 			     head_of_rob_ptr_valid;
    /* 21264 lock flag clear: the core pulses this on trap delivery (it excludes
@@ -191,7 +185,7 @@ module l1d(clk,
     * what lets the speculatively-VA-indexed port-2 read detect an alias as a tag
     * miss; it then replays through the (already physical) miss-queue retry, which
     * re-indexes with the physical address -> no synonym/duplicate lines can form.
-    * (rv64core nu_l1d scheme; see machine.vh LG_L1D_NUM_SETS.) */
+    * (See machine.vh LG_L1D_NUM_SETS.) */
    localparam IDX_START = `LG_L1D_CL_LEN;
    localparam IDX_STOP  = `LG_L1D_CL_LEN + `LG_L1D_NUM_SETS;
    /* TAG_LSB = min(LG_PG_SZ, IDX_STOP).  For cache >= page the tag is still taken down to
@@ -234,8 +228,7 @@ module l1d(clk,
    /* byte mask of an access within its 16-byte line.  Alpha accesses are naturally
     * aligned (LDQ_U/STQ_U arrive with addr[2:0] cleared; a misaligned one carries
     * bad_addr and never touches memory), so the mask is the access size shifted to
-    * its offset.  r9999's LWL/LWR/SWL/SWR/SDL/SDR partial masks (and the separate
-    * uncached-store mask they needed) are gone.  A prefetch touches nothing. */
+    * its offset.  A prefetch touches nothing. */
    function logic [15:0] make_mask(mem_req_t r);
       logic [15:0]		  t_m;
       t_m = ((r.op == MEM_SB) || (r.op == MEM_LBU)) ? 16'h0001 :
@@ -419,7 +412,7 @@ endfunction
    
    logic [N_MQ_ENTRIES-1:0] r_mq_addr_valid;
    logic [IDX_STOP-IDX_START-1:0] r_mq_addr[N_MQ_ENTRIES-1:0];
-   /* per-MQ-entry byte mask (mirrors rv64core nu_l1d): only STORES carry a mask;
+   /* per-MQ-entry byte mask: only STORES carry a mask;
     * loads store 0.  Used to refine the port-2 same-set hazard from set-index-only
     * to set-index AND byte-overlap so disjoint-byte accesses no longer serialize. */
    logic [15:0] 		 r_mq_mask[N_MQ_ENTRIES-1:0];
@@ -442,9 +435,8 @@ endfunction
 			     INJECT_UNCACHE_STORE = 'd11,
 			     INJECT_UNCACHE_LOAD = 'd12,
 			     UNCACHE_WB = 'd13,
-			     /* 'd14-'d18 were r9999's CACHE-op double-beat and XPG page-walk
-			      * (FLUSH_PG*) states, gone with those ops; PROBE_CHK keeps its
-			      * encoding for trace decoders. */
+			     /* 'd14-'d18 are unused; PROBE_CHK keeps its encoding for
+			      * trace decoders. */
 			     PROBE_CHK = 'd19
                              } state_t;
 
@@ -564,7 +556,7 @@ endfunction
    mem_rsp_t w_rsp;
    logic t_req_stale, t_mq_stale_drop, t_mq_stale_owed;
 `ifdef REG_L1D_RSP
-   /* registered response -- matches rv64core; see REG_L1D_RSP in machine.vh */
+   /* registered response; see REG_L1D_RSP in machine.vh */
    assign w_rsp_v = r_core_mem_rsp_valid;
    assign w_blk_v = r_core_mem_blk_valid;
    assign w_wake_v = r_core_mem_wake_valid;
@@ -1002,8 +994,7 @@ endfunction
     * Catches the leak/double-answer the moment it happens, not at the next flip. */
    logic [N_ROB_ENTRIES-1:0] r_dbg_out [1:0];
    logic [7:0] r_dbg_mm_cnt;
-   /* next shadow in an always_comb (t_dbg_o0/1), flopped below -- r9999 computed it
-    * with blocking assigns inside the always_ff */
+   /* next shadow in an always_comb (t_dbg_o0/1), flopped below */
    logic [N_ROB_ENTRIES-1:0] t_dbg_o0, t_dbg_o1;
    always_comb
      begin
@@ -1113,7 +1104,7 @@ endfunction
      end // always_comb
 
 `ifdef VERILATOR
-   /* rv64core's restart_id check: nothing of a flushed era may be accepted */
+   /* restart_id check: nothing of a flushed era may be accepted */
    always_ff@(negedge clk)
      begin
 	if(!reset && t_got_req2 && !core_mem_req.commit && (core_mem_req.restart_id != restart_color))
@@ -1715,7 +1706,7 @@ endfunction
 	t_w32 = (select_cl32(t_data, r_req.addr[WORD_STOP-1:WORD_START]));
 	/* an uncached op never hits : its tag compare can match a DRAM line with
 	 * the same PA<31:0> (tags hold only the cached width), and an I/O store
-	 * must not write that line (r9999 left this to the alias-evict arm) */
+	 * must not write that line */
 	t_hit_cache = r_valid_out && (r_tag_out == r_cache_tag) && r_got_req && r_req.cached &&
 		      (r_state == ACTIVE || r_state == INJECT_RELOAD);
 	t_array_data = 'd0;
@@ -1725,7 +1716,7 @@ endfunction
 	t_rsp_data = 'd0;
 	
 	/* little endian throughout: loads select their lanes by address, stores
-	 * merge their low bytes at the address (r9999's bswap16/32/64 are gone) */
+	 * merge their low bytes at the address */
 	case(r_req.op)
 	  MEM_LBU:
 	    begin
@@ -1836,7 +1827,7 @@ endfunction
     * Every flush (flush_req whole-cache, flush_cl line) starts only from here.  A flush that started with a port-1 miss or a port-2 direct
     * fill in hand overwrote n_state, the fill's response was consumed as a flush
     * beat, the load was never answered and its {color,rob} inflight bit leaked:
-    * the next (EXCEPTION_)DRAIN waited on that color forever (the go/IRIX wedge on
+    * the next (EXCEPTION_)DRAIN waited on that color forever (a wedge seen on
     * silicon).  A flush that ran ahead of a retired store to its line also let that
     * store land after the flush (the !retired_pending term). */
    wire w_l1d_drained = mem_q_empty & (r_n_inflight == 'd0) & !r_got_req & !r_got_req2 & !lsu_sb.retired_pending;
@@ -1851,9 +1842,8 @@ endfunction
 `else
    wire w_one_memop_ok = 1'b1;
 `endif
-   /* (r9999's delay-slot "committable at the head" terms are gone from the three
-    * non-speculative tests below: Alpha has no delay slots, so only the ROB head --
-    * or a drain, where everything left is dead -- is non-speculative) */
+   /* only the ROB head -- or a drain, where everything left is dead -- is
+    * non-speculative in the three tests below */
    /* the queued head op is non-speculative */
    wire	w_mq_head_nonspec = (head_of_rob_ptr_valid ? (head_of_rob_ptr == t_mem_head.rob_ptr) : 1'b0) |
 			    drain_ds_complete;
@@ -1899,7 +1889,7 @@ endfunction
 
    
    /* ---------------- 21264 DTB (ev6_dxlate.sv) ----------------
-    * translates whatever is presented every cycle (the r9999 dtlb's timing) and
+    * translates whatever is presented every cycle and
     * registers the result, which is read only in the cycle after an accept
     * (r_got_req2) - keeping the port-2 accept decision off the CAM path.  a
     * commit's address comes from the store buffer, not from here */
@@ -1938,7 +1928,7 @@ endfunction
 	/* DIAGNOSTIC: force every core access to MISS the speculative VA-indexed port-2 read,
 	 * so it serializes through the in-order miss queue.
 	 * Removes the speculative VIPT hit + TLB-physical-tag race entirely -> memory system is
-	 * fully in-order.  If the IRIX be/chkdev corruption disappears, port-2 speculation (fed
+	 * fully in-order.  If a data corruption disappears, port-2 speculation (fed
 	 * by the timing-critical TLB) is the culprit.  Very slow (every load refills from L2). */
 	t_port2_hit_cache = 1'b0;
 `else
@@ -2065,7 +2055,7 @@ endfunction
 	t_mh_block = r_got_req && r_last_wr && 
 		     (r_cache_idx == r_mq_addr[r_mq_head_ptr[`LG_MRQ_ENTRIES-1:0]] );
 	
-	/* store->load forward match is INDEX-ONLY (matches rv64core nu_l1d). The
+	/* store->load forward match is INDEX-ONLY. The
 	 * incoming load's PHYSICAL tag is not available here: the dtlb pa output is
 	 * registered (ev6_dxlate.sv), so w_mapped_addr/w_tlb_tag2 still hold the PREVIOUS
 	 * request's translation this cycle -- any tag compare here is wrong. The old
@@ -2144,7 +2134,7 @@ endfunction
 		      end
 		    else if(r_req2.op == MEM_MOV)
 		      begin
-			 /* int <-> fp register move (r9999): no memory access and no
+			 /* int <-> fp register move: no memory access and no
 			  * translation, the value rides in addr and is echoed back */
 			 n_core_mem_rsp.dst_valid = r_req2.dst_valid;
 			 n_core_mem_rsp_valid = 1'b1;
@@ -2193,7 +2183,7 @@ endfunction
 			   begin
 			      /* STx_C: answer the lock flag now; the commit writes only if it
 			       * held (sc_ok).  Do NOT require a cache hit, else a
-			       * conflict-displaced line livelocks the STx_C (rv64core MEM_SCD). */
+			       * conflict-displaced line livelocks the STx_C. */
 			      n_core_mem_rsp.data = {{(`M_WIDTH-1){1'b0}}, w_match_link2};
 			      n_core_mem_rsp.dst_valid = r_req2.dst_valid;
 			   end
@@ -2308,7 +2298,7 @@ endfunction
 	  INIT_CACHE:
 	    begin
 	       t_cache_idx = r_cache_idx + 'd1;
-	       t_mark_invalid = 1'b1;   /* every set, the last one included (as rv64core nu_l1d) */
+	       t_mark_invalid = 1'b1;   /* every set, the last one included */
 	       if(r_cache_idx == (L1D_NUM_SETS-1))
 		 begin
 		    //$display("flush done at cycle %d", r_cycle);
@@ -2326,9 +2316,8 @@ endfunction
 
 	       if(r_got_req)
 		 begin
-		    /* (r9999's MIPS CACHE hit-op / R10000 block-op arms and its cached-I/O-space
-		     * drop arm are gone: Alpha has no CACHE instruction -- flush_cl / flush_req
-		     * cover PALcode's needs -- and I/O space is uncached by PA<43>) */
+		    /* flush_cl / flush_req cover PALcode's needs, and I/O space is
+		     * uncached by PA<43> */
 		    if((r_req.cached == 1'b0) && !r_req.is_store && drain_ds_complete && dead_rob_mask[r_req.rob_ptr])
 		      begin
 			 /* dead uncached load (younger than a mispredict/fault, parked in the
@@ -2547,7 +2536,7 @@ endfunction
 		   * accepted request lands in a state
 		   * with no port2 handling and is SILENTLY DROPPED -- no ack, no MQ push,
 		   * no fault.  The op then never completes and, being older, blocks retire
-		   * forever (IRIX wedged in cacheops_refill_1's `cache 0x19` loop).  Don't
+		   * forever.  Don't
 		   * take it: core_mem_req_valid stays asserted and we accept once back in
 		   * ACTIVE. */
 		  (n_state == ACTIVE) &&
@@ -2738,8 +2727,7 @@ endfunction
 		     * DRAM on an L2 miss) so the line actually reaches memory.
 		     * Invalidate the line too: it must not stay VALID+DIRTY, or a later
 		     * DMA-in to that line is shadowed by the stale copy (read hits it,
-		     * eviction writes it over the DMA data) -- r9999
-		     * formal/murphi/r9999_caches.m. */
+		     * eviction writes it over the DMA data). */
 		    t_mark_invalid = 1'b1;
 		    n_mem_req_addr = w_line_pa;
 		    n_mem_req_idx = r_cache_idx;
@@ -2840,7 +2828,7 @@ endfunction
 	     t_cache_idx = (probe_addr[IDX_STOP-1:IDX_START] & IDX_PG_MASK) | (`LG_L1D_NUM_SETS'(probe_colour) << IDX_IN_PG);
 	     n_state = PROBE_CHK;
 	  end
-	/* a request from a flushed era (rv64core restart_id): ack and drop it */
+	/* a request from a flushed era (restart_id): ack and drop it */
 	if(t_req_stale && ((r_state == ACTIVE) || (r_state == INJECT_RELOAD)))
 	  begin
 	     core_mem_req_ack = 1'b1;
@@ -2955,7 +2943,7 @@ endfunction
     *
     * membw showed cyc/elem = 48.5 + 2.49*mem_latency: ~2.5 SERIALIZED memory round
     * trips per element plus ~48 cycles of latency-INDEPENDENT overhead.  Occupancy
-    * counters localise both without per-load tagging, which r9999 can do because it
+    * counters localise both without per-load tagging, because the L1D
     * is blocking -- exactly one miss is ever in flight.
     *
     * INJECT_RELOAD is split by r_reload_issue: a DIRTY miss issues MEM_SW and waits

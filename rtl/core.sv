@@ -11,13 +11,10 @@ import "DPI-C" function void pt_alloc(input longint pc,
 				      input int	    rob_id);
 
 import "DPI-C" function void pt_retire(input longint cycle,
-				       input int     rob_id,
-				       input int     paging_active,
-				       input longint page_table_root);
+				       input int     rob_id);
 
 
 
-import "DPI-C" function int checker_irq_enabled();
 
 import "DPI-C" function void start_log(input int startlog);
 
@@ -44,9 +41,7 @@ import "DPI-C" function void record_retirement(input longint pc,
 					       input int     retire_ptr,
 					       input longint retire_data,
 					       input int     fault,
-					       input int     br_mispredict,
-					       input int     paging_active,
-					       input longint page_table_root);
+					       input int     br_mispredict);
 
 import "DPI-C" function void record_restart(input int restart_cycles, input longint cycle);
 import "DPI-C" function void record_ds_restart(input int delay_cycles);
@@ -57,22 +52,13 @@ import "DPI-C" function int check_insn_bytes(input longint pc, input int data);
 
 module core(clk,
 	    reset,
-	    putchar_fifo_out,
-	    putchar_fifo_empty,
-	    putchar_fifo_pop,
-	    putchar_fifo_wptr,
-	    putchar_fifo_rptr,
 	    core_state,
 	    restart_complete,
 	    syscall_emu,
 	    took_exc,
 	    took_exc_cause,
-	    priv,
-	    clear_tlb,
 	    itb_ctl,
 	    dtb_ctl,
-	    paging_active,
-	    page_table_root,
 	    pmu_sel,
 	    pmu_value,
 	    mode64,
@@ -153,8 +139,6 @@ module core(clk,
 	    retired_rob_ptr,
 	    retired_rob_ptr_two,
 	    monitor_ack,
-	    mtimecmp,
-	    mtimecmp_val,
 	    took_irq,
 	    got_break,
 	    got_ud,
@@ -170,28 +154,17 @@ module core(clk,
 	    reset_pal_en,
 	    reset_palmode,
 	    reset_pal_base,
-	    reset_i_ctl,
-	    counters
-	    );
+	    reset_i_ctl);
    input logic clk;
    input logic reset;
-   output logic [7:0] putchar_fifo_out;
-   output logic       putchar_fifo_empty;
-   input logic 	      putchar_fifo_pop;
-   output logic [3:0] putchar_fifo_wptr;
-   output logic [3:0] putchar_fifo_rptr;
    
    output logic [4:0] core_state;
    output logic	restart_complete;
    input logic syscall_emu;
    output logic	took_exc;
    output logic [4:0] took_exc_cause;   /* cause_t of the took_exc entry (co-sim checker) */
-   output logic [1:0] priv;
-   output	      clear_tlb;
    output ev6_itb_ctl_t itb_ctl;   /* exec -> l1i_2way ev6_ixlate */
    output ev6_dtb_ctl_t dtb_ctl;   /* exec -> l1d ev6_dxlate */
-   output logic	      paging_active;
-   output logic [63:0] page_table_root;
    /* HW_TOPDOWN counter select / value (registered; see the counter bank) */
    input logic [3:0]  pmu_sel;
    output logic [47:0] pmu_value;
@@ -250,7 +223,7 @@ module core(clk,
   
    input 	 mem_rsp_t core_mem_rsp;
    input logic 	 core_mem_rsp_valid;
-   /* r9999 l1d (PALCODE.md 2e) : block / wake / store-drained strobes for the
+   /* l1d (PALCODE.md 2e) : block / wake / store-drained strobes for the
     * exec LSU (lsu_idx, rob_ptr, blk code ride in core_mem_rsp) */
    input logic 	 core_mem_blk_valid;
    input logic 	 core_mem_wake_valid;
@@ -300,9 +273,6 @@ module core(clk,
    
    input logic 			      monitor_ack;
    output logic			      rob_empty;
-
-   input logic [63:0]		      mtimecmp;
-   input logic			      mtimecmp_val;
    
    output logic			      took_irq;
    output logic			      got_break;
@@ -324,9 +294,6 @@ module core(clk,
    input logic 				  reset_palmode;
    input logic [63:0]			  reset_pal_base;
    input logic [63:0]			  reset_i_ctl;
-   
-   
-   input	      counters_t counters;
    /* declared ahead of first use (strict tools such as XSIM reject use before declaration) */
    logic [`LG_ROB_ENTRIES:0] r_rob_next_head_ptr, n_rob_next_head_ptr;
    logic [4:0] 		     n_cause, r_cause;
@@ -337,7 +304,7 @@ module core(clk,
    logic 		     t_alloc, t_alloc_two, t_retire, t_retire_two, t_rat_copy, t_clr_rob;
    logic 		     t_complete_valid_1, t_complete_valid_2;
    logic 		     t_can_retire_rob_head;
-   logic r_update_csr_exc, n_update_csr_exc;
+   logic r_update_ipr_exc, n_update_ipr_exc;
    wire	w_dec_is_cmov;
    wire	w_dec2_is_cmov;
 
@@ -357,8 +324,8 @@ module core(clk,
 			     WAIT_FOR_ACK = 'd12,
 			     MONITOR_WAIT_FOR_ACK = 'd13,
 			     ARCH_FAULT = 'd14,
-			     WRITE_CSRS = 'd15,
-			     WAIT_FOR_CSR_WRITE = 'd16,
+			     WRITE_IPRS = 'd15,
+			     WAIT_FOR_IPR_WRITE = 'd16,
 			     WAIT_FOR_MMU = 'd17
 			     } state_t;
    
@@ -395,7 +362,6 @@ module core(clk,
    /* 21264 PAL substrate state from exec, to decode */
    wire				  w_pal_en, w_palmode, w_shadow_en, w_hw_ok, w_cm_kernel;
    wire				  w_fen, w_alpha_irq;
-   wire					  w_exec_clear_tlb;
 
    mrob_entry_t r_rob_even[(N_ROB_ENTRIES/2)-1:0];
    mrob_entry_t r_rob_odd[(N_ROB_ENTRIES/2)-1:0];
@@ -422,11 +388,10 @@ module core(clk,
    
    
    logic [N_ROB_ENTRIES-1:0] 		  r_rob_inflight, r_rob_dead_insns;
-   /* memory ops in the ROB : a restart does not wait for them (r9999) */
+   /* memory ops in the ROB : a restart does not wait for them */
    logic [N_ROB_ENTRIES-1:0] 		  r_rob_is_mem;
    wire [1:0] 				  w_exec_color_pending;
-   /* the color the next restart flips TO must have nothing left in flight
-    * (r9999) : dead ops of the current color may still be in the LSU / l1d
+   /* the color the next restart flips TO must have nothing left in flight : dead ops of the current color may still be in the LSU / l1d
     * after the restart - their answers are dropped as stale and a queued one
     * is dropped at the l1d's MQ head before it can touch memory or a device */
 `ifdef RESTART_MEM_QUIET
@@ -437,7 +402,7 @@ module core(clk,
 `endif
    /* 21264 D-stream trap info per ROB entry : decode's mem info (opcode, Ra,
     * hw type) at allocation, the l1d's {fo_w, fo_r, acv} at the answer;
-    * latched for exec at ARCH_FAULT (the head moves on before WRITE_CSRS) */
+    * latched for exec at ARCH_FAULT (the head moves on before WRITE_IPRS) */
    logic [15:0] 			  r_rob_mminfo[N_ROB_ENTRIES-1:0];
    logic [2:0] 				  r_rob_mmbits[N_ROB_ENTRIES-1:0];
    logic [15:0] 			  r_exc_mminfo;
@@ -537,7 +502,7 @@ module core(clk,
 	  end
      end // always_ff@ (posedge clk)
    /* trap delivery (exception entry), except an ITB miss (HRM D.23) */
-   assign clr_link_reg = r_update_csr_exc & (r_cause != FETCH_PAGE_FAULT);
+   assign clr_link_reg = r_update_ipr_exc & (r_cause != FETCH_PAGE_FAULT);
    logic [N_ROB_ENTRIES-1:0] 		  t_clr_mask;
    
    rob_entry_t t_rob_head, t_rob_next_head, t_rob_tail, t_rob_next_tail;
@@ -569,7 +534,7 @@ module core(clk,
    logic [`LG_PRF_ENTRIES-1:0] r_alloc_rat[N_ARCH_REGS-1:0];
    logic [`LG_PRF_ENTRIES-1:0] r_retire_rat[N_ARCH_REGS-1:0];
 
-   /* FP rename domain (r9999) : f0-f31 have their own map and free list.  names
+   /* FP rename domain : f0-f31 have their own map and free list.  names
     * are banked by writer to match fp_regfile : bank 0 (MSB 0) the FP pipe,
     * bank 1 the mem pipe (loads, itofx).  one FP destination is allocated per
     * cycle */
@@ -678,11 +643,9 @@ module core(clk,
    logic		     n_mmu_mark_dirty, r_mmu_mark_dirty;
 
    logic [63:0]		     r_dirty_addr;
-   logic		     n_clear_tlb, r_clear_tlb;
    
    assign core_mark_dirty_valid = r_mmu_mark_dirty;
    assign core_mark_dirty_addr = r_dirty_addr;
-   assign clear_tlb = w_exec_clear_tlb | r_clear_tlb;
    
    logic		     n_arch_fault, r_arch_fault;
    
@@ -690,58 +653,15 @@ module core(clk,
    assign core_state = r_state;
    
    logic 	r_pending_fault, n_pending_fault;
-   /* r9999 oldest_first (8e7080f) : an oldest_first uop is allocated, and
+   /* oldest_first : an oldest_first uop is allocated, and
     * nothing younger is until it retires (it issues only at the ROB head) */
    logic 	r_oldest_first_pending, n_oldest_first_pending;
    logic [31:0] r_restart_cycles, n_restart_cycles;
    logic 	r_irq, n_irq;
-   wire [1:0] 	w_priv;
-   wire 	w_priv_update;
-   assign priv = w_priv;
+   wire 	w_exc_ack;
+   /* 21264 : ISUM != 0 outside palmode (exec) */
+   wire 	w_any_irq = w_pal_en & w_alpha_irq;
 
-   
-   wire [63:0] 	w_mip, w_mie, w_mideleg, w_mstatus;
-   wire [63:0] 	w_pending_irq = w_mip & w_mie;
-
-   wire 	w_mstatus_mie = w_mstatus[3];
-   wire 	w_mstatus_sie = w_mstatus[1];
-   
-   wire [63:0] 	w_en_m_irqs = w_mstatus_mie ? (~w_mideleg) : 64'd0;
-   wire [63:0] 	w_en_s_irqs = (~w_mideleg) | (w_mstatus_sie ? w_mideleg : 64'd0);
-   
-   wire [63:0] 	w_enabled_irqs = (
-				  (w_priv == 2'd3) ? w_en_m_irqs : 
-				  (w_priv == 2'd1 ? w_en_s_irqs : (~(64'd0) ))
-				  ) & w_pending_irq;
-
-
-`ifdef VERILATOR
-   logic	w_any_irq;
-   always_comb
-     begin
-	if(w_pal_en)
-	  begin
-	     /* 21264 : ISUM != 0 outside palmode (exec) */
-	     w_any_irq = w_alpha_irq;
-	  end
-	else if(checker_irq_enabled()!=32'd0)
-	  begin
-	     w_any_irq = (|w_enabled_irqs[31:0]) & (|w_pending_irq[31:0]);	     
-	  end
-	else
-	  begin
-	     w_any_irq = 1'b0;
-	  end
-     end
-`else
-   wire 	w_any_irq = w_pal_en ? w_alpha_irq : ((|w_enabled_irqs[31:0]) & (|w_pending_irq[31:0]));
-`endif
-
-   
-   wire [5:0] 	w_irq_id;
-   find_first_set#(5) irq_ffs(.in(w_enabled_irqs[31:0]),
-			      .y(w_irq_id));
-   
    logic t_divide_ready;
 
    always_ff@(posedge clk)
@@ -759,7 +679,7 @@ module core(clk,
    assign ready_for_resume = r_ready_for_resume;
    assign in_branch_recovery = (r_state == DRAIN) || (r_state == RAT);
 `ifdef VERILATOR
-   /* debug only (r9999) : a restart that waits a long time names what it is
+   /* debug only : a restart that waits a long time names what it is
     * waiting on */
    logic [31:0] r_dbg_drain_cyc;
    always_ff@(posedge clk)
@@ -805,7 +725,7 @@ module core(clk,
    uop_t t_uop, t_dec_uop, t_alloc_uop;
    uop_t t_uop2, t_dec_uop2, t_alloc_uop2;
    /* DTB fill ring (decode_alpha hw_mtpr DTB_TAG0/PTE0) : exec holds the
-    * values; core counts writers allocated / retired (r9999's CP0 sequence).
+    * values; core counts writers allocated / retired.
     * one writer allocated and one retired per cycle; a flush drops every
     * un-retired writer, so alloc resyncs to retire */
    localparam N_IPRW = 4;
@@ -847,7 +767,7 @@ module core(clk,
    
    logic r_mode64, n_mode64;
    assign mode64 = r_mode64;
-   assign took_exc = r_update_csr_exc;
+   assign took_exc = r_update_ipr_exc;
    assign took_exc_cause = r_cause;
    
    logic [63:0] r_cycle;
@@ -885,7 +805,7 @@ module core(clk,
 	if(reset)
 	  begin
 	     r_arch_fault <= 1'b0;
-	     r_update_csr_exc <= 1'b0;
+	     r_update_ipr_exc <= 1'b0;
 	     r_flush_req_l1i <= 1'b0;
 	     r_flush_req_l1d <= 1'b0;
 	     r_wb_no_inv <= 1'b0;
@@ -920,12 +840,11 @@ module core(clk,
 	     drain_ds_complete <= 1'b0;	     
 	     r_ds_done <= 1'b0;
 	     r_mmu_mark_dirty <= 1'b0;
-	     r_clear_tlb <= 1'b0;
 	  end
 	else
 	  begin
 	     r_arch_fault <= n_arch_fault;
-	     r_update_csr_exc <= n_update_csr_exc;
+	     r_update_ipr_exc <= n_update_ipr_exc;
 	     r_flush_req_l1d <= n_flush_req_l1d;
 	     r_flush_req_l1i <= n_flush_req_l1i;
 	     r_wb_no_inv <= n_wb_no_inv;
@@ -959,7 +878,6 @@ module core(clk,
 	     drain_ds_complete <= r_ds_done;	     
 	     r_ds_done <= n_ds_done;
 	     r_mmu_mark_dirty <= n_mmu_mark_dirty;
-	     r_clear_tlb <= n_clear_tlb;
 	  end
      end // always_ff@ (posedge clk)
 
@@ -1123,9 +1041,7 @@ module core(clk,
    	if(t_retire)
    	  begin
 	     pt_retire(r_cycle, 
-		       {{ (32-`LG_ROB_ENTRIES){1'b0}}, r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]}, 
-		       paging_active ? 32'd1 : 32'd0,
-		       page_table_root);
+		       {{ (32-`LG_ROB_ENTRIES){1'b0}}, r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]});
 	     
 	     record_retirement(
 			       { {(64-`M_WIDTH){1'b0}},t_mrob_head.pc},
@@ -1137,17 +1053,12 @@ module core(clk,
 			       {25'd0, w_ext_ldst},
 			       {{(64-`M_WIDTH){1'b0}},t_rob_head.data},
 			       t_rob_head.faulted ? 32'd1 : 32'd0,
-			       t_rob_head.faulted ? 32'd1 : 32'd0,
-			       paging_active ? 32'd1 : 32'd0,
-			       page_table_root
-			       );
+			       t_rob_head.faulted ? 32'd1 : 32'd0);
    	  end
    	if(t_retire_two)
    	  begin
 	     pt_retire(r_cycle, 
-		       {{ (32-`LG_ROB_ENTRIES){1'b0}}, r_rob_next_head_ptr[`LG_ROB_ENTRIES-1:0]},
-		       paging_active ? 32'd1 : 32'd0,
-		       page_table_root);
+		       {{ (32-`LG_ROB_ENTRIES){1'b0}}, r_rob_next_head_ptr[`LG_ROB_ENTRIES-1:0]});
 	     
 	     record_retirement(
 			       { {(64-`M_WIDTH){1'b0}},t_mrob_next_head.pc},
@@ -1159,9 +1070,7 @@ module core(clk,
 			       {25'd0, w_ext_next_ldst},
 			       {{(64-`M_WIDTH){1'b0}},t_rob_next_head.data},		   
 			       t_rob_next_head.faulted ? 32'd1 : 32'd0,			       
-			       32'd0,
-			       paging_active ? 32'd1 : 32'd0,
-			       page_table_root);	     
+			       32'd0);	     
    	  end // if (t_retire_two)
 	if(r_state == RAT && n_state == ACTIVE)
 	  begin
@@ -1294,9 +1203,8 @@ module core(clk,
 	n_got_restart_ack = r_got_restart_ack;
 	n_got_monitor = r_got_monitor;
 	n_ready_for_resume = 1'b0;
-	n_update_csr_exc = 1'b0;
+	n_update_ipr_exc = 1'b0;
 	n_mmu_mark_dirty = 1'b0;
-	n_clear_tlb = 1'b0;
 	
 	n_l1i_flush_complete = r_l1i_flush_complete || l1i_flush_complete;
 	n_l1d_flush_complete = r_l1d_flush_complete || l1d_flush_complete;
@@ -1369,7 +1277,7 @@ module core(clk,
 			  * PAL ARITH with EXC_ADDR at it - the exception path,
 			  * as alpha_interp traps after writing Fc */
 			 t_take_arith = 1'b1;
-			 n_state = WRITE_CSRS;
+			 n_state = WRITE_IPRS;
 			 n_cause = ALPHA_ARITH;
 			 n_epc = t_mrob_head.pc;
 			 n_tval = 'd0;
@@ -1491,7 +1399,7 @@ module core(clk,
 	    end // case: ACTIVE
 	  DRAIN:	    
 	    begin
-	       /* r9999 : restart once the non-memory ops have drained and the
+	       /* restart once the non-memory ops have drained and the
 		* color the restart flips to is idle (w_next_color_busy); dead
 		* memory ops of the current color stay in flight and are answered
 		* and dropped by color */
@@ -1518,7 +1426,7 @@ module core(clk,
 	    end
 	  ALLOC_FOR_SERIALIZE:
 	    begin
-	       /* r9999 : no memq_empty wait - the r9999 l1d's memq_empty is a drain
+	       /* no memq_empty wait - the l1d's memq_empty is a drain
 		* signal (it includes drain_ds_complete) and would never assert here.
 		* the ROB is already empty; atomics are admitted only with the l1d MQ
 		* empty, and a flush waits for the l1d to drain in its own sequence */
@@ -1662,8 +1570,8 @@ module core(clk,
 		 ILLEGAL_INSTRUCTION:
 		   begin
 		      n_pending_ii = 1'b1;
-		      //$display("took fault for %x with cause %d at cycle %d, priv %d", 
-		      //t_rob_head.pc, t_rob_head.cause, r_cycle, priv);
+		      //$display("took fault for %x with cause %d at cycle %d", 
+		      //t_rob_head.pc, t_rob_head.cause, r_cycle);
 		   end
 		 FETCH_PAGE_FAULT:
 		   begin
@@ -1710,7 +1618,7 @@ module core(clk,
 		    /* a PAL image is loaded : the architected OPCDEC /
 		     * ITB_MISS / IACV faults (exec forms PAL_BASE + vector
 		     * and writes EXC_ADDR) */
-		    n_state = WRITE_CSRS;
+		    n_state = WRITE_IPRS;
 		 end
 	       else if(syscall_emu)
 		 begin
@@ -1722,39 +1630,34 @@ module core(clk,
 		 end
 	       else
 		 begin
-		    n_state = WRITE_CSRS;
+		    n_state = WRITE_IPRS;
 		 end
 	    end
-	  WRITE_CSRS:
+	  WRITE_IPRS:
 	    begin
-	       n_update_csr_exc = 1'b1;
-	       //$display("exception handler pc %x. page root %x",
-	       //w_exc_pc, page_table_root);
+	       n_update_ipr_exc = 1'b1;
 	       if(w_exc_pc == r_epc)
 		 begin
-		    $display("stuck in exception loop, w_exc_pc = %x, page_table_root = %x, cause %d",
-			     w_exc_pc, page_table_root, r_cause);
+		    $display("stuck in exception loop, w_exc_pc = %x, cause %d",
+			     w_exc_pc, r_cause);
 		 end
-	       n_state = WAIT_FOR_CSR_WRITE;
-	    end // case: WRITE_CSRS
-	  WAIT_FOR_CSR_WRITE:
+	       n_state = WAIT_FOR_IPR_WRITE;
+	    end // case: WRITE_IPRS
+	  WAIT_FOR_IPR_WRITE:
 	    begin
-	       if(w_priv_update)
+	       if(w_exc_ack)
 		 begin
 		    n_restart_pc = w_exc_pc;
 		    n_restart_valid = 1'b1;
 		    t_took_irq = r_irq;
 		    n_irq = 1'b0;
 		    n_state = DRAIN;
-		    //$display("restarting cycle %d, paging %b, priv %d, new pc %x", 
-		    //r_cycle, paging_active, w_priv, w_exc_pc);
 		 end
-	    end // case: WAIT_FOR_CSR_WRITE
+	    end // case: WAIT_FOR_IPR_WRITE
 	  WAIT_FOR_MMU:
 	    begin
 	       if(core_mark_dirty_rsp_valid)
 		 begin
-		    n_clear_tlb = 1'b1;
 		    n_restart_valid = 1'b1;
 		    n_state = DRAIN;
 		 end
@@ -2147,7 +2050,7 @@ module core(clk,
 		    begin
 		      t_rob_tail.faulted = 1'b1;
 		      t_rob_tail.has_cause = 1'b1;
-		      t_rob_tail.cause = w_pal_en ? ALPHA_INTERRUPT : w_irq_id[4:0];
+		      t_rob_tail.cause = ALPHA_INTERRUPT;
 		    end
 		  else if(t_uop.op == J)
 		    begin
@@ -2204,7 +2107,7 @@ module core(clk,
 		    begin
 		      t_rob_next_tail.faulted = 1'b1;
 		      t_rob_next_tail.has_cause = 1'b1;
-		      t_rob_next_tail.cause = w_pal_en ? ALPHA_INTERRUPT : w_irq_id[4:0];
+		      t_rob_next_tail.cause = ALPHA_INTERRUPT;
 		    end
 		  else if(t_uop2.op == J)
 		    begin
@@ -2545,7 +2448,7 @@ module core(clk,
      begin
 	if(reset || t_clr_rob)
 	  begin
-	     /* at restart everything still in flight is dead (r9999 : memory ops
+	     /* at restart everything still in flight is dead (memory ops
 	      * keep going and are dropped by restart color, so they never clear
 	      * their own bit) */
 	     r_rob_inflight <= 'd0;
@@ -2945,14 +2848,7 @@ module core(clk,
    exec e (
 	   .clk(clk), 
 	   .reset(reset),
-	   .putchar_fifo_out(putchar_fifo_out),
-	   .putchar_fifo_empty(putchar_fifo_empty),
-	   .putchar_fifo_pop(putchar_fifo_pop),
-	   .putchar_fifo_wptr(putchar_fifo_wptr),
-	   .putchar_fifo_rptr(putchar_fifo_rptr),
-	   .priv(w_priv),
-	   .priv_update(w_priv_update),
-	   .paging_active(paging_active),
+	   .exc_ack(w_exc_ack),
 	   .pal_en(w_pal_en),
 	   .palmode(w_palmode),
 	   .shadow_en(w_shadow_en),
@@ -2972,18 +2868,11 @@ module core(clk,
 	   .exc_fpsum(r_exc_fpsum),
 	   .exc_mminfo(r_exc_mminfo),
 	   .exc_mmbits(r_exc_mmbits),
-	   .page_table_root(page_table_root),
-	   .update_csr_exc(r_update_csr_exc),
+	   .update_ipr_exc(r_update_ipr_exc),
 	   .cause(r_cause),
 	   .epc(r_epc),
 	   .tval(r_tval),
-	   .irq(r_irq),
-	   .mip(w_mip),
-	   .mie(w_mie),
-	   .mideleg(w_mideleg),
-	   .mstatus(w_mstatus),
 	   .exc_pc(w_exc_pc),
-	   .clear_tlb(w_exec_clear_tlb),
 	   .mode64(r_mode64),
 	   .retire(t_retire & !t_mrob_head.is_crack_lo),
 	   .retire_two(t_retire_two & !t_mrob_next_head.is_crack_lo),
@@ -3038,12 +2927,9 @@ module core(clk,
 	   .head_of_rob_ptr_valid(head_of_rob_ptr_valid),
 	   .retire_iprw_valid(r_retire_iprw_valid),
 	   .head_of_rob_ptr(head_of_rob_ptr),
-	   .mtimecmp(mtimecmp),
-	   .mtimecmp_val(mtimecmp_val),	     	   
 	   .branch_valid(r_branch_valid),
 	   .branch_fault(r_branch_fault),
-	   .branch_indirect(r_branch_pc_is_indirect),
-	   .counters(counters)
+	   .branch_indirect(r_branch_pc_is_indirect)
 	   );
 
 
@@ -3194,7 +3080,7 @@ module core(clk,
 `endif
    
    
-   /* top-down slot classification for the HW_TOPDOWN counters (r9999 6bab220).
+   /* top-down slot classification for the HW_TOPDOWN counters.
     * Allocation is the dispatch point: 2 slots per cycle.  w_td_avail = how many
     * uops the decode queue offers; t_td_be0/1 = why an offered slot did not
     * allocate:

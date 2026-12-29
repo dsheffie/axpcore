@@ -14,7 +14,7 @@
 #include <map>
 #include <stack>
 
-#include "interpret.hh"
+#include "sim_state.hh"
 #include "disassemble.hh"
 #include "helper.hh"
 #include "globals.hh"
@@ -114,7 +114,6 @@ void handle_syscall(state_t *s, uint64_t tohost) {
     }
     default:
       std::cout << "syscall " << buf[0] << " unsupported\n";
-      std::cout << *s << "\n";
       exit(-1);
     }
   //ack

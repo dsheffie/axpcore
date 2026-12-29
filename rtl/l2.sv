@@ -45,7 +45,7 @@ module l2(clk,
 	  cache_hits,
 	  cache_accesses,
 
-	  // DMA-coherence snoop (from henry's snoop FIFO): invalidate one L2 line per request.
+	  // DMA-coherence snoop (from the DMA master): invalidate one L2 line per request.
 	  snoop_req_valid,
 	  snoop_req_addr,
 	  snoop_req_ack,
@@ -135,7 +135,7 @@ module l2(clk,
    /* why the probe was sent (stats only): 0 L1I-miss eviction, 1 L1D-miss eviction of an
     * line (any colour), 2 alias on a fill, 3 alias on an INVL, 4 alias on a PGDROP,
     * 5 external WBINV snoop, 6 external DROP snoop, 8 uncached hit, 9 L1I fill
-    * (L2_IFILL_PROBE); 7 was r9999's R10000 block op, which the 21264 has no use for */
+    * (L2_IFILL_PROBE); 7 is unused */
    logic [3:0] 		      r_probe_reason, n_probe_reason;
    logic 		      r_probed, n_probed;
    logic 		      r_probe_dirty, n_probe_dirty;
@@ -605,7 +605,7 @@ module l2(clk,
    int 	        dbg_p_val [1 << LG_L2_LINES];
 `endif
    wire 		w_hit = SEL ? r_hit : (w_valid ? (r_tag == w_tag) : 1'b0);
-   /* stage C2 alias (push, the R10000 PIdx scheme): an L1D request for a line the L1D
+   /* stage C2 alias (push; the L2 keeps each line's L1D colour, pidx): an L1D request for a line the L1D
     * holds at a DIFFERENT colour -- probe that copy out first (it comes back if dirty).
     * Only for ops whose line the L1D did not supply itself: a fill (LW), an invalidate
     * (INVL) and a page drop (PGDROP); WB/SW carry the L1D's own copy (colour == pidx).
@@ -618,10 +618,8 @@ module l2(clk,
 		  ((r_opcode == 6'd4) || (r_opcode == MEM_INVL) || (r_opcode == MEM_PGDROP));
 `endif
    /* an L1I fill of a line the L1D may hold (pd): probe it out of the L1D first, so a
-    * dirty copy -- code just written with cached stores -- is what the L1I gets
-    * (superdupersparc's w_ifill_pd).  The architecture wants a D writeback first; the
-    * real IP24 PROM's D-Index-WB-Inv sweep is sized from Config (16 KB) and so misses
-    * 3/4 of a 64 KB L1D before it runs the code it copied (tests/cache/test_smc_nowb.S). */
+    * dirty copy -- code just written with cached stores -- is what the L1I gets,
+    * with no D writeback needed from software first. */
 `ifdef L2_IFILL_PROBE
    wire w_ifill_pd = !r_from_d && !r_is_uncache && w_hit && w_pres[N_PIDX] && (r_opcode == 6'd4);
 `else
@@ -998,7 +996,7 @@ module l2(clk,
 	       else if(snoop_req_valid)
 		 begin
 		    /* DMA-coherence snoop: the SCSI DMA engine wrote this line to DRAM
-		     * behind the CPU caches, and IRIX can't invalidate r9999's (hidden)
+		     * behind the CPU caches, and software can't invalidate the (hidden)
 		     * L2.  Synthesize a MEM_INVL so CHECK_VALID_AND_TAG drops the now-
 		     * stale L2 copy (a subsequent L1 miss then refetches fresh DRAM).
 		     * Priority above the L1 request; the L1 holds its req one more cycle. */
@@ -1148,8 +1146,8 @@ module l2(clk,
 		     * DRAM, then ack.  Route the writeback through UNCACHE_WB_DRAIN
 		     * (NOT straight to a store) so the mem_req turnaround gap runs --
 		     * without it the AXI master's WAIT can't fall to IDLE and the bus
-		     * DEADLOCKS on silicon (the wirepda class; henry_tb DRAM acks
-		     * instantly so sim missed it).  UNCACHE_WB_TURNAROUND acks when
+		     * DEADLOCKS on silicon (a DRAM model that acks
+		     * instantly does not show it).  UNCACHE_WB_TURNAROUND acks when
 		     * r_opcode==MEM_INVL. */
 		    if(w_hit)
 		      begin
@@ -1258,8 +1256,8 @@ module l2(clk,
 	       else if(r_opcode == MEM_SNOOP_INVL)
 		 begin
 		    /* DMA-coherence snoop discard: the SCSI DMA overwrote DRAM for this
-		     * line behind the caches, and IRIX (in-order R4x00 model) never issues
-		     * a CACHE op for a buffer it didn't touch -- so a speculatively-cached
+		     * line behind the caches, and software never
+		     * flushes a buffer it didn't touch -- so a speculatively-cached
 		     * stale L2 copy would survive.  Drop it WITHOUT a writeback: DRAM now
 		     * holds the fresh DMA data, so writing a stale L2 copy back (as MEM_INVL
 		     * does) would clobber it.  A dirty stale copy is a recycled prior-owner
@@ -1379,9 +1377,8 @@ module l2(clk,
 		    /* Evict the resident line only if it is BOTH valid and dirty
 		     * (w_need_wb). A bare w_dirty test wrote back lines that a prior
 		     * MEM_WB left valid=0/dirty=1 (MEM_WB clears valid but not dirty,
-		     * unlike MEM_INVL) -> a stale copy clobbered the SCSI-DMA descriptor
-		     * in DRAM (armed {08398f80,0x40} regressed to {883e4800,0}) -> IRIX
-		     * XFS panic. The CLEAN_RELOAD fill site already defends the same leak. */
+		     * unlike MEM_INVL) -> a stale copy clobbered a SCSI-DMA descriptor
+		     * in DRAM. The CLEAN_RELOAD fill site already defends the same leak. */
 		    if(w_need_wb || r_probe_dirty)
 		      begin
 			 /* a dirty L1D copy (returned by the probe) is newer than the L2's */

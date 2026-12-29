@@ -34,7 +34,7 @@ def main():
         outputs.append('verilog/' + v)
         subprocess.run(cmd)
 
-    with open('rv32core.v', 'w') as o:
+    with open('axpcore.v', 'w') as o:
         for output in outputs:
             with open(output, 'r') as in_:
                 for line in in_:

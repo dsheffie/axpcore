@@ -79,8 +79,7 @@ implementing) :
 ## the platform : ES40 (21264 + 21272 Tsunami), modelled from ES40-Emu
 
 ES40-Emu is the golden reference : same firmware ROMs, same disk images,
-same OS installs.  The board model (ISS first, then the RTL SoC as in
-henry) is ported from its C++ - Tsunami Cchip/Dchip/Pchip CSRs and PCI,
+same OS installs.  The board model (ISS first, then the RTL SoC) is ported from its C++ - Tsunami Cchip/Dchip/Pchip CSRs and PCI,
 the ALi M1543C southbridge (ISA, 8259, 8254, IDE, USB), DS1287 RTC,
 flash, serial, keyboard, VGA - added only as each phase needs them.
 qemu's clipper (Typhoon) is a second, PAL-less cross-check for Linux.
@@ -139,19 +138,17 @@ against ES40-Emu running the same ROM/disk.
   ES40-Emu
 
 ### phase 2 - the RTL substrate
-- decode/exec/core : PALmode, hw_* opcodes, IPR file (the old
-  serializing CSR path), PALshadow registers, PAL entry from the
-  existing arch-fault drain-and-redirect, hw_ret (the old MRET restart)
-- memory system : back-port r9999's (MIPS / henry, silicon-proven
-  under IRIX) redesigned l1d.sv + inclusive colour-tracking L2 (v2:
+- decode/exec/core : PALmode, hw_* opcodes, IPR file (behind
+  serializing ops), PALshadow registers, PAL entry from the
+  existing arch-fault drain-and-redirect, hw_ret (a restart)
+- memory system : bring in the redesigned l1d.sv + inclusive colour-tracking L2 (v2:
   per-line L1 presence + colour, back-invalidate probes, VA-indexed
   L1D) + the LSU store queue it is coupled to, replacing
-  nu_l1d/l2_2way.  do NOT add a probe path to nu_l1d (henry tried;
-  back-invalidate deadlocks).  this brings L2 alias tracking (page
+  nu_l1d/l2_2way.  do NOT add a probe path to nu_l1d
+  (back-invalidate deadlocks).  this brings L2 alias tracking (page
   size no longer constrains the L1s), uncached accesses, and the LSU
   store queue with forwarding (supersedes the nu_l1d forwarding).
-  strip the MIPS-only parts or map them to Alpha equivalents (uncached
-  = one fixed high PA bit, never a range compare)
+  uncached = one fixed high PA bit, never a range compare
 - TBs filled by PAL (ev6_tlb); delete mmu.sv
 - traps : unaligned, /V overflow, interrupts
 - exit : directed PAL tests then the phase-1 Linux boot in lockstep
@@ -186,8 +183,8 @@ against ES40-Emu running the same ROM/disk.
   is not - performance only), the remaining traps and interrupts (2d).
 
 **status 2026-11-29 : step 2c, I-side (ITB) done.**  order (dsheffie
-11-29) : ITB now, then 2e (r9999 l1d / L2 / store queue), then the DTB
-on r9999's software-refilled TLB path, so the D side is built once.
+11-29) : ITB now, then 2e (l1d / L2 / store queue), then the DTB
+on its software-refilled TLB path, so the D side is built once.
 - ev6_ixlate.sv (new) replaces l1i_2way's tlb.sv instance : palmode (or
   no PAL image) is physical, non-canonical pc = IACV, I_CTL[SPE]
   superpages (kernel only), else ev6_tlb (ISIDE=1).  an ITB miss is no
@@ -219,40 +216,36 @@ on r9999's software-refilled TLB path, so the D side is built once.
   architectural Icache is exact (the SRM decompressor relies on running
   its old copy loop) - revisit for 2f.
 
-**plan 2026-11-29 : step 2e (r9999 memory system back-port).**  donor =
-r9999 main (git show main:l1d.sv / l2.sv / core_l1d_l1i.sv / exec.sv).
-r9999's l1d expects the store queue in exec with retire-time release, so
-the swap is one coupled step : nu_l1d + l2_2way + mmu -> r9999 l1d + l2 +
+**plan 2026-11-29 : step 2e (the new memory system).**
+the new l1d expects the store queue in exec with retire-time release, so
+the swap is one coupled step : nu_l1d + l2_2way + mmu -> l1d + l2 +
 the core_l1d_l1i arbiter, and exec's mem scheduler + store-data queue ->
-r9999's age-matrix LSU.  l1i_2way stays (r9999 keeps the L1I out of
-inclusion).  all behind an R9999_MEM knob until it passes.
+an age-matrix LSU.  l1i_2way stays (the L1I is out of
+inclusion).  all behind a knob until it passes.
 - S0 prep on the old path : delete mmu.sv, store byte mask on the memory
   port, LG_MEM_SCHED_ENTRIES 2 -> 3, the knob
-- S1 port l1d.sv / l2.sv, MIPS parts stripped (LWL/LWR merges, CACHE
-  ops, XPG, big-endian lanes, R4000 TLB); compile only
+- S1 l1d.sv / l2.sv; compile only
 - S2 integrate behind the knob (riskiest) : arbiter, LSU swap, core
   retire/restart hooks, PRESCHK inclusion checker
 - S3 flip the default, delete the old path
 - S4 colour-based restart, L1I-only IMB
 - S5 uncached at PA<43> (IO_PA_WIDTH 44 on the uncached path, tags stay PA_WIDTH 32; harness device stub) - done
-- then the DTB on r9999's dtlb attach point (l1d.sv ~2598)
+- then the DTB on the dtlb attach point (l1d.sv ~2598)
 decisions (dsheffie 11-29) : LL/SC = 21264 exact (64-byte lock block,
 cleared on trap delivery except DTBM / ITB_MISS); the L2's I-fill probe
 of dirty L1D lines (w_ifill_pd) is OFF behind a knob - the 21264 Icache
 is not coherent with stores and the SRM decompressor relies on it.
 
-**status 2026-11-29 : step 2e S2 (integration behind R9999_MEM) done.**
-build the knob-on variant with `rm -rf obj_dir && make VFLAGS=+define+R9999_MEM axpcore`
-(machine.vh keeps it off; delete obj_dir whenever the knob changes).
-- core_l1d_l1i : r9999's sticky flush sequencer, L1D/L1I -> L2 round-robin
-  arbiter (L1D pass-through in the grant cycle), r9999 l2 + l1d instances,
+**status 2026-11-29 : step 2e S2 (integration behind the knob) done.**
+- core_l1d_l1i : sticky flush sequencer, L1D/L1I -> L2 round-robin
+  arbiter (L1D pass-through in the grant cycle), l2 + l1d instances,
   l1i_2way unchanged.  the L2's single held memory request is pushed once into
   the existing tagged harness FIFO (with a one-cycle cool-down after the
   answer); new top-level mem_req_mask (16 byte enables, all ones knob-off),
-  honoured by top.cc.  one change from r9999's sequencer : a combined L1I+L1D
+  honoured by top.cc.  a combined L1I+L1D
   flush whose L1D finishes first still chains the L2 flush (the core waits for
   l2_flush_complete; the end-of-run memory compare needs dirty L2 lines out).
-- exec : r9999's age-matrix LSU replaces the mem scheduler, the data queue and
+- exec : the age-matrix LSU replaces the mem scheduler, the data queue and
   the mdq.  classes : simple loads (LW/LD/LDS/LBU/LHU/LDQU/PREFETCH), plain
   stores (SB/SH/SW/SD/STS/STQU and stx_c, which also issues only when oldest),
   strict (ldx_l).  store data is read on PRF port 3 when its source is not
@@ -266,18 +259,17 @@ build the knob-on variant with `rm -rf obj_dir && make VFLAGS=+define+R9999_MEM 
 - core : new ports to the l1d and exec; ROB fault = bad_addr ->
   MISALIGNED_LOAD (dtb_miss / acv / fo_* / mchk hooks constant 0 until the
   DTB); fault VA from the response data; clr_link_reg on exception entry
-  except an ITB miss; drain = r9999 RESTART_MEM_QUIET (non-memory ROB entries
+  except an ITB miss; drain = RESTART_MEM_QUIET (non-memory ROB entries
   done, l1d mem_quiet, no request of either color still in exec);
-  ALLOC_FOR_SERIALIZE no longer waits on memq_empty (the r9999 l1d's
+  ALLOC_FOR_SERIALIZE no longer waits on memq_empty (the l1d's
   memq_empty is a drain signal); a stale-color answer never writes the PRF.
 - bring-up bugs, all found by the co-sim checker : (1) a retired store's
   commit issued in the first flush cycle was dropped by the old
-  `r_mem_ready <= t_mem_issue & !ds_done` (r9999 does not gate it); (2)
+  `r_mem_ready <= t_mem_issue & !ds_done`; (2)
   memq_empty in ALLOC_FOR_SERIALIZE deadlocked every serializing op; (3) the
   ported l1d logged size-masked store data where the checker (alpha_interp
   log_store, old nu_l1d) logs the source register.
-- PRESCHK (r9999's inclusion / pd-pidx tracking / duplicate shadow check,
-  trimmed of its history dumps) runs every 16K cycles under VERILATOR.
+- PRESCHK (inclusion / pd-pidx tracking / duplicate shadow check) runs every 16K cycles under VERILATOR.
 - results knob-on : the six alpha_*_test directed tests, pal/phase1_pal and
   pal/itb_test pass with the checker; PRESCHK 0 / 0 / 0 everywhere; the
   directed tests also pass under random memory latency (MEM_SEED 1-3,
@@ -295,8 +287,8 @@ build the knob-on variant with `rm -rf obj_dir && make VFLAGS=+define+R9999_MEM 
   conservative mem-quiet restart (S4's color restart is the fix - it was
   not : see S4).
 
-**status 2026-11-29 : step 2e S3 done - r9999's memory system is the only one.**
-the R9999_MEM conditionals are resolved to the new design (exec, core,
+**status 2026-11-29 : step 2e S3 done - the new memory system is the only one.**
+the knob's conditionals are resolved to the new design (exec, core,
 core_l1d_l1i, rob.vh, machine.vh) and the old path is deleted : nu_l1d.sv,
 l2_2way.sv, perfect_l1d.sv (the PERFECT_L1_CACHES L1D, old interface), the old
 mem scheduler / data queue / mdq, the store-data channel ports, the old flush
@@ -423,7 +415,7 @@ PAL, PRESCHK clean, csmith 1-100 90 / 1 / 2 / 7).
   checked at bit 63, mull/v checked as a quad).
 
 **status 2026-11-29 : step 2e S5 (uncached I/O space) done.**
-- no new mechanism : the uncached path is r9999's, ported in S1 (an
+- no new mechanism : the uncached path came in S1 (an
   uncached load waits for the ROB head - BLK_UNCACHEABLE at port 2 or
   held at the MQ head; a store is its post-retire commit; the L2's
   UNCACHE_LOAD / UNCACHE_STORE evict an aliasing line first).  the L1D
@@ -439,21 +431,21 @@ PAL, PRESCHK clean, csmith 1-100 90 / 1 / 2 / 7).
 - with tags only 32 bits wide an I/O address can match a DRAM line's tag.
   two fixes : an uncached op never counts as an L1D hit (t_hit_cache &
   r_req.cached - otherwise an I/O store wrote the DRAM line; new with
-  the narrow tags : with full-PA tags, as in r9999, a tag match is a
+  the narrow tags : with full-PA tags a tag match is a
   true alias and the alias-evict arm handles it), and the store-buffer match compares the full PA.  the L1D / L2
-  "uncached hits a resident line" alias-evict arms (r9999 : the same PA
+  "uncached hits a resident line" alias-evict arms (the same PA
   cached and uncached) can never fire for a true alias on Alpha, and now
   fire only on such low-bit matches : a correct writeback + invalidate.
-- core_l1d_l1i exports mem_req_uncached (through the memory FIFO), as
-  r9999 hands it to the SoC; the harness aborts unless it equals PA<43>
+- core_l1d_l1i exports mem_req_uncached (through the memory FIFO) for
+  the SoC; the harness aborts unless it equals PA<43>
   (fills and writebacks never go to I/O space).
 - harness (--palcode) : a test device at PA 1 << 43 (top.cc uc_dev_t) :
   256 bytes of scratch and a read counter at +0x100.  the RTL (memory
   port beats) and the checker (board_t) each own one, and their access
   logs (beat, load / store, byte enables, data) must agree at the end.
-  I/O stores never write the L1D array, so (as in r9999) they are not in
+  I/O stores never write the L1D array, so they are not in
   the per-store wr_log queue; the logs check them.
-- no machine check (bus errors are not modelled); the r9999 mem_rsp_bad
+- no machine check (bus errors are not modelled); the mem_rsp_bad
   plumbing stays, tied off, as the attach point if an OS ever needs one.
 - toy PAL maps VA 0x7xxxxxxx to the device through the DTB.
 - gate : pal/uc_test (quad / long / BWX word and byte, ldq_u / stq_u
@@ -467,16 +459,16 @@ PAL, PRESCHK clean, csmith 1-100 90 / 1 / 2 / 7).
 
 **status 2026-11-29 : step 2e S4, part 1 (color-based restart) done.**
 - DRAIN now waits only for the color the restart flips to
-  (mem_color_busy[!restart_color] | exec mem_color_pending[!restart_color]),
-  as r9999 main; RESTART_MEM_QUIET keeps the old wait as a debug knob.
+  (mem_color_busy[!restart_color] | exec mem_color_pending[!restart_color]);
+  RESTART_MEM_QUIET keeps the old wait as a debug knob.
   dead memory ops of the current color stay in flight : their answers are
   dropped as stale (l1d w_rsp_stale) and a queued one is dropped at the
   MQ head.  the plumbing all came with the S1 port.
 - bug (axpcore only) : r_rob_inflight was cleared on reset alone, so a dead
   load answered after the flip (stale, dropped) left its bit set while the
   restart's ROB clear zeroed r_rob_is_mem - the next DRAIN waited on a
-  phantom non-memory op forever.  cleared on t_clr_rob now, as r9999.
-- debug : [DRAINWAIT] (r9999) names what a 100K-cycle DRAIN waits on;
+  phantom non-memory op forever.  cleared on t_clr_rob now.
+- debug : [DRAINWAIT] names what a 100K-cycle DRAIN waits on;
   [STALE] counts answers dropped as stale at the end of a run.
 - gate : pal/restart_test (both sides of a late-resolving unpredictable
   branch load a random line of a 2 MB table, so wrong-path misses outlive
@@ -490,7 +482,7 @@ PAL, PRESCHK clean, csmith 1-100 90 / 1 / 2 / 7).
 - performance : restart cost was not the gap to the old memory system.
   alpha_ret_test 0.697 -> 0.708 IPC (old path 0.873); average fault to
   restart 7.6 -> 6.6 cycles, median 4 either way.  the remaining gap is
-  elsewhere in the r9999 LSU / l1d path (to be found).
+  elsewhere in the LSU / l1d path (to be found).
 - IMB (decision dsheffie 11-29) : stays the FENCEI path (L1D write-back,
   then the L1I flush) with L2_IFILL_PROBE off.  an L1I-only IMB needs L1I
   fills to see dirty L1D lines (the probe); revisit when the SRM
@@ -503,8 +495,7 @@ below describe it as built here.
 
 **status 2026-11-30 : step 2f, part 1 (ES40 platform behind the RTL) done.**
 the core is RTL, the platform is C++ : es40_board_t (the board alpha_iss
-boots SRM + Linux on) is linked into the simulator, now named axpcore (was
-rv64_core).
+boots SRM + Linux on) is linked into the simulator, named axpcore.
 - `--es40 true` (with --palcode) puts the board on the uncached port in
   place of the uc_dev_t test device.  one board, owned by the RTL : each
   uncached beat becomes one device access, offset and size from its byte
@@ -573,7 +564,7 @@ rv64_core).
   (a non-serializing mutant is caught).
 
 ### phase 3 - FPGA platform + Linux on silicon
-- SoC shell for the ES40 devices (as henry : PL device models where
+- SoC shell for the ES40 devices (PL device models where
   timing needs them, ARM-side otherwise), console over the ARM, disk
   image for the root filesystem
 - exit : Linux boots to a shell on the Ultra96
@@ -798,7 +789,7 @@ no page tables at all.
 stqp / putc / rd_impure / wr_int.  our htif monitor path substitutes
 for the serial port initially.
 
-## TLB substrate: 21164 ITB/DTB, starting from r9999 `tlb.sv` (2026-11-28)
+## TLB substrate: 21164 ITB/DTB (2026-11-28)
 
 *Written for the 21164 target (superseded the same day by the 21264 decision above). The design and `ev5_tb.sv` carry
 over; 21264 deltas : 128 entries, round-robin, 8-bit ASN, EV6 PTE formats, write-only PTEs (no readback), explicit
@@ -809,16 +800,15 @@ Sources: Alpha 21164 HRM EC-QAEQD-TE (Jul 1996; local ~/alpha-fw/docs/21164_hrm.
 PALs (~/alpha-fw/nt4/pal/SUBSTRATE_*.md, ~/alpha-fw/164lx/unpack/README.md).
 
 **Size is not architectural.** No PAL we run indexes an entry. The 21164 itself: ITB 48-entry, DTB 64-entry (dual read
-ported), both fully associative, not-last-used (NLU) replacement. Keep `N_TLB_ENTRIES` a knob; start at 48 (r9999's
+ported), both fully associative, not-last-used (NLU) replacement. Keep `N_TLB_ENTRIES` a knob; start at 48 (a
 characterised CAM) with the micro-TLB plan in front.
 
-**Keep from r9999 `tlb.sv`:** fully-assoc CAM + `r_tlb_written` valid bits; `find_lowest_set_bit` hit select (also makes
+**Structure:** fully-assoc CAM + `r_tlb_written` valid bits; `find_lowest_set_bit` hit select (also makes
 the HRM-sanctioned VMS case "same VA in two DTB entries with identical data" harmless); registered outputs; `active=0`
-bypass path (becomes superpage); ASID|G match -> ASN|ASM; fixed-slice PageMask mux -> GH; separate I and D instances
-(henry's duplicate JTLB becomes the architecture, no shared table to keep coherent).
+bypass path (becomes superpage); ASN|ASM match; fixed-slice mux for GH; separate I and D instances
+(no shared table to keep coherent).
 
-**Delete:** even/odd page pair (pfn1/v1/d1/c1 + odd select: half the PTE storage, one mux off the crit path); TLBR/TLBP
-readback/probe; MIPS Random/Wired index. 8 KB base page (offset va[12:0]).
+One page per entry, no readback or probe port. 8 KB base page (offset va[12:0]).
 
 **Entry contents (HRM write formats):**
 - ITB (Fig 5-2): VA<42:13> tag, ASN<6:0>, ASM, GH<1:0>, KRE ERE SRE URE, PFN<39:13>. No FOE, no write enables: FOE and
@@ -850,8 +840,8 @@ N:1 mux (or a 1-entry-per-cycle walk) produces the entry. Keep it off the lookup
 
 **GH (large pages): COPY EXACT (dsheffie 11-28: "may" behaviour is often assumed by software).** ARM says hardware MAY
 map a whole GH block with one entry; the 21164/21264 do, so we do too: every entry honours GH<1:0> (8K/64K/512K/4M =
-mask 3-bit VA groups <15:13>,<18:16>,<21:19> in tag compare and pass them from VA into PA), via the r9999 pagemask
-fixed-slice mux (4 sizes instead of 7). Consequence kept exact: `*_IS` of any VA in a GH block drops the whole block.
+mask 3-bit VA groups <15:13>,<18:16>,<21:19> in tag compare and pass them from VA into PA), via a fixed-slice
+mux (4 sizes). Consequence kept exact: `*_IS` of any VA in a GH block drops the whole block.
 
 **Superpages (bypass, kernel mode only):**
 - ICSR SPE<1> / MCSR SP<1>: VA<42:41>=2 -> PA<39:13>=VA<39:13> (VA<40> ignored). OSF/VMS.

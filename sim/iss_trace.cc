@@ -10,8 +10,7 @@
 #include <boost/archive/binary_oarchive.hpp>
 
 /* ---------------------------------------------------------------
- * alpha-analyzer inputs (the interp_mips formats, see
- * ~/code/interp_mips main.cc --retiretrace / --mempcs / --memout) :
+ * alpha-analyzer inputs (--retiretrace / --mempcs / --memout) :
  *   --retiretrace : boost binary retire_trace, one inst_record {pc =
  *     physical, vpc = virtual, inst} per RETIRED instruction (a trapping
  *     one is not : it re-executes after PAL), PAL code included; tip[pa]

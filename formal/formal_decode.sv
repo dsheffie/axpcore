@@ -5,7 +5,7 @@
 // rf6r3w hardwires reads of ptr 0 to zero, so a renamed r31 dest
 // would silently break the zero register.
 // Expose the violation as an output; yosys `sat -set bad 1` must be
-// UNSAT.  Ported from r9999's formal_decode (mips $0 flavor).
+// UNSAT.
 module formal_decode(
    input logic [31:0] 		insn,
    input logic 			page_fault,

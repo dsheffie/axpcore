@@ -15,30 +15,6 @@ import "DPI-C" function void record_sched_alloc(input int p);
 
 import "DPI-C" function void record_exec_mispred(input longint cycle);
 
-import "DPI-C" function void csr_putchar(input byte x);
-import "DPI-C" function void csr_puttime(input longint mtime);
-import "DPI-C" function void term_sim();
-import "DPI-C" function int load_priv();
-import "DPI-C" function int is_satp_armed();
-import "DPI-C" function longint load_scounteren();
-import "DPI-C" function longint load_satp();
-import "DPI-C" function longint load_stval();
-import "DPI-C" function longint load_scause();
-import "DPI-C" function longint load_sepc();
-import "DPI-C" function longint load_mcause();
-import "DPI-C" function longint load_mie();
-import "DPI-C" function longint load_mip();
-import "DPI-C" function longint load_mstatus();
-import "DPI-C" function longint load_mtvec();
-import "DPI-C" function longint load_stvec();
-import "DPI-C" function longint load_mcounteren();
-import "DPI-C" function longint load_mideleg();
-import "DPI-C" function longint load_medeleg();
-import "DPI-C" function longint load_mscratch();
-import "DPI-C" function longint load_sscratch();
-import "DPI-C" function longint load_mepc();
-import "DPI-C" function longint load_mtval();
-import "DPI-C" function longint load_icnt();
 
 
 import "DPI-C" function void report_exec(input int int_valid, 
@@ -60,25 +36,12 @@ import "DPI-C" function void report_exec(input int int_valid,
 
 module exec(clk, 
 	    reset,
-	    putchar_fifo_out,
-	    putchar_fifo_empty,
-	    putchar_fifo_pop,
-	    putchar_fifo_wptr,
-	    putchar_fifo_rptr,
 	    cause,
 	    epc,
 	    tval,
-	    irq,
-	    mie,
-	    mip,
-	    mideleg,
-	    mstatus,
 	    exc_pc,
-	    update_csr_exc,
-	    priv,
-	    priv_update,
-	    page_table_root,
-	    paging_active,
+	    update_ipr_exc,
+	    exc_ack,
 	    pal_en,
 	    palmode,
 	    shadow_en,
@@ -98,7 +61,6 @@ module exec(clk,
 	    exc_fpsum,
 	    exc_mminfo,
 	    exc_mmbits,
-	    clear_tlb,
 	    mode64,
 	    retire,
 	    retire_two,
@@ -151,37 +113,18 @@ module exec(clk,
 	    head_of_rob_ptr_valid,
 	    head_of_rob_ptr,
 	    retire_iprw_valid,
-	    mtimecmp,
-	    mtimecmp_val,	    
 	    branch_valid,
 	    branch_fault,
-	    branch_indirect,
-	    counters
-	    );
+	    branch_indirect);
    input logic clk;
    input logic reset;
-   output logic [7:0] putchar_fifo_out;
-   output logic       putchar_fifo_empty;
-   input logic 	      putchar_fifo_pop;
-   output logic [3:0] putchar_fifo_wptr;
-   output logic [3:0] putchar_fifo_rptr;   
-   
-   output logic [1:0] priv;
-   output logic       priv_update;
+   output logic       exc_ack;
    input logic [4:0]  cause;
    input logic [63:0] epc;
    input logic [63:0] tval;
-   input logic 	      irq;
-   output logic [63:0] mip;
-   output logic [63:0] mie;
-   output logic [63:0] mideleg;
-   output logic [63:0] mstatus;
    
    output logic [63:0] exc_pc;
-   input logic	       update_csr_exc;
-   output logic [63:0] page_table_root;
-   
-   output logic	       paging_active;
+   input logic	       update_ipr_exc;
    /* 21264 PAL substrate state, to decode (decode_alpha) */
    output logic	       pal_en;
    output logic	       palmode;
@@ -212,8 +155,6 @@ module exec(clk,
     * {fo_w, fo_r, acv} - for VA / MM_STAT / EXC_SUM (HRM 5.3.12) */
    input logic [15:0] exc_mminfo;
    input logic [2:0]  exc_mmbits;
-   
-   output logic	      clear_tlb;
    input logic	      mode64;
    input logic	      retire;
    input logic	      retire_two;
@@ -258,7 +199,7 @@ module exec(clk,
    input logic 			     mem_rsp_dst_valid;      /* int register result */
    input logic 			     mem_rsp_fp_dst_valid;   /* FP register result */
    input logic [63:0]		     mem_rsp_load_data;
-   /* r9999 LSU (PALCODE.md 2e) : a completing simple load frees its entry
+   /* LSU (PALCODE.md 2e) : a completing simple load frees its entry
     * (mem_rsp_valid & lsu_hold); a block parks it with a code; a wakeup
     * makes it issuable again; st_done frees a drained store */
    input logic 			     mem_rsp_valid;
@@ -286,16 +227,10 @@ module exec(clk,
    /* a DTB_TAG0/PTE0 writer retired last cycle (core.sv is_iprw) : commit
     * the oldest DTB fill ring entry to the TB */
    input logic			     retire_iprw_valid;
-
-   input logic [63:0]		      mtimecmp;
-   input logic			      mtimecmp_val;
    
    input logic 			     branch_valid;
    input logic 			     branch_fault;
    input logic			     branch_indirect;
-   
-
-   input	      counters_t counters;
    /* declared ahead of first use (strict tools such as XSIM reject use before declaration) */
    wire w_exc_vpte;
    localparam FP_WB_BITS = `FDIV_LAT + 1;
@@ -336,10 +271,6 @@ module exec(clk,
    logic [6:0] 			  t_fp_fx;
    
    logic 			  t_wr_int_prf, t_wr_int_prf2;
-   logic			  r_clear_tlb, t_clear_tlb;
-   logic [1:0]			  r_priv, n_priv;
-   assign priv = r_priv;
-   assign clear_tlb = r_clear_tlb;
    
    logic 	t_take_br, t_take_br2;
    logic	t_call, t_call2;
@@ -362,7 +293,6 @@ module exec(clk,
    
    
    logic 	r_mem_ready, r_dq_ready;
-   logic	r_paging_active;
    
    localparam E_BITS = `M_WIDTH-16;
    localparam HI_EBITS = `M_WIDTH-32;
@@ -420,9 +350,8 @@ module exec(clk,
    wire [N_MEM_SCHED_ENTRIES-1:0]  w_mem_sched_oldest_ready;
    logic [N_MEM_SCHED_ENTRIES-1:0] t_mem_sched_mask_valid;
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_matrix [N_MEM_SCHED_ENTRIES-1:0];
-   /* r9999 LSU (exec.sv, PALCODE.md 2e) : the age-matrix scheduler extended to
-    * hold simple loads until answered and plain stores until written.  axpcore
-    * has none of r9999's CACHE / merge classes */
+   /* LSU (PALCODE.md 2e) : the age-matrix scheduler extended to
+    * hold simple loads until answered and plain stores until written */
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_ld, n_mem_sched_ld;          /* simple load */
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_st, n_mem_sched_st;          /* plain store (incl. stx_c) */
    logic [N_MEM_SCHED_ENTRIES-1:0] r_mem_sched_old1, n_mem_sched_old1;      /* stx_c : issues only when oldest */
@@ -491,31 +420,6 @@ module exec(clk,
    logic 	t_has_cause;
    cause_t      t_cause;
    
-   logic	t_wr_csr_en, t_rd_csr_en;
-   logic [63:0] t_rd_csr, t_wr_csr;
-   logic	t_wr_priv;
-   logic [1:0] 	t_priv;
-   
-
-   logic [63:0]	r_stvec, r_sscratch;
-   logic [63:0]	r_sepc, r_stval;
-   logic [63:0]	r_satp, r_mstatus, r_mideleg, r_medeleg;
-   logic [63:0]	r_mcounteren, r_mie, r_mscratch, r_mepc;
-   logic [63:0]	r_mtvec, r_mtval, r_misa, r_mip,  r_scounteren;
-   logic [63:0]	r_mcause, r_scause;
-   logic [63:0]	r_pmpaddr0, r_pmpaddr1, r_pmpaddr2, r_pmpaddr3, r_pmpcfg0;
-   logic t_push_putchar;
-
-   wire [1:0] w_mpp = r_mstatus[12:11];
-   wire	      w_spp = r_mstatus[8];
-   wire	      w_mpie = r_mstatus[7];
-   wire	      w_spie = r_mstatus[5];
-   
-   assign mie = r_mie;
-   assign mip = r_mip;
-   assign mideleg = r_mideleg;
-   assign mstatus = r_mstatus;
-   
    logic 	t_signed_shift, t_circular_shift;
    logic 	t_left_shift;
 
@@ -526,7 +430,7 @@ module exec(clk,
    wire 	       w_mul_iov;  /* mull/v, mulq/v overflow with t_mul_result */
    logic [63:0]	       r_fpcr;
    /* 21264 PAL substrate (PALCODE.md phase 2a) : the IPRs (21264/EV67
-    * HRM Table 5-1), one register each, as rv64core's CSRs - only the
+    * HRM Table 5-1), one register each - only the
     * IPRs that hold state; the TB, flush and cycle-counter IPRs act
     * through their side effects.  written only by serializing hw_mtpr
     * (nothing younger in flight) and by exception entry */
@@ -583,7 +487,7 @@ module exec(clk,
 
 
    logic [N_ROB_ENTRIES-1:0] 	    r_uq_wait, r_mq_wait;
-   /* non mem uop queue: banked by entry parity into LUTRAM (r9999 f939744).
+   /* non mem uop queue: banked by entry parity into LUTRAM.
     * The two pushes go to tail/tail+1 and the two reads to head/head+1, which
     * always differ in parity, so each bank needs one write and one read port
     * (same trick as r_rob_even/odd).  As flops the full uops cost a 2-write-port
@@ -773,7 +677,7 @@ module exec(clk,
 	      * flushes now" (t_clr_mask drops its ROB inflight bit).  cleared at
 	      * the address issue and by the l1d's answer; set again only by an
 	      * LSU-owned block (it is re-picked).  a cache-owned block stays in
-	      * the l1d and is answered (r9999 exec.sv) */
+	      * the l1d and is answered */
 	     if(t_mem_issue_addr)
 	       begin
 		  r_mq_wait[t_picked_mem_uop.rob_ptr] <= 1'b0;
@@ -967,23 +871,6 @@ module exec(clk,
 `endif
    
    logic [63:0]        r_cycle, r_retired_insns, r_branches, r_branch_faults, r_indirect_branch_faults;
-
-   logic [63:0]	       r_mtime;
-   logic [63:0]	       r_mtimecmp;
-   wire		       w_mtip = r_mtime >= r_mtimecmp;
-   
-   always_ff@(posedge clk)
-     begin
-	if(reset)
-	  begin
-	     r_mtimecmp <= 64'd0;
-	  end
-	else if(mtimecmp_val)
-	  begin
-	     //$display("setting timecmp to %d", mtimecmp);
-	     r_mtimecmp <= mtimecmp;
-	  end
-     end // always_ff@ (posedge clk)
 
    always_ff@(posedge clk)
      begin
@@ -1221,7 +1108,7 @@ module exec(clk,
 	int_uop2 <= t_picked_uop2;
      end
 
-   /* Wide-immediate table (r9999 f939744, widened for alpha): the 64b pc,
+   /* Wide-immediate table (LUTRAM): the 64b pc,
     * the 64b rvimm (immediates and precomputed branch targets) and the 48b
     * jmp_imm (upper bits of the predicted indirect target) live in a
     * ROB-indexed LUTRAM instead of riding in every uop-queue and scheduler
@@ -1430,7 +1317,7 @@ module exec(clk,
 				     ? (
 					(t_alu_srcA_match[i] |r_alu_srcA_rdy[i]) & 
 					(t_alu_srcB_match[i] |r_alu_srcB_rdy[i]) &
-					/* r9999 oldest_first : only at the ROB head (hw_mfpr;
+					/* oldest_first : only at the ROB head (hw_mfpr;
 					 * never on sched1, not cheap), and one cycle after the
 					 * DTB fill ring has drained : at the head nothing older
 					 * is in flight and nothing younger is allocated, so the
@@ -1950,7 +1837,7 @@ module exec(clk,
 	    begin
 	    end
 	endcase // case (int_uop2.op)
-	/* zero-register backstop (r9999 SSNOP/lw-zero class): a uop that
+	/* zero-register backstop: a uop that
 	 * renamed no destination keeps its ARCH dst number, which can be a
 	 * live phys reg (r0 -> phys 31), so it must never write or forward */
 	t_wr_int_prf2 = t_wr_int_prf2 & int_uop2.dst_valid;
@@ -2065,7 +1952,7 @@ module exec(clk,
 	       
    assign divide_ready = w_fdiv_free;
    
-   /* request FIFO between the AGU stage and the l1d (r9999 exec.sv) : the l1d
+   /* request FIFO between the AGU stage and the l1d : the l1d
     * accepts in order and never holds an lsu_hold op at admission, so the LSU
     * only issues while the FIFO has room */
    localparam N_MQ_ENTRIES = 1 << `LG_MQ_ENTRIES;
@@ -2090,7 +1977,7 @@ module exec(clk,
 	  end
      end // always_ff@ (posedge clk)
 `ifdef ENABLE_L1D_SKID
-   /* skid (r9999 dd0f734): bypass the FIFO when it is empty and a fresh AGU'd
+   /* skid: bypass the FIFO when it is empty and a fresh AGU'd
     * request is ready this cycle -- drive t_mem_tail straight to the L1D (which
     * accepts combinationally and registers it into r_req2), saving the
     * enqueue->dequeue cycle.  Not accepted -> it is enqueued as usual. */
@@ -2148,10 +2035,10 @@ module exec(clk,
    assign mem_req = r_mem_q[r_mq_head_ptr[`LG_MQ_ENTRIES-1:0]];
    assign mem_req_valid = !mem_q_empty;
 `endif
-   /* ---------------- FP pipe (r9999's, plus alpha's FP branches) ----------------
+   /* ---------------- FP pipe (and the FP branches) ----------------
     * a scheduler in front of one pipe, filled straight from the core (up to two
     * a cycle).  FP_OOO_SCHED : out of order, the int scheduler's age matrix and
-    * wakeup; else r9999's in-order queue.  an entry is ready once its FP
+    * wakeup; else an in-order queue.  an entry is ready once its FP
     * sources have been written (FP_BYPASS : are being written) and the writeback
     * slot its latency needs is free; the oldest ready one is picked at t, has
     * its operands at t+1 (r_fp_iss_*), and writes bank 0 of fp_regfile and
@@ -2319,7 +2206,7 @@ module exec(clk,
 	end // for (genvar i = 0; i < N_FP_SCHED_ENTRIES; i=i+1)
    endgenerate
 `else // !`ifdef FP_OOO_SCHED
-   /* in-order queue (r9999) : only the head can issue.  two LUTRAM banks by the
+   /* in-order queue : only the head can issue.  two LUTRAM banks by the
     * pointer's LSB, so two pushes in a cycle write one entry in each */
    (* ram_style = "distributed" *) uop_t r_fp_q_even[(N_FP_SCHED_ENTRIES/2)-1:0];
    (* ram_style = "distributed" *) uop_t r_fp_q_odd[(N_FP_SCHED_ENTRIES/2)-1:0];
@@ -2794,7 +2681,6 @@ module exec(clk,
 
    assign uq_wait = r_uq_wait;
    assign mq_wait = r_mq_wait;
-   assign paging_active = r_paging_active;
    
 
    
@@ -2921,12 +2807,6 @@ module exec(clk,
 	t_result ='d0;
 	t_has_cause = 1'b0;
 	t_cause = MISALIGNED_FETCH;
-	t_clear_tlb = 1'b0;
-	t_wr_csr_en = 1'b0;
-	t_rd_csr_en = 1'b0;
-	t_wr_priv = 1'b0;
-	t_priv = 2'd0;
-	t_wr_csr = 64'd0;
 	t_wr_int_prf = 1'b0;
 	t_take_br = 1'b0;
 	t_mispred_br = 1'b0;
@@ -2945,7 +2825,6 @@ module exec(clk,
 	t_call_pal = 1'b0;
 	
 	case(int_uop.op)
-	  //riscv
 	  MUL:
 	    begin
 	       t_signed_mul = 1'b1;	       	       
@@ -3349,47 +3228,6 @@ module exec(clk,
 		      {51'd0, int_uop.imm[7], 12'd0} | {52'd0, int_uop.imm[5:0], 6'd0};
 	       t_alu_valid = 1'b1;
 	    end
-	  SRET:
-	    begin
-	       t_rd_csr_en = 1'b1;
-	       t_wr_csr_en = r_start_int;
-	       t_wr_csr = t_rd_csr;
-	       t_wr_priv = r_start_int;
-	       t_priv = {1'b0, r_mstatus[8]};	       
-	       t_pc = r_sepc;
-	       t_alu_valid = 1'b1;
-	    end
-	  MRET:
-	    begin
-	       t_rd_csr_en = 1'b1;
-	       t_wr_csr_en = r_start_int;
-	       t_wr_csr = t_rd_csr;
-	       t_wr_priv = r_start_int;
-	       t_priv = w_mpp;
-	       t_pc = r_mepc;
-	       t_alu_valid = 1'b1;
-	    end
-	  ECALL:
-	    begin
-	       t_has_cause = 1'b1;
-	       t_cause = r_priv=='d0 ? USER_ECALL :
-			 r_priv=='d1 ? SUPERVISOR_ECALL :
-			 r_priv=='d2 ? HYPERVISOR_ECALL :
-			 MACHINE_ECALL;
-	       t_alu_valid = 1'b1;
-	    end
-	  EBREAK:
-	    begin
-	       t_has_cause = 1'b1;
-	       t_cause = BREAKPOINT;
-	       t_alu_valid = 1'b1;
-	    end
-	  SFENCEVMA:
-	    begin
-	       t_pc = w_pc4;
-	       t_alu_valid = 1'b1;
-	       t_clear_tlb = r_start_int;
-	    end
 	  FENCEI:
 	    begin
 	       t_pc = w_pc4;
@@ -3400,70 +3238,6 @@ module exec(clk,
 	       t_pc = w_pc4;
 	       t_alu_valid = 1'b1;
 	    end	    
-	  CSRRW:
-	    begin
-	       t_rd_csr_en = 1'b1;
-	       t_result = t_rd_csr;
-	       t_wr_csr_en = r_start_int;
-	       t_wr_csr = t_srcA;
-	       t_wr_int_prf = int_uop.dst_valid;
-	       t_alu_valid = 1'b1;
-	       t_pc = w_pc4;	       
-	    end
-	  CSRRS:
-	    begin
-	       t_rd_csr_en = 1'b1;
-	       t_result = t_rd_csr;
-	       t_wr_csr_en = r_start_int & (int_uop.imm[10:6] != 'd0);
-	       t_wr_csr = t_rd_csr | t_srcA;
-	       t_wr_int_prf = int_uop.dst_valid;
-	       t_alu_valid = 1'b1;
-	       t_pc = w_pc4;	       
-	    end
-	  CSRRC:
-	    begin
-	       t_rd_csr_en = 1'b1;
-	       t_result = t_rd_csr;
-	       t_wr_csr_en = r_start_int & (int_uop.imm[10:6] != 'd0);
-	       t_wr_csr = t_rd_csr & (~t_srcA);
-	       t_wr_int_prf = int_uop.dst_valid;
-	       t_alu_valid = 1'b1;
-	       t_pc = w_pc4;	       
-	    end
-	  CSRRWI:
-	    begin
-	       t_rd_csr_en = 1'b1;
-	       t_wr_csr_en = r_start_int;
-	       t_wr_csr = {59'd0, int_uop.imm[10:6]};
-	       t_result = t_rd_csr;
-	       t_wr_int_prf = int_uop.dst_valid;
-	       t_alu_valid = 1'b1;
-	       t_pc = w_pc4;
-	    end
-	  CSRRSI:
-	    begin
-	       t_rd_csr_en = 1'b1;
-	       t_wr_csr_en = (int_uop.imm[10:6] != 'd0)&r_start_int;
-	       t_wr_csr = t_rd_csr | {59'd0, int_uop.imm[10:6]};
-	       t_result = t_rd_csr;
-	       t_wr_int_prf = int_uop.dst_valid;
-	       t_alu_valid = 1'b1;
-	       t_pc = w_pc4;
-	    end	  
-	  CSRRCI:
-	    begin
-	       t_rd_csr_en = 1'b1;
-	       t_wr_csr_en = (int_uop.imm[10:6] != 'd0)&r_start_int;
-	       t_wr_csr = t_rd_csr & (~{59'd0, int_uop.imm[10:6]});
-	       t_result = t_rd_csr;
-	       t_wr_int_prf = int_uop.dst_valid;
-	       t_alu_valid = 1'b1;
-	       t_pc = w_pc4;
-	    end
-	  BREAK:
-	    begin
-	       t_cause = BREAKPOINT;
-	    end
 	  II:
 	    begin
 	       t_has_cause = 1'b1;
@@ -3489,30 +3263,9 @@ module exec(clk,
 
 
 
-   logic	       t_delegate;
-
-   assign page_table_root = {8'd0, r_satp[43:0], 12'd0};
-   
-   wire [31:0]	       w_mideleg =	       r_mideleg[31:0];
-   wire [15:0]	       w_medeleg = r_medeleg[15:0];
-   
-   // always_ff@(negedge clk)
-   //   begin
-   // 	if(int_uop.op == ORCB & t_alu_valid)
-   // 	  begin
-   // 	     $display("ORCB IN  = %b", t_srcA);
-   // 	     $display("ORCB OUT = %b", w_orcb0);
-   // 	  end
-   //   end
-   
    always_comb
      begin
-	t_delegate = 1'b0;
-	if(r_priv[1]  ==  1'b0)
-	  begin
-	     t_delegate = irq ? w_mideleg[cause] : w_medeleg[cause[3:0]];
-	  end
-	exc_pc = t_delegate ? r_stvec : r_mtvec;
+	exc_pc = 'd0;
 	if(r_pal_en)
 	  begin
 	     /* 21264 PAL entry (HRM Table 6-8) : PAL_BASE[43:15] + the
@@ -3533,11 +3286,6 @@ module exec(clk,
 	  end
      end
    
-   always_ff@(posedge clk)
-     begin
-	r_clear_tlb <= reset ? 1'b0 : t_clear_tlb;
-     end
-
    /* ISUM (HRM 5.2.11, alpha_interp.cc ev6_isum) : enabled external lines
     * EI<38:33> (the board's irq_h lines), software interrupts SI<28:14>, and the
     * AST requests for modes up to the current one (ASTER & ASTRR), placed at
@@ -3599,7 +3347,7 @@ module exec(clk,
 	  begin
 	     r_va_form_va <= 64'd0;
 	  end
-	else if(update_csr_exc & r_pal_en & w_exc_dstream)
+	else if(update_ipr_exc & r_pal_en & w_exc_dstream)
 	  begin
 	     r_va_form_va <= tval;
 	  end
@@ -3608,7 +3356,7 @@ module exec(clk,
 `ifdef PAL_TRACE
    always_ff@(negedge clk)
      begin
-	if(update_csr_exc & r_pal_en)
+	if(update_ipr_exc & r_pal_en)
 	  begin
 	     $display("[PAL] cyc=%0d trap cause=%0d epc=%x tval=%x vec=%x mminfo=%x mmbits=%b",
 		      r_cycle, cause, epc, tval, exc_pc, exc_mminfo, exc_mmbits);
@@ -3882,7 +3630,7 @@ module exec(clk,
 	     r_pal_base <= reset_pal_base;
 	     r_i_ctl <= reset_i_ctl;
 	  end
-	else if(update_csr_exc & r_pal_en)
+	else if(update_ipr_exc & r_pal_en)
 	  begin
 	     /* exception entry (HRM 6.8.2) : EXC_ADDR <- pc | old palmode;
 	      * IACV clears EXC_SUM (alpha_interp.cc ev6_ixlate) */
@@ -4006,7 +3754,7 @@ module exec(clk,
    always_comb
      begin
 	n_palmode = r_palmode;
-	if(update_csr_exc & r_pal_en)
+	if(update_ipr_exc & r_pal_en)
 	  begin
 	     n_palmode = 1'b1;
 	  end
@@ -4025,526 +3773,22 @@ module exec(clk,
 	r_palmode <= reset ? reset_palmode : n_palmode;
      end
 
-   logic r_priv_update0, r_priv_update;
-   assign priv_update = r_priv_update;
+   /* the exception commit is acknowledged two cycles later, with exc_pc settled */
+   logic r_exc_ack0, r_exc_ack;
+   assign exc_ack = r_exc_ack;
    always_ff@(posedge clk)
      begin
 	if(reset)
 	  begin
-	     r_priv_update0 <= 1'b0;
-	     r_priv_update <= 1'b0;
+	     r_exc_ack0 <= 1'b0;
+	     r_exc_ack <= 1'b0;
 	  end
 	else
 	  begin
-	     r_priv_update0 <= update_csr_exc|t_wr_priv;
-	     r_priv_update <= r_priv_update0;
+	     r_exc_ack0 <= update_ipr_exc;
+	     r_exc_ack <= r_exc_ack0;
 	  end
-     end
-   
-   always_comb
-     begin
-	n_priv = r_priv;
-	if(update_csr_exc)
-	  begin
-	     n_priv = t_delegate ? 'd1 : 'd3;
-	  end
-	else if(t_wr_priv)
-	  begin
-	     n_priv = t_priv;
-	  end	
-     end // always_comb
-
-   always_ff@(posedge clk)
-     begin
-	if(reset)
-	  begin /* begin in machine priv mode */
-`ifdef VERILATOR
-	     /* verilator lint_off WIDTH */
-	     r_priv <= load_priv();
-	     /* verilator lint_on WIDTH */
-`else
-	     r_priv <= 2'd3;
-`endif
-	  end
-	else
-	  begin
-	     r_priv <= n_priv;	    
-	  end
-     end // always_ff@ (posedge clk)
-
-   // always_ff@(negedge clk)
-   //   begin
-   // 	if(r_priv != n_priv)
-   // 	  begin
-   // 	     $display("cycle %d, priv change %d -> %d, update_csr_exc %b, wr_priv %b\n", 
-   // 		      r_cycle, r_priv, n_priv, update_csr_exc, t_wr_priv);
-   // 	  end
-   //   end
-   
-
-   logic [3:0] r_rd_pc_idx, n_rd_pc_idx;
-   logic [3:0] r_wr_pc_idx, n_wr_pc_idx;
-   logic [7:0] r_pc_buf [7:0];
-   
-   
-   always_comb
-     begin
-	n_wr_pc_idx = r_wr_pc_idx;
-	n_rd_pc_idx = r_rd_pc_idx;
-	t_push_putchar = t_wr_csr_en & (RDBRANCH_CSR == int_uop.imm[5:0]);
-	if(t_push_putchar)
-	  begin
-	     n_wr_pc_idx = r_wr_pc_idx + 'd1;
-	  end
-	if(putchar_fifo_pop)
-	  begin
-	     n_rd_pc_idx = r_rd_pc_idx + 'd1;
-	  end
-     end // always_comb
-
-   always_ff@(posedge clk)
-     begin
-	r_wr_pc_idx <= reset ? 'd0 : n_wr_pc_idx;
-	r_rd_pc_idx <= reset ? 'd0 : n_rd_pc_idx;
-     end
-
-   always_ff@(posedge clk)
-     begin
-	if(t_push_putchar)
-	  begin
-	     r_pc_buf[r_wr_pc_idx[2:0]] <= t_wr_csr[7:0];
-	  end
-     end
-   assign putchar_fifo_out = r_pc_buf[r_rd_pc_idx[2:0]];
-   assign putchar_fifo_empty = r_wr_pc_idx == r_rd_pc_idx;
-   wire w_putchar_fifo_full = (r_wr_pc_idx[2:0] == r_rd_pc_idx[2:0]) & (r_wr_pc_idx[3] != r_rd_pc_idx[3]);
-   assign putchar_fifo_wptr = r_wr_pc_idx;
-   assign putchar_fifo_rptr = r_rd_pc_idx;
-   
-
-   always_comb
-     begin
-	t_rd_csr = 'd0;
-	case(int_uop.imm[5:0])
-	  SSTATUS:
-	    t_rd_csr = r_mstatus & 64'h3000de133;
-	  SIE:
-	    t_rd_csr = r_mie & r_mideleg;
-	  STVEC:
-	    t_rd_csr = r_stvec;
-	  SSCRATCH:
-	    t_rd_csr = r_sscratch;
-	  SEPC:
-	    t_rd_csr = r_sepc;
-	  SCAUSE:
-	    t_rd_csr = r_scause;
-	  SCOUNTEREN:
-	    t_rd_csr = r_scounteren;
-	  STVAL:
-	    t_rd_csr = r_stval;
-	  SIP:
-	    t_rd_csr = r_mip & r_mideleg;
-	  SATP:
-	    t_rd_csr = r_satp;
-	  MSTATUS:
-	    t_rd_csr = r_mstatus;
-	  MCAUSE:
-	    t_rd_csr = r_mcause;
-	  MCOUNTEREN:
-	    t_rd_csr = r_mcounteren;
-	  MISA:
-	    t_rd_csr = r_misa;
-	  MTVEC:
-	    t_rd_csr = r_mtvec;
-	  MIE:
-	    t_rd_csr = r_mie;
-	  MIDELEG:
-	    t_rd_csr = r_mideleg;
-	  MEDELEG:
-	    t_rd_csr = r_medeleg;
-	  MEPC:
-	    t_rd_csr = r_mepc;
-	  MSCRATCH:
-	    t_rd_csr = r_mscratch;
-	  MIP:
-	    t_rd_csr = r_mip;
-	  PMPADDR0:
-	    t_rd_csr = r_pmpaddr0;
-	  PMPADDR1:
-	    t_rd_csr = r_pmpaddr1;
-	  PMPADDR2:
-	    t_rd_csr = r_pmpaddr2;
-	  PMPADDR3:
-	    t_rd_csr = r_pmpaddr3;
-	  PMPCFG0:
-	    t_rd_csr = r_pmpcfg0;
-	  RDBRANCH_CSR:
-	    begin
-	       t_rd_csr = {63'd0, w_putchar_fifo_full};
-	    end
-	  RDFAULTEDBRANCH_CSR:
-	    t_rd_csr = 'd0;
-	  RDTIME_CSR:
-	    begin
-	       t_rd_csr = r_mtime;
-	    end
-	  RDL1DTLBHIT_CSR:
-	    t_rd_csr = counters.dtlb_hits;
-	  RDL1DTLBACCESS_CSR:
-	    t_rd_csr = counters.dtlb_accesses;
-	  RDL1ITLBHIT_CSR:
-	    t_rd_csr = counters.itlb_hits;
-	  RDL1ITLBACCESS_CSR:
-	    t_rd_csr = counters.itlb_accesses;
-	  RDL1DHIT_CSR:
-	    t_rd_csr = counters.l1d_hits;
-	  RDL1DACCESS_CSR:
-	    t_rd_csr = counters.l1d_accesses;
-	  RDL1IHIT_CSR:
-	    t_rd_csr = counters.l1i_hits;
-	  RDL1IACCESS_CSR:
-	    t_rd_csr = counters.l1i_accesses;
-	  RDL2HIT_CSR:
-	    t_rd_csr = counters.l2_hits;
-	  RDL2ACCESS_CSR:
-	    t_rd_csr = counters.l2_accesses;
-	  	  
-	  default:
-	    begin
-`ifdef VERILATOR
-	       if(t_rd_csr_en)
-		 begin
-		    $display("read csr %d unimplemented for pc %x", int_uop.imm[5:0], r_int_pc);
-		    $stop();
-		 end
-`endif
-	    end
-	endcase
-     end // always_comb
-
-   logic r_satp_armed;
-   logic n_paging_active;
-   always_comb
-     begin
-	n_paging_active = r_satp_armed & (!r_priv[1]);
-     end
-   always_ff@(posedge clk)
-     begin
-	if(reset)
-	  begin
-	     r_paging_active <= 1'b0;
-	  end
-	else
-	  begin
-	     r_paging_active <= n_paging_active;
-	  end
-     end // always_ff@ (posedge clk)
-
-   //always_ff@(negedge clk)
-   //begin
-   //if(r_paging_active != n_paging_active)
-   //	  $display("paging switch to %b from %b at %d", n_paging_active, r_paging_active, r_cycle);
-   //end
-
-
-   
-   
-   wire [3:0] w_mret_mstatus_b30 = 
-	      w_mpp == 2'd0 ? {r_mstatus[3:1], w_mpie} :
-	      w_mpp == 2'd1 ? {r_mstatus[3:2], w_mpie, r_mstatus[0]} :
-	      w_mpp == 2'd2 ? {r_mstatus[3], w_mpie, r_mstatus[1:0]} :
-	      {w_mpie, r_mstatus[2:0]};
-
-   wire [1:0] w_sret_mstatus_b10 = 
-	      w_spp ? {w_spie, r_mstatus[0]} : {r_mstatus[1], w_spie};
-
-	      
-   wire [63:0] w_mret_mstatus = {r_mstatus[63:13],
-				 2'd0,
-				 r_mstatus[10:8],
-				 1'b1, /*mpie*/
-				 r_mstatus[6:4],
-				 w_mret_mstatus_b30
-				 };
-
-   wire [63:0] w_sret_mstatus = {r_mstatus[63:9],
-				 1'd0, /* spp */
-				 r_mstatus[7:6],
-				 1'b1, /*spie*/
-				 r_mstatus[4:2],
-				 w_sret_mstatus_b10
-				 };
-
-   wire w_ie = 
-	r_priv == 2'd0 ? r_mstatus[0] :
-	r_priv == 2'd1 ? r_mstatus[1] :
-	r_priv == 2'd2 ? r_mstatus[2] :
-	r_mstatus[3];
-   
-   wire [63:0] w_exc_del_mstatus = {r_mstatus[63:9],
-				    /* spp */ r_priv[0],
-				    r_mstatus[7:6],
-				    /* spie */ w_ie,
-				    r_mstatus[4:2],
-				    /* sie */ 1'b0,
-				    r_mstatus[0]
-				    };
-
-   wire [63:0] w_exc_mstatus = {r_mstatus[63:13],
-				/* mpp */ r_priv,
-				r_mstatus[10:8],
-				/* mpie */ w_ie, //bit 7
-				r_mstatus[6:4],
-				1'b0, /* mie */
-				r_mstatus[2:0]
-				};
-
-   
-   logic [63:0]	r_foo;
-   always_ff@(posedge clk)
-     begin
-	r_foo <= reset ? 'd0 : r_mstatus;
-     end
-   //always_ff@(negedge clk)
-   //begin
-   //if(r_start_int && int_uop.op == MRET)
-   ///	  begin
-   //$display("MRET to %x from %x at cycle %d, mstatus %x old %x",
-   //		      r_mepc, int_uop.pc, r_cycle, w_mret_mstatus, r_mstatus);
-   //end
-   //if(r_start_int && int_uop.op == SRET)
-   //begin
-   //   $display("SRET to %x from %x at cycle %d, mstatus %x",
-   //	      r_mepc, int_uop.pc, r_cycle, w_mret_mstatus);
-   //end	
-   //end
-
-   always_ff@(posedge clk)
-     begin
-	if(reset)
-	  begin
-`ifdef VERILATOR
-	     r_mtime <= load_icnt();
-`else
-	     r_mtime <= 'd0;
-`endif
-	  end
-	else
-	  begin
-`ifdef TIME_IS_INST_RET
-	     r_mtime <= r_retired_insns;	     
-`else
-	     r_mtime <= r_mtime + 'd1;	     
-`endif
-	  end	
-     end // always_ff@ (posedge clk)
-   
-   
-   
-   always_ff@(posedge clk)
-     begin
-	if(reset)
-	  begin
-`ifdef VERILATOR
-	     r_scounteren <= load_scounteren();
-	     r_satp <= load_satp();
-	     r_stval <= load_stval();
-	     r_scause <= load_scause();
-	     r_sepc <= load_sepc();
-	     r_mcause <= load_mcause();
-	     r_mie <= load_mie();
-	     r_mip <= load_mip();
-	     r_mstatus <= load_mstatus();
-	     r_stvec <= load_stvec();
-	     r_mtvec <= load_mtvec();
-	     r_mcounteren <= load_mcounteren();
-	     r_mideleg <= load_mideleg();
-	     r_medeleg <= load_medeleg();
-	     r_sscratch <= load_sscratch();
-	     r_mscratch <= load_mscratch();
-	     r_mepc <= load_mepc();
-	     r_mtval <= load_mtval();
-	     /* verilator lint_off WIDTH */	     
-	     r_satp_armed <= is_satp_armed();
-	     /* verilator lint_on WIDTH */	     
-`else
-	     r_scounteren <= 'd0;
-	     r_satp <= 'd0;
-	     //r_stval <= 'd0;
-	     //r_scause <= 'd0;
-	     //r_sepc <= 'd0;
-	     //r_mcause <= 'd0;
-	     r_mie <= 'd0;
-	     r_mip <= 'd0;
-	     r_mstatus <= 64'ha00000000;
-	    // r_mtvec <= 'd0;
-	    // r_stvec <= 'd0;
-	     r_mcounteren <= 'd0;
-	     //r_mideleg <= 'd0;
-	     //r_medeleg <= 'd0;
-	     //r_sscratch <= 'd0;
-	     //r_mscratch <= 'd0;
-	     //r_mepc <= 'd0;
-	     //r_mtval <= 'd0;
-	     r_satp_armed <= 1'b0;
-`endif // !`ifdef VERILATOR
-	     r_pmpaddr0 <= 'd0;
-	     r_pmpaddr1 <= 'd0;
-	     r_pmpaddr2 <= 'd0;
-	     r_pmpaddr3 <= 'd0;
-	     r_pmpcfg0 <= 'd0;
-	     r_misa <= 64'h8000000000141101;
-	     
-	  end // if (reset)
-	else if(update_csr_exc)
-	  begin
-	     //$display("trapping, delegate = %b, epc = %x, tval %x, cause %d, r_priv %d", t_delegate, epc, tval, cause, r_priv);
-	     if(t_delegate)
-	       begin
-		  //$display("delegate cause %x, tval %x, epc %x, mstatus %x",
-		  //cause, tval, epc, w_exc_del_mstatus);
-		  r_scause <= {irq, 58'd0, cause};
-		  r_stval <= tval;
-		  r_sepc <= epc;
-		  r_mstatus <= w_exc_del_mstatus;
-	       end
-	     else
-	       begin
-		  r_mcause <= {irq, 58'd0, cause};
-		  r_mtval <= tval;
-		  r_mepc <= epc;
-		  r_mstatus <= w_exc_mstatus;
-	       end
-	  end
-	else if(t_wr_csr_en)
-	  begin
-	     case(int_uop.imm[5:0])
-	       SSTATUS:
-		 begin
-		    r_mstatus <= (t_wr_csr & 64'hde133) | (r_mstatus & (~(64'hde133)));
-		 end
-	       SIE:
-		 r_mie <= (r_mie & ~(r_mideleg)) | (t_wr_csr & r_mideleg);	       
-	       STVEC:
-		 r_stvec <= t_wr_csr;
-	       SSCRATCH:
-		 begin
-		    r_sscratch <= t_wr_csr;
-		 end
-	       SEPC:
-		 r_sepc <= t_wr_csr;
-	       SCOUNTEREN:
-		 r_scounteren <= t_wr_csr;
-	       SCAUSE:
-		 r_scause <= t_wr_csr;
-	       STVAL:
-		 r_stval <= t_wr_csr;
-	       SIP:
-		 r_mip <= (r_mip & ~(r_mideleg)) | (t_wr_csr & r_mideleg);
-	       SATP:
-		 begin
-		    if((t_wr_csr[63:60] == 4'h8) && (t_wr_csr[59:44] == 'd0))
-		      begin
-			 r_satp_armed <= 1'b1;
-			 r_satp <= t_wr_csr;
-		      end
-		    else if(t_wr_csr[63:60] == 4'h0)
-		      begin
-			 r_satp_armed <= 1'b0;			 
-			 r_satp <= t_wr_csr;
-		      end
-		 end
-	       MSTATUS:
-		 begin
-		    if(int_uop.op == MRET)
-		      begin
-			 //mpp : bits 12:11
-			 //mpie : bit 7
-			 r_mstatus <= w_mret_mstatus;
-		      end
-		    else if(int_uop.op == SRET)
-		      begin
-			 r_mstatus <= w_sret_mstatus;
-		      end
-		    else
-		      begin
-			 r_mstatus <= (t_wr_csr & 64'he79bb) | (r_mstatus & 64'hfffffffffff18644);
-		      end
-		 end
-	       MCOUNTEREN:
-		 r_mcounteren <= t_wr_csr;
-	       MISA:
-		 r_misa <= t_wr_csr;
-	       MTVEC:
-		 r_mtvec <= t_wr_csr;
-	       MIE:
-		 begin
-		    r_mie <= t_wr_csr;
-		 end
-	       MIP:
-		 r_mip <= t_wr_csr;
-	       MCAUSE:
-		 r_mcause <= t_wr_csr;
-	       MEDELEG:
-		 r_medeleg <= t_wr_csr;
-	       MIDELEG:
-		 r_mideleg <= t_wr_csr;
-	       MSCRATCH:
-		 r_mscratch <= t_wr_csr;
-	       MEPC:
-		 r_mepc <= t_wr_csr;
-	       PMPADDR0:
-		 r_pmpaddr0 <= t_wr_csr;
-	       PMPADDR1:
-		 r_pmpaddr1 <= t_wr_csr;
-	       PMPADDR2:
-		 r_pmpaddr2 <= t_wr_csr;
-	       PMPADDR3:
-		 r_pmpaddr3 <= t_wr_csr;
-	       PMPCFG0:
-		 r_pmpcfg0 <= t_wr_csr;
-	       RDBRANCH_CSR:
-		 begin
-		    //csr_putchar(t_wr_csr[7:0]);
-		 end
-`ifdef VERILATOR
-	       RDFAULTEDBRANCH_CSR:
-		 begin
-		    term_sim();
-		 end
-`endif	       	       
-	       default:
-		 begin
-`ifdef VERILATOR		 		    
-		    $display("write csr implement %d for pc %x opcode %d", 
-			     int_uop.imm[5:0], r_int_pc, int_uop.op);
-		    $stop();
-`endif		    
-		 end
-
-	     endcase // case (int_uop.imm[4:0])
-	  end // if (t_wr_csr_en)
-	else if(mtimecmp_val)
-	  begin
-	     /* $display("mtimecmp write at cycle %d", r_cycle); */
-	     r_mip <= {r_mip[63:8], 1'b0, r_mip[6:0]};
-	  end
-	else if(w_mtip)
-	  begin
-	     // if(r_mip[7] == 1'b0)
-	     //   begin
-	     // 	  $display("setting timer irq pending at cycle %d", r_cycle);
-	     //   end
-	     r_mip <= {r_mip[63:8], 1'b1, r_mip[6:0]};
-	  end
-	 // else if(1'b1)
-	 // begin
-	 //    r_mip <= 64'd128;
-	 // end
-     end // always_ff@ (posedge clk)
-
-   
-
+     end // always_ff
 
    /* the LSU reads store data itself (see the LSU block) */
    always_comb
@@ -4555,7 +3799,7 @@ module exec(clk,
      end
    //cases were address wraps the cacheline
 
-   /* ---------------- LSU (r9999 exec.sv, PALCODE.md 2e) ----------------
+   /* ---------------- LSU (PALCODE.md 2e) ----------------
     * entry classes, by op at allocation :
     *   simple load (r_mem_sched_ld) : held from issue until its data returns;
     *     a block parks it (code in r_mem_sched_blk) until its wake condition.
@@ -4719,7 +3963,7 @@ module exec(clk,
 		       (t_mem_uq.iprw_seq == r_iprw_commit_seq);
      end
 
-   /* restart color (rv64core's r_restart_counter, 1 bit) */
+   /* restart color (1 bit) */
    always_ff@(posedge clk)
      begin
 	r_restart_color <= reset ? 1'b0 : (restart_complete ? !r_restart_color : r_restart_color);
@@ -5108,7 +4352,7 @@ module exec(clk,
      end
 `endif
    
-   /* AGU stage -> the r9999 mem_req_t.  misaligned accesses are flagged here
+   /* AGU stage -> mem_req_t.  misaligned accesses are flagged here
     * (bad_addr) and the l1d answers them as faults; hw_ld / hw_st arrive
     * already aligned (imm[15]).  cacheability is the l1d's call (PA<43>), so
     * the hint is always 1.  ldx_l / stx_c are atomic : the l1d admits them

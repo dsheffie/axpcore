@@ -3,7 +3,7 @@
  *
  * the harness is the DMA device (dma_eng_t in top.cc) : per line it sends a
  * WBINV snoop (PRE), reads or writes DRAM directly, and after a write sends
- * a second WBINV (POST), as henry's dma_snoop_shim does.  this program
+ * a second WBINV (POST).  this program
  * programs it through the test device at VA 0x70000000 + 0x200 (ADDR,
  * NLINES, SEED, DOIT) and polls STATUS.  the checker has no device : its
  * status reads replay the RTL's, and a finished write lands in its memory at

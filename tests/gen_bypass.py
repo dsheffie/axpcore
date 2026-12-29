@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Directed bypass test for alpha : every producer feeding every consumer
-operand, at every small distance.  After rv64core's bypass/gen_bypass.py.
+operand, at every small distance.
 Writes one assembly file to stdout.
 
 Each case gets a fresh value V, different on every iteration so a stale

@@ -3,59 +3,6 @@
 
 `include "machine.vh"
 
-typedef enum logic [5:0]
-{
- SSTATUS, //0
- SIE, //1
- STVEC, //2
- SSCRATCH, //3
- SEPC, //4
- SCAUSE, //5
- SCOUNTEREN, //6
- STVAL, //7
- SIP, //8
- SATP, //9
- MSTATUS, //10
- MIE, //11 
- MCAUSE, //12
- MCOUNTEREN, //13
- MISA, //14
- MEDELEG, //15
- MIDELEG, //16
- MTVEC, //17
- MEPC, //18
- MIP, //19
- MSCRATCH, //20
- PMPADDR0, //21
- PMPADDR1, //22
- PMPADDR2, //23
- PMPADDR3, //24
- PMPCFG0, //25
- RDCYCLE_CSR, //26
- RDTIME_CSR, //27
- RDINSTRET_CSR, //28
- RDBRANCH_CSR, //29
- RDFAULTEDBRANCH_CSR, //30
- RDFAULTEDIBRANCH_CSR, //30
- RDL1DTLBHIT_CSR,     //31
- RDL1DTLBACCESS_CSR,  //32
- RDL1ITLBHIT_CSR,     //33
- RDL1ITLBACCESS_CSR,  //34
- RDL1DHIT_CSR,
- RDL1DACCESS_CSR,
- RDL1IHIT_CSR,
- RDL1IACCESS_CSR,
- RDL2HIT_CSR,
- RDL2ACCESS_CSR,
- NU_RDBRANCH_CSR,
- MVENDORID,
- MARCHID,
- MIMPLID,
- MHARTID, 
- BADCSR
-} csr_t;
-
-
 typedef enum logic [7:0] 
   {
    SRL, //0
@@ -68,17 +15,6 @@ typedef enum logic [7:0]
    SCD, //10
    MONITOR, //13
    RDCYCLE, //14
-   ECALL,
-   EBREAK,
-   MRET,
-   SRET,
-   CSRRW,
-   CSRRS,
-   CSRRC,
-   CSRRWI,
-   CSRRSI,
-   CSRRCI,   
-   SFENCEVMA,
    MUL,
    MULHU,
    ADDU,
@@ -98,7 +34,6 @@ typedef enum logic [7:0]
    JR,
    RET,
    JALR,
-   BREAK,
    ADDI,
    NOP,
    AND,
@@ -127,7 +62,7 @@ typedef enum logic [7:0]
    /* alpha ops.  reg-or-lit8 second operand : the lit form clears
     * srcB_valid and carries the literal in rvimm, exec muxes
     * opB = srcB_valid ? srcB : rvimm.  where an alpha op is
-    * semantically identical to an rv64 op above (addq=ADDU, bic=ANDN,
+    * semantically identical to an op above (addq=ADDU, bic=ANDN,
     * s4addq=SH2ADD, mulq=MUL, ...) decode_alpha reuses that enum. */
    S4ADDL, //sext32((a<<2)+b)
    S8ADDL,

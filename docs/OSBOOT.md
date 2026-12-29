@@ -8,9 +8,6 @@ is the scoping vehicle (see PALCODE.md for the privileged-model plan).
 
 Built in `../alpha-boot/` (NOT in this repo) : linux-v5.10,
 `CONFIG_ALPHA_GENERIC`, `-mcpu=ev6` (needs our FPU/FIX), cross-gcc-10.
-A clean `git worktree` off the RISC-V tree; had to neutralize the
-RISC-V debug hooks (`csr_read(CSR_INSTRET)` in init/main.c, the
-CSR-0xc03 console in printk.c) that live in arch-generic files.
 Config for a headless boot : `BLK_DEV_INITRD=y`, disable floppy / IDE /
 i8042 (the i8042 PS/2 probe HANGS on qemu-clipper).  Boots on
 `qemu-system-alpha -M clipper -cpu ev6 -kernel vmlinux -initrd ...`

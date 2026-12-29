@@ -19,7 +19,7 @@ module predecode(pc, insn, pd);
 
    /* alpha : class comes straight from the opcode and the jmp hint
     * field - no abi inference needed.  the pd taxonomy maps 1:1
-    * (see PORT.md). */
+    *. */
    always_comb
      begin
 	pd = 'd0;

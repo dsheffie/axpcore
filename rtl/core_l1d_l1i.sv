@@ -27,15 +27,8 @@ module
 		   mmu_state,
 		   rob_ptr,
 		   memq_empty,
-		   putchar_fifo_out,
-		   putchar_fifo_empty,
-		   putchar_fifo_pop,
-		   putchar_fifo_wptr,
-		   putchar_fifo_rptr,
 		   took_exc,
 		   took_exc_cause,
-		   paging_active,
-		   page_table_root,
 		   extern_irq,
 		   alpha_eir,
 		   reset_pal_en,
@@ -102,7 +95,6 @@ module
 		   inflight,
 		   epc,
 		   restart_ack,
-		   priv,
 		   pending_irq);
 
    localparam L1D_CL_LEN = 1 << `LG_L1D_CL_LEN;
@@ -119,16 +111,9 @@ module
    output logic [`LG_ROB_ENTRIES-1:0] rob_ptr;
    
    output logic       memq_empty;
-   output logic [7:0] putchar_fifo_out;
-   output logic       putchar_fifo_empty;
-   input logic 	      putchar_fifo_pop;
-   output logic [3:0] putchar_fifo_wptr;
-   output logic [3:0] putchar_fifo_rptr;
       
    output logic	took_exc;
    output logic [4:0] took_exc_cause;
-   output logic	paging_active;
-   output logic	[63:0] page_table_root;
    
    input logic extern_irq;
    /* the board's irq_h<5:0> (ES40 : es40_board_t in top.cc) -> ISUM EI<38:33> */
@@ -185,7 +170,7 @@ module
    input logic [(1 << (`LG_L2_CL_LEN+3)) - 1:0]	 mem_rsp_load_data;
 
    /* DMA coherence: the L2's snoop port (l2.sv; INCLUSIVE_L2_PROTOCOL.md D1-D5).  A DMA
-    * master (henry's dma_snoop_shim) holds snoop_req_valid until snoop_req_ack, one snoop
+    * master holds snoop_req_valid until snoop_req_ack, one snoop
     * at a time, then waits for snoop_done.  WBINV probes the L1D at pidx, writes back the
     * dirty copy and invalidates; 0 discards.  The L1I is not snooped (IMB). */
    input logic 					 snoop_req_valid;
@@ -221,7 +206,6 @@ module
    output logic [`LG_ROB_ENTRIES:0] 	  inflight;
    output logic [`M_WIDTH-1:0] 		  epc;
    output logic				  restart_ack;
-   output logic [1:0]			  priv;
    output logic				  pending_irq;
    
    
@@ -273,7 +257,7 @@ module
    logic 				  core_mem_req_valid;
    logic 				  core_mem_req_ack;
    logic 				  core_mem_rsp_valid;
-   /* r9999 l1d <-> core (exec LSU) */
+   /* l1d <-> core (exec LSU) */
    wire 				  w_core_mem_blk_valid, w_core_mem_wake_valid;
    wire 				  w_core_mem_st_done_valid;
    wire [`LG_MEM_SCHED_ENTRIES-1:0] 	  w_core_mem_st_done_idx;
@@ -284,15 +268,13 @@ module
    wire 				  w_clr_link_reg;
    
 
-   wire [63:0]				  w_mtimecmp;
-   wire					  w_mtimecmp_val;
    
    
-   /* r9999's flush sequencer : flush_req_l1i/l1d and l1i/l1d_flush_complete
+   /* flush sequencer : flush_req_l1i/l1d and l1i/l1d_flush_complete
     * are SINGLE-CYCLE pulses, latched here so none is lost whatever state the
     * sequencer is in.  an L1I-only flush (GOT_L1D) is done once the L1I is
     * invalidated - the L1I is read-only and the L2 is its refill source, so no
-    * L2 flush is chained (r9999 core_l1d_l1i.sv) */
+    * L2 flush is chained */
    typedef enum logic [2:0] {
 			     FLUSH_IDLE = 'd0,
 			     WAIT_FOR_L1D_L1I = 'd1,
@@ -446,10 +428,7 @@ module
    wire w_l1_mem_req_ack;
    
    wire [127:0] w_l1_mem_load_data;
-   wire		w_mode64, w_paging_active;
-   wire [1:0]	w_priv;
-   wire [63:0]	w_page_table_root;
-   assign priv = w_priv;
+   wire		w_mode64;
    
    wire				    w_mmu_req_valid;
    wire				    w_mmu_req_store;
@@ -481,10 +460,7 @@ module
    logic	drain_ds_complete;
    logic [(1<<`LG_ROB_ENTRIES)-1:0] dead_rob_mask;
    
-   assign page_table_root = w_page_table_root;
-   assign paging_active = w_paging_active;
    
-   wire		w_clear_tlb;
    ev6_itb_ctl_t w_itb_ctl;   /* core (exec) -> l1i ev6_ixlate */
    ev6_dtb_ctl_t w_dtb_ctl;   /* core (exec) -> l1d ev6_dxlate */
 
@@ -500,22 +476,6 @@ module
    assign l1d_tlb_hits = w_l1d_tlb_hits;   
    
    
-   counters_t t_counters;
-   always_comb
-     begin
-	t_counters.itlb_hits = w_l1i_tlb_hits;
-	t_counters.itlb_accesses = w_l1i_tlb_accesses;
-	t_counters.dtlb_hits = w_l1d_tlb_hits;
-	t_counters.dtlb_accesses = w_l1d_tlb_accesses;
-	t_counters.l1d_hits = l1d_cache_hits;
-	t_counters.l1d_accesses = l1d_cache_accesses;
-	t_counters.l1i_hits = l1i_cache_hits;
-	t_counters.l1i_accesses = l1i_cache_accesses;
-	t_counters.l2_hits = l2_cache_hits;
-	t_counters.l2_accesses = l2_cache_accesses;
-     end
-
-
    typedef struct packed {
       logic [`IO_PA_WIDTH-1:0] addr;
       logic [`LG_L2_REQ_TAGS-1:0] tag;
@@ -620,9 +580,9 @@ module
    wire w_l2_empty;
    
       
-   /* ---- r9999 memory system (PALCODE.md 2e) : L1D / L1I -> L2 arbiter ----
+   /* ---- memory system (PALCODE.md 2e) : L1D / L1I -> L2 arbiter ----
     * IDLE / GNT_L1D / GNT_L1I round robin; requests latched sticky; the L1D
-    * passes straight through in the grant cycle (r9999 core_l1d_l1i.sv) */
+    * passes straight through in the grant cycle */
    typedef enum logic [1:0] {
       ARB_IDLE = 'd0,
       GNT_L1D = 'd1,
@@ -744,7 +704,7 @@ module
 	  end
      end // always_ff@ (posedge clk)
 
-   /* L2 memory side : r9999's L2 holds ONE request (valid until its answer);
+   /* L2 memory side : the L2 holds ONE request (valid until its answer);
     * the harness port below is a tagged FIFO.  push each held request once,
     * hand the answer back, and ignore the valid for a cycle after the answer
     * while the L2 drops it */
@@ -830,7 +790,7 @@ module
 
 
    
-   /* r9999 L1D (PALCODE.md 2e) : store buffer at the exec LSU's slots, block /
+   /* L1D (PALCODE.md 2e) : store buffer at the exec LSU's slots, block /
     * wake / st_done back to the LSU, back-invalidate probes from the L2 */
    l1d dcache (
 	       .clk(clk),
@@ -886,7 +846,7 @@ module
    assign w_l1d_tlb_hits = 64'd0;
    assign w_l1d_tlb_accesses = 64'd0;
 `ifdef VERILATOR
-   /* PRESCHK (r9999 core_l1d_l1i.sv, sim only) : every 16K cycles walk the L1D
+   /* PRESCHK (sim only) : every 16K cycles walk the L1D
     * and look each valid line's PA up in the L2.
     *   not in the L2         -> an inclusion violation (unless the L1D has its own
     *                            fill outstanding to that set : a benign transient)
@@ -1033,9 +993,8 @@ module
 	    
       
    
-   /* no page walker : the 21264 TBs are refilled by PALcode (ev6_ixlate
-    * on the I side; nu_l1d never pages - paging_active is always 0).
-    * the old mmu.sv outputs are constant */
+   /* no page walker : the 21264 TBs are refilled by PALcode.  the
+    * page-walk signals are constant */
    assign w_mmu_req_valid = 1'b0;
    assign w_mmu_req_store = 1'b0;
    assign w_mmu_req_addr = 'd0;
@@ -1058,10 +1017,6 @@ module
 	      .reset(reset),
 	      .l1i_state(l1i_state),
 	      .mode64(w_mode64),
-	      .priv(w_priv),
-	      .page_table_root(w_page_table_root),
-	      .paging_active(w_paging_active),
-	      .clear_tlb(w_clear_tlb),
 	      .itb_ctl(w_itb_ctl),
 
 	      .page_walk_req_va(w_l1i_page_walk_req_va),
@@ -1127,22 +1082,13 @@ module
    core cpu (
 	     .clk(clk),
 	     .reset(reset),
-	     .putchar_fifo_out(putchar_fifo_out),
-	     .putchar_fifo_empty(putchar_fifo_empty),
-	     .putchar_fifo_pop(putchar_fifo_pop),
-	     .putchar_fifo_wptr(putchar_fifo_wptr),
-	     .putchar_fifo_rptr(putchar_fifo_rptr),
 	     .restart_complete(w_restart_complete),
 	     .syscall_emu(syscall_emu),
 	     .core_state(core_state),
 	     .took_exc(took_exc),
 	     .took_exc_cause(took_exc_cause),
-	     .priv(w_priv),
-	     .clear_tlb(w_clear_tlb),
 	     .itb_ctl(w_itb_ctl),
 	     .dtb_ctl(w_dtb_ctl),
-	     .paging_active(w_paging_active),
-	     .page_table_root(w_page_table_root),
 	     .pmu_sel(pmu_sel[3:0]),
 	     .pmu_value(w_core_pmu_value),
 	     .mode64(w_mode64),
@@ -1222,8 +1168,6 @@ module
 	     .retired_rob_ptr(retired_rob_ptr),
 	     .retired_rob_ptr_two(retired_rob_ptr_two),
 	     .monitor_ack(monitor_ack),
-	     .mtimecmp(w_mtimecmp),
-	     .mtimecmp_val(w_mtimecmp_val),
 	     .alpha_eir(alpha_eir),
 	     .reset_pal_en(reset_pal_en),
 	     .reset_palmode(reset_palmode),
@@ -1239,7 +1183,6 @@ module
 	     .core_mark_dirty_valid(w_core_mark_dirty_valid),
 	     .core_mark_dirty_addr(w_core_mark_dirty_addr),
 	     .core_mark_dirty_rsp_valid(w_core_mark_dirty_rsp_valid),
-	     .counters(t_counters),
 	     .pending_irq(pending_irq)
 	     );
    
@@ -1256,14 +1199,7 @@ module core_l1d_l1i(clk,
 		    l1d_state,
 		    l2_state,		    
 		    memq_empty,
-		    putchar_fifo_out,
-		    putchar_fifo_empty,
-		    putchar_fifo_pop,
-		    putchar_fifo_wptr,
-		    putchar_fifo_rptr,
 		    took_exc,
-		    paging_active,
-		    page_table_root,
 		    extern_irq,
 		    in_flush_mode,
 		    resume,
@@ -1312,8 +1248,7 @@ module core_l1d_l1i(clk,
 		    got_monitor,
 		    inflight,
 		    epc,
-		    restart_ack,
-		    priv);
+		    restart_ack);
 
    localparam L1D_CL_LEN = 1 << `LG_L1D_CL_LEN;
    localparam L1D_CL_LEN_BITS = 1 << (`LG_L1D_CL_LEN + 3);
@@ -1326,15 +1261,8 @@ module core_l1d_l1i(clk,
    output logic [3:0] l1d_state;
    output logic [4:0] l2_state;
    output logic       memq_empty;
-   output logic [7:0] putchar_fifo_out;
-   output logic       putchar_fifo_empty;
-   input logic 	      putchar_fifo_pop;
-   input logic [3:0]  putchar_fifo_wptr;
-   input logic [3:0]  putchar_fifo_rptr;
    
    output logic	took_exc;
-   output logic	paging_active;
-   output logic	[63:0] page_table_root;
    input logic extern_irq;
    input logic resume;
    input logic [31:0] resume_pc;
@@ -1391,7 +1319,6 @@ module core_l1d_l1i(clk,
    output logic [`LG_ROB_ENTRIES:0]		 inflight;
    output logic [31:0]				 epc;
    output logic 				 restart_ack;
-   output logic [1:0]				 priv;
    
    wire [63:0]					 w_resume_pc64 = {32'd0, resume_pc};
    
@@ -1425,14 +1352,7 @@ module core_l1d_l1i(clk,
 		     .l1d_state(l1d_state),
 		     .l2_state(l2_state),
 		     .memq_empty(memq_empty),
-		     .putchar_fifo_out(putchar_fifo_out),
-		     .putchar_fifo_empty(putchar_fifo_empty),
-		     .putchar_fifo_pop(putchar_fifo_pop),
-		     .putchar_fifo_wptr(putchar_fifo_wptr),
-		     .putchar_fifo_rptr(putchar_fifo_rptr),
 		     .took_exc(took_exc),
-		     .paging_active(paging_active),
-		     .page_table_root(page_table_root),
                      .extern_irq(extern_irq),
                      .alpha_eir(6'd0),
                      .reset_pal_en(1'b0),
@@ -1497,7 +1417,6 @@ module core_l1d_l1i(clk,
                      .inflight(inflight),
                      .epc(w_epc64),
 		     .restart_ack(restart_ack),
-		     .priv(priv),
 		     .pending_irq()
 		     );
 

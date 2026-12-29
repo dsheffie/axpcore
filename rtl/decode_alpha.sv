@@ -3,7 +3,7 @@
 `include "uop.vh"
 
 /* alpha (EV4 integer subset + BWX, plus CIX bit counts) decoder.
- * drop-in replacement for decode_riscv : same port shape, one uop out.
+ * one instruction in, one uop out.
  *
  * conventions :
  *  - reg-or-lit8 operand B : the literal form clears srcB_valid and
@@ -15,9 +15,9 @@
  *    rename path and return the never-written phys reg 31 (zero).
  *  - branches test one register against zero : srcB_valid = 0.
  *    branch targets are precomputed absolute (pc + 4 + disp*4) and
- *    ride in rvimm, matching the rv64 decoder's convention.
+ *    ride in rvimm.
  *  - register-form CMOVxx emits the CMOV_LO marker (cracked into two
- *    uops at dispatch, exactly the rv64 proof-point machinery);
+ *    uops at dispatch);
  *    literal-form emits single-uop CMOV_LIT with srcB = old rc.
  *    condition code lives in imm[2:0] :
  *    0=eq 1=ne 2=lt 3=ge 4=le 5=gt 6=lbs 7=lbc */
@@ -76,7 +76,7 @@ module decode_alpha(
 
    /* 6'h01 is an unallocated alpha opcode - park faulted/irq slots
     * there so the case falls through with the default op (CALL_PAL is
-    * opcode 0, so forcing 0 like the rv64 decoder would misdecode) */
+    * opcode 0, so forcing 0 would misdecode) */
    wire [5:0]	opc = (page_fault|irq|bad_page_permissions) ? 6'h01 : insn[31:26];
 
    localparam ZP = (`LG_PRF_ENTRIES-5);
@@ -220,7 +220,7 @@ module decode_alpha(
 		 begin
 		    /* 0xb0 is our htif escape : magic-mem args via
 		     * tohost, results written back to memory by the
-		     * harness - same flow as the rv64 MONITOR.  0x83
+		     * harness.  0x83
 		     * (callsys) also maps here for now. */
 		    uop.op = MONITOR;
 		    uop.serializing_op = 1'b1;
@@ -250,7 +250,7 @@ module decode_alpha(
 		    uop.dst = ra;
 		    uop.dst_valid = !w_ra_is_z;
 		    uop.imm = {8'd0, insn[15:8]};
-		    /* r9999 oldest_first (8e7080f) : read at the ROB head, no
+		    /* oldest_first : read at the ROB head, no
 		     * drain before or restart after.  The IPRs the hardware
 		     * writes (VA, MM_STAT, EXC_ADDR, EXC_SUM) change only at a
 		     * trap, which clears the ROB; every hw_mtpr is serializing
@@ -1108,7 +1108,7 @@ module decode_alpha(
 			    * ROB to empty and nothing younger issues before it retires
 			    * (a cached load can no longer pass an older uncached
 			    * device-status load), and core waits for the l1d to go quiet
-			    * so retired stores are done too : rv64core's drain-before-
+			    * so retired stores are done too : a drain-before-
 			    * serialize barrier.  wmb stays a nop : stores already drain
 			    * in order. */
 		   begin

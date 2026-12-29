@@ -13,10 +13,6 @@ import "DPI-C" function void record_fetch(int push1, int push2, int push3, int p
 module l1i_2way(clk,
 	   reset,
 	   l1i_state,
-	   priv,
-	   page_table_root,	   	   
-	   paging_active,
-	   clear_tlb,
 	   itb_ctl,
 	   mode64,
 	   page_walk_req_va,
@@ -69,11 +65,7 @@ module l1i_2way(clk,
    input logic clk;
    input logic reset;
    output logic [3:0] l1i_state;
-   input logic paging_active;
-   input logic	       clear_tlb;
    input ev6_itb_ctl_t itb_ctl;   /* 21264 I-stream translation (ev6_ixlate) */
-   input logic [1:0]   priv;
-   input logic [63:0]  page_table_root;      
    input logic mode64;
    
    output      logic [63:0] page_walk_req_va;
@@ -131,7 +123,7 @@ module l1i_2way(clk,
    localparam WORDS_PER_CL = 1<<LG_WORDS_PER_CL;
    localparam IDX_START = `LG_L1D_CL_LEN;
    localparam IDX_STOP  = `LG_L1D_CL_LEN + `LG_L1I_NUM_SETS;
-   /* VIPT alias handling (r9999 l1i.sv): a way can be bigger than a page (32KB
+   /* VIPT alias handling: a way can be bigger than a page (32KB
     * ways, 8KB Alpha pages), so the index bits above the page offset are VA bits
     * that translation changes.  The tag starts at LG_PG_SZ, so it carries those
     * alias bits and an aliased lookup MISSES; the refill is written at the miss's
@@ -197,7 +189,7 @@ module l1i_2way(clk,
    logic [`LG_BTB_SZ-1:0] 		  r_btb_idx;
    logic [`LG_BTB_SZ-1:0] 		  r_bpu_btb_idx[N_BPU_TBL-1:0];
 `ifdef ENABLE_ITTAGE
-   /* r9999 mini-ITTAGE.  Entry: [ITT_W-1] valid, [ITT_W-2 -: ITT_TAG_W] tag,
+   /* mini-ITTAGE.  Entry: [ITT_W-1] valid, [ITT_W-2 -: ITT_TAG_W] tag,
     * [M_WIDTH+1:M_WIDTH] conf, [M_WIDTH-1:0] target */
    localparam ITT_W = 1 + `ITT_TAG_W + 2 + `M_WIDTH;
    logic [`LG_ITT_SZ-1:0] 		  t_itt_n_idx, r_itt_idx;
@@ -217,7 +209,7 @@ module l1i_2way(clk,
    /* direction bits after the TAGE override, in r_pht_out_vec's layout (bit 2k+1 = slot k) */
    wire  [7:0] 				  w_pht_pred_vec;
 `ifdef ENABLE_TAGE
-   /* r9999 mini-TAGE (l1i.sv 9a7e9df/3d0a7ab).  Tagged entry: [16] valid, [15:7] tag,
+   /* mini-TAGE.  Tagged entry: [16] valid, [15:7] tag,
     * [6:5] slot, [4:2] 3b ctr, [1:0] useful */
    localparam T1_W = 1 + `TAGE_TAG_W + 2 + 3 + 2;
    logic [`LG_TAGE_SZ-1:0] 		  t_t1_n_idx, r_t1_idx, t_t2_n_idx, r_t2_idx;
@@ -621,18 +613,6 @@ endfunction
    wire [127:0]	w_array = w_hit0 ? w_array_out0 : w_array_out1;
    wire [(`N_PD_BITS*WORDS_PER_CL)-1:0] w_jump = w_hit0 ? w_jump_out0 : w_jump_out1;
 
-`ifdef VERILATOR
-   always_ff@(negedge clk)
-     begin
-    	if(w_tlb_hit & r_req && paging_active)
-	  begin
-	     if(w_tlb_pc[15:IDX_STOP] != r_cache_pc[15:IDX_STOP])
-	       begin
-		  $display("mismatch in i cache va / pa %x, %x", w_tlb_pc[15:IDX_STOP], r_cache_pc[15:IDX_STOP]);
-	       end
-	  end
-     end
-`endif
    
    logic			r_reload, n_reload;
    logic [63:0]			t_br_disp, t_j_disp;
@@ -857,8 +837,8 @@ endfunction
 		 begin
 		    if(!fq_full)
 		      begin
-			 //$display("taking page fault for pc %x at cycle %d, paging_active %b", 
-			 //r_cache_pc, r_cycle, paging_active);
+			 //$display("taking page fault for pc %x at cycle %d", 
+			 //r_cache_pc, r_cycle);
 			 n_page_fault = 1'b0;
 			 t_push_insn = 1'b1;
 		      end
@@ -1173,14 +1153,6 @@ endfunction
 
    wire		w_bad_page_permissions = w_itb_iacv;   /* IACV (ev6_ixlate) */
    
-   // always_ff@(negedge clk)
-   //   begin
-   // 	if(w_bad_user_page & paging_active)
-   // 	  begin
-   // 	     $display("bad page permissions, priv = %d, w_tlb_user = %b", priv, w_tlb_user);
-   // 	  end
-   //   end
-   
    always_comb
      begin
 	t_insn.insn_bytes = t_insn_data;
@@ -1326,7 +1298,7 @@ endfunction
    assign w_btb_n_idx = r_spec_gbl_hist[`LG_BTB_SZ-1:0] ^ n_cache_pc[`LG_BTB_SZ+3:4];
 
 `ifdef ENABLE_ITTAGE
-   /* mini-ITTAGE lookup + retire update (r9999 l1i.sv) */
+   /* mini-ITTAGE lookup + retire update */
    always_comb
      begin
 	t_itt_n_idx = n_cache_pc[`LG_ITT_SZ+1:2] ^ r_spec_gbl_hist[7:0] ^ r_spec_gbl_hist[15:8];
@@ -1416,7 +1388,7 @@ endfunction
    always_comb
      begin
 	/* index/tag from the same pc + history the PHT read uses, so the registered
-	 * reads line up with r_cache_pc (r9999 folds: 10b index, 9b tag) */
+	 * reads line up with r_cache_pc (folds: 10b index, 9b tag) */
 	t_t1_n_idx = n_cache_pc[`LG_TAGE_SZ+3:4] ^ r_spec_gbl_hist[9:0] ^ {4'd0, r_spec_gbl_hist[15:10]};
 	t_t1_n_tag = n_cache_pc[`LG_TAGE_SZ+`TAGE_TAG_W+3:`LG_TAGE_SZ+4] ^ r_spec_gbl_hist[15:7] ^
 		     {r_spec_gbl_hist[6:0], 2'd0};
@@ -1809,7 +1781,7 @@ endfunction
 	  begin
 	     /* n_arch, not r_arch: the retire of the mispredicted branch itself
 	      * (retired_call/ret, flopped in core) arrives the same cycle as
-	      * restart_valid, so r_arch_* is one push/pop stale here (r9999 e78b7b2) */
+	      * restart_valid, so r_arch_* is one push/pop stale here */
 	     n_spec_rs_tos = n_arch_rs_tos;
 	  end
 	else if(t_is_call & (!t_is_ret))
@@ -1918,8 +1890,8 @@ endfunction
     //   begin
     // 	if(n_restart_ack)
     // 	  begin
-    // 	     $display("restart pc %x, paging enabled %b, r_state = %d, n_state = %d", 
-    // 		      n_pc, paging_active, r_state, n_state);
+    // 	     $display("restart pc %x, r_state = %d, n_state = %d", 
+    // 		      n_pc, r_state, n_state);
     // 	  end
     //   end
    

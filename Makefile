@@ -1,6 +1,6 @@
 UNAME_S = $(shell uname -s)
 
-OBJ = top.o verilated.o verilated_fst_c.o loadelf.o interpret.o alpha_interp.o disassemble.o helper.o saveState.o syscall.o temu_code.o
+OBJ = top.o verilated.o verilated_fst_c.o loadelf.o alpha_interp.o disassemble.o helper.o syscall.o
 
 # rtl/ : the core RTL ; sim/ : the C++ simulators (Verilator harness, ISS)
 VPATH = sim

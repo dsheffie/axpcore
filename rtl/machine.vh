@@ -27,21 +27,21 @@
 `define LG_INT_SCHED0_ENTRIES 3
 `define LG_INT_SCHED1_ENTRIES 2
 `define LG_MEM_SCHED_ENTRIES 3
-/* L1D request skid (r9999 ENABLE_L1D_SKID, dd0f734): exec's request FIFO is
+/* L1D request skid (ENABLE_L1D_SKID): exec's request FIFO is
  * bypassed when empty and the L1D can accept -- the AGU'd request goes to the
  * L1D the same cycle (-1 cycle load-to-use); it enqueues as before when the L1D
  * is busy.  Comment out for the plain enqueue-then-dequeue path. */
 `define ENABLE_L1D_SKID 1
 
 
-//direction predictor: gshare, or (ENABLE_TAGE) r9999's mini-TAGE -- the PHT becomes a
+//direction predictor: gshare, or (ENABLE_TAGE) a mini-TAGE -- the PHT becomes a
 //PC-indexed bimodal under two tagged tables (T1: 16b history, T2: 48b) of
 //2^LG_TAGE_SZ entries; their folds in l1i_2way.sv are written for 10b index, 9b tag.
 `define ENABLE_TAGE
 `define LG_PHT_SZ 14
 `define LG_BPU_TBL_SZ 7
 
-/* mini-ITTAGE (r9999 6f7b6c8): one tagged indirect-target table over the BTB;
+/* mini-ITTAGE: one tagged indirect-target table over the BTB;
  * its folds use the newest 16 history bits */
 `define ENABLE_ITTAGE
 `define LG_ITT_SZ 8
@@ -84,7 +84,7 @@
 
 /* FP pipe (exec.sv).  both off for the Ultra96-v2, which is short of LUTs; on
  * for a big part (AWS), or VFLAGS="+define+FP_OOO_SCHED +define+FP_BYPASS".
- *   FP_OOO_SCHED : out-of-order FP scheduler; off = r9999's in-order queue
+ *   FP_OOO_SCHED : out-of-order FP scheduler; off = an in-order queue
  *   FP_BYPASS    : forward FP results and FP loads to FP operands; off = a
  *                  dependent op waits for the register file write */
 //`define FP_OOO_SCHED 1
@@ -129,7 +129,7 @@
 //size 14 -> 2-way assoc * 16 byte lines * 2^14 -> 2^5 * 2^14 -> 2^19 (512k cache)
 `define LG_L2_NUM_SETS 14
 
-/* A/B 12-05: Kodiak's L2 shape, 2-way 512 KB, registered way select (PHT 2^14 as Kodiak to fit the BRAM) */
+/* L2 : 2-way 512 KB, registered way select (PHT 2^14 to fit the BRAM) */
 `define L2_WAYS 2
 `define L2_SEL_STAGE 1
 
@@ -155,8 +155,8 @@
 `define EV6_TB_ENTRIES 48
 
 /* micro-ITB (ev6_ixlate) : a small fully-associative cache of ITB entries
- * in front of the 48-way, so the 48-way CAM is off the fetch recurrence
- * (as r9999's itlb.sv micro-ITLB).  a miss costs fetch a one-cycle retry */
+ * in front of the 48-way, so the 48-way CAM is off the fetch recurrence.
+ * a miss costs fetch a one-cycle retry */
 `define EV6_UITB_ENTRIES 2
 
 `define LG_BTB_SZ 7
@@ -166,12 +166,11 @@
 
 `define MTIMECMP_ADDR (64'h40004000)
 
-/* the memory system is r9999's (PALCODE.md 2e) : l1d.sv (store buffer at the
+/* the memory system (PALCODE.md 2e) : l1d.sv (store buffer at the
  * exec LSU's slots, LSU block / wake / st_done) and l2.sv (inclusive,
  * colour-tracking, L1D back-invalidate probes) */
 
-/* the L1D -> core response is registered (rv64core and r9999 both do this:
- * the response feeds the PRF write port and the load-data forward, which must
+/* the L1D -> core response is registered (the response feeds the PRF write port and the load-data forward, which must
  * agree; a combinational path here is a timing hazard) */
 `define REG_L1D_RSP 1
 
@@ -199,13 +198,10 @@
  * Dcache line.  IMB / IC_FLUSH flush only the L1I (core.sv). */
 `define L2_IFILL_PROBE 1
 
-/* r9999's 6-bit memory op.  The numeric codes the L2 compares on are r9999's and
- * MUST NOT move: MEM_LW (4) = line fill / uncached load, MEM_SW (7) = writeback /
+/* 6-bit memory op.  The numeric codes the L2 compares on MUST NOT move: MEM_LW (4) = line fill / uncached load, MEM_SW (7) = writeback /
  * uncached store, MEM_INVL (24), MEM_WB (26), MEM_SNOOP_INVL (30), MEM_PGDROP (31).
- * MIPS-only codes are gone (LB/LH/LWU: Alpha has only zero-extending byte/word
- * loads; LWL/LWR/SWL/SWR/LDL/LDR/SDL/SDR: LDQ_U/STQ_U are aligned LD/SD; TLBP;
- * MOV; the CACHE-instruction and R10000 block ops); their codes stay unused.
- * MEM_LDS and MEM_PREFETCH keep the codes they had in the 5-bit axpcore enum. */
+ * The gaps are unused.  Byte/word loads only zero-extend, and LDQ_U/STQ_U are
+ * aligned LD/SD. */
 typedef enum logic [5:0] {
    MEM_LBU  = 6'd1,    /* ldbu */
    MEM_LDS  = 6'd2,    /* lds: 32-bit load, S memory format expanded to register format (fp_lds_map) */
@@ -227,8 +223,8 @@ typedef enum logic [5:0] {
    MEM_WB   = 6'd26,   /* writeback-through (flush_cl of a dirty line): L2 hit -> line to DRAM +
                         * invalidate; L2 miss -> the carried data straight to DRAM */
    MEM_SNOOP_INVL = 6'd30, /* DMA-coherence snoop (L2 internal: never from an L1) */
-   MEM_PGDROP = 6'd31  /* L2: drop the line WITHOUT writeback and ack.  The L1D no longer
-                        * issues it (r9999's XPG page walk is gone); the L2 keeps the handler */
+   MEM_PGDROP = 6'd31  /* L2: drop the line WITHOUT writeback and ack.  The L1D does not
+                        * issue it; the L2 keeps the handler */
 } mem_op_t;
 
 /* Alpha cacheability is one fixed PA bit: PA<43> set = I/O space = uncached.

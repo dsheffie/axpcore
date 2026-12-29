@@ -1,5 +1,4 @@
 #include "helper.hh"
-#include "interpret.hh"
 #include "disassemble.hh"
 
 #include <cassert>

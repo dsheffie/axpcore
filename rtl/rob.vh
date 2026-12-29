@@ -13,10 +13,6 @@ typedef enum logic [4:0] {
    FAULT_LOAD = 'd5,
    MISALIGNED_STORE = 'd6,
    FAULT_STORE = 'd7,
-   USER_ECALL = 'd8,
-   SUPERVISOR_ECALL = 'd9,
-   HYPERVISOR_ECALL = 'd10,
-   MACHINE_ECALL = 'd11,
    FETCH_PAGE_FAULT = 'd12,
    LOAD_PAGE_FAULT = 'd13,
 /* note - 14 is reserved */			  
@@ -109,7 +105,7 @@ typedef struct packed {
 `endif
 } insn_fetch_t;
 
-/* ---- the l1d.sv / l2.sv (r9999 memory system) interface types ---- */
+/* ---- the l1d.sv / l2.sv interface types ---- */
 
 /* LSU block codes: why a simple load could not complete on its port-2 pass.
  * It parks in its LSU entry until its wake condition, then re-issues.
@@ -173,7 +169,7 @@ typedef struct packed {
    /* plain store drain: write the store held at lsu_idx (PA/data from the l1d
     * store buffer); the store has retired, so rob_ptr is stale -- never use it */
    logic 		       commit;
-   /* restart color (rv64core restart_id, 1 bit): flips at every restart; a
+   /* restart color (1 bit): flips at every restart; a
     * request/response of the other color belongs to a flushed era and is dropped
     * (commits are never dead and are exempt) */
    logic 		       restart_id;
@@ -223,19 +219,6 @@ typedef struct packed {
    logic [63:0] paddr;
    logic [1:0]	pgsize;
 } page_walk_rsp_t;
-
-typedef struct packed {
-   logic [63:0]	itlb_hits;
-   logic [63:0]	itlb_accesses;
-   logic [63:0]	dtlb_hits;
-   logic [63:0]	dtlb_accesses;
-   logic [63:0]	l1d_hits;
-   logic [63:0]	l1d_accesses;
-   logic [63:0]	l1i_hits;
-   logic [63:0]	l1i_accesses;   
-   logic [63:0]	l2_hits;
-   logic [63:0]	l2_accesses;   
-} counters_t;
 
 
 

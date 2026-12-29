@@ -111,9 +111,8 @@ uint64_t ev6_load(alpha_state_t *s, uint64_t va, int bytes);
 extern uint64_t g_n_itb_miss, g_n_dtb_miss;
 void ev6_store(alpha_state_t *s, uint64_t va, uint64_t v, int bytes);
 
-/* user-mode alpha (EV4 integer subset + BWX) interpreter state.
- * mirrors the shape of the rv64 state_t so the co-sim harness port is
- * mechanical : pc + 32 gprs (r31 reads as zero) + flat memory image. */
+/* user-mode alpha (EV4 integer subset + BWX) interpreter state :
+ * pc + 32 gprs (r31 reads as zero) + flat memory image. */
 struct alpha_state_t {
   uint64_t pc;
   uint64_t last_pc;

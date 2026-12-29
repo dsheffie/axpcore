@@ -48,8 +48,7 @@ module rf6r3w(clk, reset,
     * and the multiplier, wr2 = pipe 1) owns a copy of the bank, and r_lvt
     * records which copy holds the latest value of each register.  One writer
     * per copy lets both map to LUTRAM; with two writers into one array the
-    * bank was flops + 6 x 64:1 read muxes per bit (~14K LUT, see the r9999
-    * PRF write-port cost note).  Reads stay registered, so read-during-write
+    * bank was flops + 6 x 64:1 read muxes per bit (~14K LUT).  Reads stay registered, so read-during-write
     * still returns the old value (array and r_lvt are both read pre-write). */
    (* ram_style = "distributed" *) logic [WIDTH-1:0] r_ram_alu_a[H_DEPTH-1:0];
    (* ram_style = "distributed" *) logic [WIDTH-1:0] r_ram_alu_b[H_DEPTH-1:0];

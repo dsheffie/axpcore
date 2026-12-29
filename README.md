@@ -1,45 +1,36 @@
-# rv64core
+# axpcore
 
-This is the RISCV that lives in my heart - a polished MIPS64. It may or may not be the RISCV that lives in RISCV documentation.
+An out-of-order Alpha 21264 (EV67) core in SystemVerilog, sized for an FPGA.  It implements the
+21264's PALmode, IPRs and software-filled TBs, so it runs the real SRM console and its PALcode; with
+the ES40 platform in electric-vlasic it boots Linux and Windows NT 4.0 on an Ultra96.
 
-It does not support compressed ISA. I am a recovering x86 archtitect. I have had enough variable length ISA for one lifetime.
+Fetch - up to 4 instructions per cycle from a 2-way I$, with TAGE and ITTAGE predictors, a BTB and a
+return stack.
 
-There is no FPU.  Getting FPUs correct is hard and I'm not going to punt and use someone else's design. 
+Rename - two-wide.  Bitvector free lists, a retirement RAT for restarts, separate integer and FP
+register files.
 
-That said, it boots Linux and runs "stuff".
+Execute - 2 integer pipes, 1 memory pipe and 1 FP pipe (IEEE formats; no VAX).  Matrix-style
+schedulers pick the oldest ready op.
 
-Relatively simple uarch - two-wide renamed, OOO microarchitecture. 1 mem FU, 2 int FU.  Each int FU backed by matrix-style scheduler.
+Memory - a store buffer, an L1D and an inclusive L2 that probes it, 48-entry ITB and DTB.
 
-Caches - direct mapped. Keep things simple and actually implementable on FPGA. Make'em really big because you can do that these days. Never spent time on any elaborate forwarding schemes because it killed cycle time on my FPGA. 
+Sizes are in `rtl/machine.vh`.  Every retired instruction can be checked against the Alpha ISS while
+the RTL simulates in Verilator.
 
-Fetch - upto 4 instructions per cycle from the I$. Branch targets decoded directly from the I$ and correctly predicted direct branches have no penality.  64 entry BTB for indirect branches. 16 entry RSB for indirects.  Sizes configurable in the "machine.vh" configuration header. Instructions pushed into queue for decode.
-
-Decode - straightforward implementation. uops placed in allocation queue.
-
-Allocate - Check for sufficient resources (ROB entry, physical registers, space in the appropriate FU queue). "Freelist" implemented with a bitvector and banked to support two allocations per cycle (M1 explainer implies Apple does something similar - clearly I'm a microarchitectural genius). Some instructions  are folded and immediately mark complete after allocation (e.g., direct jumps or nops), they do not take execution slots. 
-
-Schedule - Matrix-style schedulers pick oldest ready first. Single cycle schedule to execute loop. I haven't gotten around to figuring out replay schemes. Maybe someday.  
-
-Execute - Nothing exciting.  Fully bypassed RF. 
-
-Complete - Write back results to PRF.  Completion status to the ROB.
-
-Graduate - Check for faults. If fault, rollback to state in retirement RAT.  Bitvectors make flash restart snappy.  
-
-Known working with Verilator 4.210
 ## Layout
 
 ```
 rtl/        the core RTL (core_l1d_l1i.sv top, *.vh configuration)
 sim/        C++ simulators : the Verilator co-sim harness (top.cc -> ./axpcore) and the
-            Alpha ISS (alpha_iss.cc, interpret / alpha_interp)
+            Alpha ISS (alpha_iss.cc, alpha_interp)
 tests/      directed Alpha test programs (alpha_*_test.c, alpha_start.S) and RTL unit testbenches (tb_*)
 pal/        PAL-mode tests
 fpu_tb/     alpha_fp bit-exact testbench, mutation and synthesis scripts
 formal/     decode formal check
-csmith/, csmith_alpha_rtl/, shim/   random-program co-sim (scripts/csmith_*.sh)
+csmith_alpha_rtl/, shim/   random-program co-sim (scripts/csmith_*.sh)
 scripts/    generators and helper scripts
-docs/       OSBOOT.md, PALCODE.md, PORT.md
+docs/       OSBOOT.md, PALCODE.md, FP_SPLIT_PLAN.md
 softfloat/  Berkeley SoftFloat (the FPU reference)
 ```
 
@@ -58,8 +49,6 @@ The ES40 platform (its board model, the SRM / OS boots, the FPGA SoC) is in
   contributors) is the reference for user-mode and csmith testing.
 - **The Linux/Alpha developers**, whose kernel was the first OS to boot here.
 - **Berkeley SoftFloat** (John R. Hauser), the FPU reference.
-- **TinyEMU** (Fabrice Bellard), **xv6** (Frans Kaashoek, Robert Morris, Russ Cox and contributors)
-  and **riscv-isa-sim** (UC Berkeley), for code used here.
 - **Csmith** (Xuejun Yang, Yang Chen, Eric Eide, John Regehr) and **Verilator** (Wilson Snyder and
   contributors), which the testing depends on.
 - **[uiCA](https://uica.uops.info)** (Andreas Abel), whose trace page earlier versions used, and

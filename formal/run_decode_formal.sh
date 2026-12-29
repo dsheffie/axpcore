@@ -3,8 +3,7 @@
 # integer destination of logical r31 (dst_valid |-> dst[4:0] != 31).  r31 is
 # the alpha zero register : reset maps it to phys 0 forever and rf6r3w
 # hardwires reads of ptr 0 to zero, so this decode invariant is what keeps
-# the zero register zero.  Ported from r9999 (mips $0 flavor, which caught
-# SSNOP and the mfc-to-$0 moves).
+# the zero register zero.
 #
 #   ./run_decode_formal.sh
 #

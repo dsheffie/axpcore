@@ -131,7 +131,7 @@ static inline bool fp_is_zero(uint64_t b) {
 }
 
 /* call_pal 0xb0 : the htif escape used by RTL co-sim binaries.
- * magic-mem convention matching the rv64 harness (syscall.cc) : odd
+ * magic-mem convention matching the harness (syscall.cc) : odd
  * tohost = exit, else tohost points at buf[8] with buf[0] = syscall
  * number.  arch effects (result in buf[0], tohost cleared, fromhost
  * set) are computed deterministically so the checker stays in sync;

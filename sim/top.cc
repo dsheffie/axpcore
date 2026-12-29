@@ -13,11 +13,9 @@
 #define ROB_ENTRIES 64
 
 bool globals::syscall_emu = true;
-bool globals::is_alpha = false;
 uint32_t globals::tohost_addr = 0;
 uint32_t globals::fromhost_addr = 0;
 bool globals::log = false;
-bool globals::checker_enable_irqs = false;
 std::map<std::string, uint32_t> globals::symtab;
 
 char **globals::sysArgv = nullptr;
@@ -27,7 +25,6 @@ static uint64_t cycle = 0;
 static uint64_t fetch_slots = 0;
 static bool trace_retirement = false;
 static uint64_t mem_reqs = 0;
-static state_t *ss = nullptr;
 static alpha_state_t *ssa = nullptr;
 static uint64_t insns_retired = 0, insns_allocated = 0;
 static uint64_t cycles_in_faulted = 0, fetch_stalls = 0, mispred_to_restart_cycles = 0;
@@ -67,10 +64,9 @@ static std::map<int,uint64_t> block_distribution;
 static std::map<int,uint64_t> restart_distribution;
 static std::map<int,uint64_t> restart_ds_distribution;
 static std::map<int,uint64_t> fault_to_restart_distribution;
-static std::map<int,uint64_t> mmu_walk_lat;
 
 static uint64_t l1d_stall_reasons[8] = {0};
-static bool enable_checker = true, use_checkpoint = false;
+static bool enable_checker = true;
 
 static long long mispred_cycle = -1L;
 void record_exec_mispred(long long curr_cycle) {
@@ -162,43 +158,12 @@ long long loadgpr(int gprid) {
   return s->gpr[gprid];
 }
 
-int load_priv() {
-  /*printf("initial priv = %d\n", s->priv); */
-  return s->priv;
-}
-
-int is_satp_armed() {
-  return not(s->unpaged_mode());
-}
-
-#define LOAD(x) long long load_##x() {/*printf("loading %s with %lx\n", #x, s->x);*/ return s->x;}
-
-LOAD(scounteren);
-LOAD(satp);
-LOAD(stval);
-LOAD(scause);
-LOAD(sepc);
-LOAD(mcause);
-LOAD(mie);
-LOAD(mip);
-LOAD(mstatus);
-LOAD(mtvec);
-LOAD(stvec);
-LOAD(mcounteren);
-LOAD(mideleg);
-LOAD(medeleg);
-LOAD(mscratch);
-LOAD(sscratch);
-LOAD(mepc);
-LOAD(mtval);
-LOAD(icnt);
-#undef LOAD
 
 /* 21264 PAL substrate reset state for exec (--palcode) : the harness
  * plays the reset PAL, as alpha_iss's loader does */
 
 /* --palcode DMA master on the L2 snoop port (pal/dma_snoop_test) : the
- * harness plays a DMA device the way henry's dma_snoop_shim drives the port
+ * harness plays a DMA device on that port
  * (INCLUSIVE_L2_PROTOCOL.md D1-D5) : per 16-byte line, PRE WBINV snoop, the
  * access straight at DRAM (s->mem), and for a write a POST WBINV snoop.  one
  * snoop at a time : snoop_req_valid held until snoop_req_ack, then wait for
@@ -228,8 +193,7 @@ LOAD(icnt);
  * a DMA write (PRE, DRAM write, POST), and only once that is done into +0x228
  * SEQ, which the program reads uncached - as a device raises its done bit after
  * the data.  a cached load of LINE that is younger than an uncached SEQ load
- * and returns a smaller number performed before it (superdupersparc's
- * sparc_tests/ldld_dma.S).  RTL memory only : run with -c 0. */
+ * and returns a smaller number performed before it (pal/ldld_dma_test).  RTL memory only : run with -c 0. */
 static uint64_t dma_pattern(uint64_t seed, uint64_t pa8) {
   return seed ^ (pa8 * 0x9e3779b97f4a7c15UL);
 }
@@ -605,36 +569,8 @@ void record_sched_alloc(int p) {
 }
 
 
-void csr_putchar(char c) {
-  if(c==0) std::cout << "\n";
-  else std::cout << c;
-}
-void mark_accessed_checker(long long pa) {
-  if(not(enable_checker)) {
-    return;
-  }
-  uint64_t pte = ss->load64(pa);
-  pte |= (1UL<<6);
-  ss->store64(pa, pte);
-}
-
-
-
-long long dc_ld_translate(long long va, long long root) {
-  return translate(va,root, false, false);
-}
-
-long long ic_translate(long long va, long long root) {
-  return translate(va,root,true, false);
-}
-
-uint64_t page_table_root = ~0UL;
 std::list<store_rec> store_queue;
 std::list<store_rec> atomic_queue;
-
-int checker_irq_enabled() {
-  return globals::checker_enable_irqs;
-}
 
 void start_log(int l) {
   trace_retirement |= (l!=0);
@@ -672,14 +608,6 @@ void retire_uuid(long long uuid) {
       break;
     }
   } while(true);
-}
-
-void log_mmu_walk_lat(long long walk_lat, char hit_lvl) {
-  mmu_walk_lat[walk_lat]++;
-  //  std::cout << "mmu walk took " << walk_lat
-  //<< " cycles with hit at "
-  //<< static_cast<int>(hit_lvl)
-  //<< " in the page table\n";
 }
 
 static uint64_t log_l1d_accesses = 0;
@@ -769,122 +697,12 @@ void wr_log(long long pc,
   store_queue.pop_front();
 }
 
-int check_bad_fetch(long long pc, long long rtl_pa, int insn) {
-  assert(page_table_root != (~0UL));
-  uint64_t pa = translate(pc, page_table_root, false, false);
-  if (pa==(~0UL)) return 0;
-  rtl_pa &= ~4095UL;
-  rtl_pa |= (pc & 4095);
-  uint32_t u = *reinterpret_cast<uint32_t*>(s->mem + pa);
-  bool match = u == *reinterpret_cast<uint32_t*>(&insn);
-
-  std::cout << "check : pc " << std::hex
-	    << pc << ", pa " << pa
-	    << ", rtl pa " << rtl_pa
-	    << match << ", sim "
-	    << u <<", rtl "
-	    << *reinterpret_cast<uint32_t*>(&insn)
-	    << std::dec << "\n";
-    
-  return not(match);
-}
-
-
-long long ld_translate(long long va) {
-  return translate(va, page_table_root, false, false);
-}
-
-uint64_t csr_time = 0;
-
-void csr_puttime(long long t) {
-  csr_time = t;
-}
-
-bool kernel_panicd = false;
-void term_sim() {
-  kernel_panicd = true;
-}
-
-
-std::string getAsmString(uint64_t addr, uint64_t root, bool paging_enabled) {
+static std::string insn_at(uint64_t addr) {
   int64_t pa = addr;
-  if(paging_enabled) {
-    pa = translate(addr, root, true, false);
-    if(pa == -1) {
-      return "code page not present";
-    }
-  }
   return getAsmString(mem_r32(s,pa), addr);
 }
 
 bool verbose = false;
-
-long long read_dword(long long addr) {
-  int64_t pa = addr;
-  pa &= ((1UL<<32)-1);
-  long long x = *reinterpret_cast<long long*>(s->mem + pa);
-  //std::cout << std::hex << addr << " -> " << x << std::hex << "\n";
-  return x;
-}
-
-long long ic_read_dword(long long addr) {
-  return read_dword(addr);
-}
-
-int read_word(long long addr) {
-  int64_t pa = addr;
-  pa &= ((1UL<<32)-1);
-  return *reinterpret_cast<int*>(s->mem + pa);
-}
-
-void write_byte(long long addr, char data, long long root) {
-  int64_t pa = addr;
-  //printf("%s:%lx:%lx\n", __PRETTY_FUNCTION__, addr, root);  
-  if(root) {
-    pa = translate(addr, root, false, true);
-    //printf("translate %lx to %lx\n", addr, pa);    
-    assert(pa != -1);
-  }  
-  uint8_t d = *reinterpret_cast<uint8_t*>(&data);
-  *reinterpret_cast<uint8_t*>(s->mem + pa) = d;  
-}
-
-void write_half(long long addr, short data, long long root) {
-  int64_t pa = addr;
-  //printf("%s:%lx:%lx\n", __PRETTY_FUNCTION__, addr, root);  
-  if(root) {
-    pa = translate(addr, root, false, true);
-    ///printf("translate %lx to %lx\n", addr, pa);    
-    assert(pa != -1);
-  }  
-  uint16_t d = *reinterpret_cast<uint16_t*>(&data);
-  *reinterpret_cast<uint16_t*>(s->mem + pa) = d;  
-
-}
-
-void write_word(long long addr, int data, long long root, int id) {
-  int64_t pa = addr;
-  //printf("%s:%lx:%lx\n", __PRETTY_FUNCTION__, addr, root);  
-  if(root) {
-    pa = translate(addr, root, false, true);
-    //printf("translate %lx to %lx\n", addr, pa);    
-    assert(pa != -1);
-  }  
-  uint32_t d = *reinterpret_cast<uint32_t*>(&data);
-  *reinterpret_cast<uint32_t*>(s->mem + pa) = d;
-}
-
-void write_dword(long long addr, long long data, long long root, int id) {
-  int64_t pa = addr;
-
-  if(root) {
-    pa = translate(addr, root, false, true);
-    //printf("translate %lx to %lx\n", addr, pa);    
-    assert(pa != -1);
-  }
-  uint64_t d = *reinterpret_cast<uint64_t*>(&data);
-  *reinterpret_cast<uint64_t*>(s->mem + pa) = d;
-}
 
 static std::map<int, uint64_t> int_sched_rdy_map;
 
@@ -1170,10 +988,7 @@ void pt_complete(long long cycle, int rob_id) {
 
 
 void pt_retire(long long cycle,
-	       int rob_id,
-	       int paging_active,
-	       long long page_table_root	       
-	       ) {
+	       int rob_id) {
   if(pl != nullptr) {
     auto &r = records[rob_id & (ROB_ENTRIES-1)];
     r.retire = cycle;
@@ -1194,14 +1009,9 @@ void pt_retire(long long cycle,
     if((record_insns_retired >= pipestart) and (record_insns_retired < pipeend)) {
       //std::cout << "...pipelog active...\n";
       uint32_t insn = 0, opcode = 0;
-      if(paging_active) {
-	insn = get_insn(translate(r.pc, page_table_root, true, false), s);
-      }
-      else {
-	insn = get_insn(r.pc, s);
-      }
+      insn = get_insn(r.pc, s);
       opcode = insn >> 26;
-      auto disasm = getAsmString(r.pc, page_table_root, paging_active);
+      auto disasm = insn_at(r.pc);
       /* alpha memory format loads/stores (not lda/ldah) : EA = Rb + disp16.
        * pl_regs holds the retired integer GPRs, so this is the
        * architectural Rb at retirement - wrong when the op overwrote its
@@ -1239,10 +1049,7 @@ void record_retirement(long long pc,
 		       int retire_reg_ptr,
 		       long long retire_reg_data,
 		       int faulted ,
-		       int br_mispredict,
-		       int paging_active,
-		       long long page_table_root
-		       ) {
+		       int br_mispredict) {
 
   uint32_t insn = get_insn(pc, s);
   uint64_t delta = retire_cycle - last_retire_cycle;
@@ -1277,6 +1084,7 @@ void record_retirement(long long pc,
 }
 
 
+#define MARGS 20
 static int buildArgcArgv(const char *filename, const char *sysArgs, char ***argv) {
   int cnt = 0;
   std::vector<std::string> args;
@@ -1377,7 +1185,7 @@ int main(int argc, char **argv) {
   namespace po = boost::program_options; 
   // Initialize Verilators variables
   std::string sysArgs, pipelog, dma_seq_s;
-  std::string rv32_binary = "dhrystone3";
+  std::string binary = "dhrystone3";
   std::string palimage;
   std::string retire_name;
   bool window, retiretrace = false, verbose = false;
@@ -1391,17 +1199,15 @@ int main(int argc, char **argv) {
   retire_trace rt;
   std::map<int64_t, double> &tip_map = rt.tip;
   std::map<int64_t, uint64_t> insn_cnts;
-  uint64_t priv[4] = {0};
   
   try {
     po::options_description desc("Options");
     desc.add_options() 
       ("help", "Print help messages")
-      ("args,a", po::value<std::string>(&sysArgs), "arguments to mips binary")
+      ("args,a", po::value<std::string>(&sysArgs), "arguments to alpha binary")
       ("checker,c", po::value<bool>(&enable_checker)->default_value(true), "use checker")
       ("dma-seq", po::value<std::string>(&dma_seq_s), "hex LINE:PERIOD : the load->load ordering test's DMA writer (pal/ldld_dma_test, -c 0)")
-      ("isdump,d", po::value<bool>(&use_checkpoint)->default_value(false), "is a dump")
-      ("file,f", po::value<std::string>(&rv32_binary), "mips binary")
+      ("file,f", po::value<std::string>(&binary), "alpha binary")
       ("palcode", po::value<std::string>(&palimage), "alpha PAL image (ELF, 32KB-aligned entry = PAL_BASE) : real CALL_PAL / OPCDEC dispatch")
       ("heartbeat,h", po::value<uint64_t>(&heartbeat)->default_value(1UL<<24), "heartbeat for stats")
       ("memlat,m", po::value<uint64_t>(&mem_lat)->default_value(4), "memory latency")
@@ -1418,7 +1224,6 @@ int main(int argc, char **argv) {
       ("window,w", po::value<bool>(&window)->default_value(false), "report windowed ipc")
       ("retiretrace", po::value<std::string>(&retire_name), "retire trace filename")
       ("verbose,v", po::value<bool>(&verbose)->default_value(false), "verbose")
-      ("irq", po::value<bool>(&globals::checker_enable_irqs)->default_value(true), "enable irqs")
       ("mlp", po::value<size_t>(&mlp)->default_value(~0UL), "dram mlp")
       ; 
     po::variables_map vm;
@@ -1441,8 +1246,10 @@ int main(int argc, char **argv) {
   uint32_t max_insns_per_cycle = 4;
   uint32_t max_insns_per_cycle_hist_sz = 2*max_insns_per_cycle;
   globals::log = trace_retirement;
-  globals::is_alpha = is_alpha_elf(rv32_binary.c_str());
-  use_checkpoint = not(globals::is_alpha or is_rv64_elf(rv32_binary.c_str()));
+  if(not(is_alpha_elf(binary.c_str()))) {
+    std::cerr << binary << " is not an alpha elf\n";
+    return -1;
+  }
   retiretrace = retire_name.size() != -0;
 
   std::map<uint32_t, uint64_t> mispredicts;
@@ -1456,21 +1263,15 @@ int main(int argc, char **argv) {
   const std::unique_ptr<VerilatedContext> contextp{new VerilatedContext};
   contextp->commandArgs(argc, argv);  
   s = new state_t;
-  ss = new state_t;
-  
-  initState(s);
-  initState(ss);
-  ss->cosim_driven = true;   /* checker takes interrupts only when the RTL does */
+  memset(s, 0, sizeof(*s));
 
-  
   s->mem = mmap4G();
-  ss->mem = mmap4G();
 
   
-  globals::sysArgc = buildArgcArgv(rv32_binary.c_str(),sysArgs.c_str(),&globals::sysArgv);
-  std::string log_name = rv32_binary + "-log.txt";
-  std::string tip_name = rv32_binary + "-tip.txt";
-  std::string branch_name = rv32_binary + "-branch_info.txt";
+  globals::sysArgc = buildArgcArgv(binary.c_str(),sysArgs.c_str(),&globals::sysArgv);
+  std::string log_name = binary + "-log.txt";
+  std::string tip_name = binary + "-tip.txt";
+  std::string branch_name = binary + "-branch_info.txt";
   
   tb = new Vcore_l1d_l1i;
   uint64_t last_match_pc = 0;
@@ -1479,78 +1280,66 @@ int main(int argc, char **argv) {
   uint64_t dram_queue_occupancy = 0;
   uint64_t n_branches = 0, n_mispredicts = 0, n_checks = 0, n_flush_cycles = 0;
   bool got_mem_rsp = false, got_monitor = false, incorrect = false;
-  bool got_putchar = false;
   bool was_in_flush_mode = false;
   bool pending_irq = false;
 
-  globals::syscall_emu = not(use_checkpoint);
   tb->syscall_emu = globals::syscall_emu;
 
   
-  if(globals::is_alpha) {
-    uint64_t entry = 0;
-    ssa = new alpha_state_t;
-    memset(ssa, 0, sizeof(*ssa));
-    ssa->mem = mmap4G();
-    if(not(palimage.empty())) {
-      uint64_t pal_entry = 0;
-      if(not(load_alpha_elf(palimage.c_str(), s->mem, pal_entry) and
-	     load_alpha_elf(palimage.c_str(), ssa->mem, pal_entry))) {
-	std::cerr << "pal image load failed\n";
-	return -1;
-      }
-      if(pal_entry & ~EV6_PAL_BASE_MASK) {
-	std::cerr << "pal image entry " << std::hex << pal_entry << std::dec
-		  << " is not 32KB aligned (PAL_BASE[43:15])\n";
-	return -1;
-      }
-      /* PALshadow on, as the reset PAL leaves it (HRM 6.6) */
-      g_pal_en = true;
-      g_pal_base = pal_entry;
-      g_i_ctl = EV6_I_CTL_SDE1;
-      ssa->ipr[EV6_PAL_BASE] = pal_entry;
-      ssa->ipr[EV6_I_CTL] = EV6_I_CTL_SDE1;
-      ssa->pal_loaded = true;
-      /* the checker runs the real 21264 path (TBs, superpages, traps)
-       * over the 4 GB image; I/O space is the test device (uc_dev_t) */
-      ssa->board_mode = true;
-      ssa->ram_size = 1UL << 32;
-      ssa->board = &g_iss_dev;
-      ssa->dtb_identity = false;
-      /* the l1d answers a load to R31 (prefetch) before any fault check;
-       * the 21264 "may" fault it (HRM 2.6) - keep the checker with the RTL */
-      ssa->prefetch_nop = true;
-      for(ev6_tb_t *tb : {&ssa->itb, &ssa->dtb[0], &ssa->dtb[1]}) {
-	tb->N = ev6_tb_t::N_HW;
-      }
-    }
-    if(not(load_alpha_elf(rv32_binary.c_str(), s->mem, entry) and
-	   load_alpha_elf(rv32_binary.c_str(), ssa->mem, entry))) {
-      std::cerr << "alpha elf load failed\n";
+  uint64_t entry = 0;
+  ssa = new alpha_state_t;
+  memset(ssa, 0, sizeof(*ssa));
+  ssa->mem = mmap4G();
+  if(not(palimage.empty())) {
+    uint64_t pal_entry = 0;
+    if(not(load_alpha_elf(palimage.c_str(), s->mem, pal_entry) and
+	   load_alpha_elf(palimage.c_str(), ssa->mem, pal_entry))) {
+      std::cerr << "pal image load failed\n";
       return -1;
     }
-    s->pc = entry;
-    ssa->pc = entry;
-    ssa->cosim_driven = true;
-    ssa->tohost_addr = globals::tohost_addr;
-    ssa->fromhost_addr = globals::fromhost_addr;
-    ssa->log_store = [](uint64_t pc, uint64_t addr, uint64_t data) {
-      /* an I/O space store (PA<43>, --palcode) never writes the L1D array,
-       * so the RTL does not wr_log it : the device logs check it instead */
-      if(g_pal_en && ((addr >> 43) & 1)) {
-	return;
-      }
-      store_queue.emplace_back(pc, addr, data);
-    };
+    if(pal_entry & ~EV6_PAL_BASE_MASK) {
+      std::cerr << "pal image entry " << std::hex << pal_entry << std::dec
+		<< " is not 32KB aligned (PAL_BASE[43:15])\n";
+      return -1;
+    }
+    /* PALshadow on, as the reset PAL leaves it (HRM 6.6) */
+    g_pal_en = true;
+    g_pal_base = pal_entry;
+    g_i_ctl = EV6_I_CTL_SDE1;
+    ssa->ipr[EV6_PAL_BASE] = pal_entry;
+    ssa->ipr[EV6_I_CTL] = EV6_I_CTL_SDE1;
+    ssa->pal_loaded = true;
+    /* the checker runs the real 21264 path (TBs, superpages, traps)
+     * over the 4 GB image; I/O space is the test device (uc_dev_t) */
+    ssa->board_mode = true;
+    ssa->ram_size = 1UL << 32;
+    ssa->board = &g_iss_dev;
+    ssa->dtb_identity = false;
+    /* the l1d answers a load to R31 (prefetch) before any fault check;
+     * the 21264 "may" fault it (HRM 2.6) - keep the checker with the RTL */
+    ssa->prefetch_nop = true;
+    for(ev6_tb_t *tb : {&ssa->itb, &ssa->dtb[0], &ssa->dtb[1]}) {
+      tb->N = ev6_tb_t::N_HW;
+    }
   }
-  else if(use_checkpoint) {
-    loadState(*s, rv32_binary.c_str());
-    loadState(*ss, rv32_binary.c_str());
+  if(not(load_alpha_elf(binary.c_str(), s->mem, entry) and
+	 load_alpha_elf(binary.c_str(), ssa->mem, entry))) {
+    std::cerr << "alpha elf load failed\n";
+    return -1;
   }
-  else {
-    load_elf(rv32_binary.c_str(), s);
-    load_elf(rv32_binary.c_str(), ss);
-  }
+  s->pc = entry;
+  ssa->pc = entry;
+  ssa->cosim_driven = true;
+  ssa->tohost_addr = globals::tohost_addr;
+  ssa->fromhost_addr = globals::fromhost_addr;
+  ssa->log_store = [](uint64_t pc, uint64_t addr, uint64_t data) {
+    /* an I/O space store (PA<43>, --palcode) never writes the L1D array,
+     * so the RTL does not wr_log it : the device logs check it instead */
+    if(g_pal_en && ((addr >> 43) & 1)) {
+      return;
+    }
+    store_queue.emplace_back(pc, addr, data);
+  };
   /* the PAL substrate's reset state : core_l1d_l1i's reset_* ports (the FPGA
    * drives them from its control registers) */
   tb->reset_pal_en = g_pal_en;
@@ -1563,9 +1352,6 @@ int main(int argc, char **argv) {
   if(not(pipelog.empty())) {
     pl = new pipeline_logger(pipelog);
   }
-  if(not(globals::is_alpha)) {
-    s->pc = ss->pc;
-  }
   signal(SIGINT, catchUnixSignal);
 
 
@@ -1577,19 +1363,8 @@ int main(int argc, char **argv) {
     tb->clk = 1;
     tb->eval();
 
-    if(kernel_panicd) {
-      break;
-    }
     //std::cout << "got to host " << std::hex << to_host << std::dec << ", flush = " << static_cast<int>(tb->in_flush_mode) << "\n";
 
-    page_table_root = tb->page_table_root;
-
-    if(not(tb->putchar_fifo_empty)) {
-      std::cout << tb->putchar_fifo_out;
-      got_putchar = true;
-      tb->putchar_fifo_pop = 1;
-    }
-    
     if(tb->got_monitor) {
       uint32_t to_host = mem_r32(s, globals::tohost_addr);
       if(to_host) {
@@ -1625,10 +1400,7 @@ int main(int argc, char **argv) {
     }
     if(tb->branch_fault) {
       uint64_t pa = tb->branch_pc;
-      if(tb->paging_active) {
-	pa = translate(tb->branch_pc, tb->page_table_root, true, false);
-      }
-      //auto disasm = getAsmString(tb->branch_pc, tb->page_table_root, tb->paging_active); 
+      //auto disasm = insn_at(tb->branch_pc); 
       //printf("mispredict at %lx, translated to %lx, %s\n",
       //tb->branch_pc, pa, disasm.c_str());
       mispredicts[pa]++; 
@@ -1659,14 +1431,11 @@ int main(int argc, char **argv) {
     if(tb->in_branch_recovery) {
       cycles_in_faulted++;
     }
-    if(tb->retire_valid) {
-      priv[tb->priv & 3] += tb->retire_valid + tb->retire_two_valid;
-    }
     /* a PAL exception entry (took_exc) : the faulting instruction does
      * not retire in the RTL, but the ISS counts it as executed - its
      * effect is entering PAL.  step the checker over it; the next
      * retired pc (the PAL vector) is compared as usual */
-    if(enable_checker and globals::is_alpha and g_pal_en and tb->took_exc) {
+    if(enable_checker and g_pal_en and tb->took_exc) {
       if(tb->took_exc_cause == 21) {
 	/* ALPHA_ARITH : the FP instruction retired (the ISS stepped it and
 	 * took the trap then), the RTL enters PAL after it - nothing to step */
@@ -1691,9 +1460,6 @@ int main(int argc, char **argv) {
     if(tb->retire_valid and retiretrace) {
       uint64_t va = tb->retire_pc;
       uint64_t pa = va;
-      if(tb->paging_active) {
-	pa = translate(va, tb->page_table_root, true, false);
-      }      
       if(pa < (1UL<<32)) {
 	rt.get_records().emplace_back(pa,va,*reinterpret_cast<uint32_t*>(&s->mem[pa]));
       }
@@ -1703,25 +1469,16 @@ int main(int argc, char **argv) {
     if(tb->retire_two_valid and retiretrace) {
       uint64_t va = tb->retire_two_pc;
       uint64_t pa = va;
-      if(tb->paging_active) {
-	pa = translate(va, tb->page_table_root, true, false);
-      }      
       rt.get_records().emplace_back(pa,va,*reinterpret_cast<uint32_t*>(&s->mem[pa]));
     }
 
     
     if(tb->rob_empty) {
       uint64_t pa = last_retired_pc;
-      if(tb->paging_active) {
-	pa = translate(last_retired_pc, tb->page_table_root, true, false);
-      }
       tip_map[pa]+= 1.0;
     }
     else if(!(tb->retire_valid or tb->retire_two_valid)) {
       uint64_t pa = tb->retire_pc;
-      if(tb->paging_active) {
-	pa = translate(tb->retire_pc, tb->page_table_root, true, false);
-      }	
       tip_map[pa]+= 1.0;
     }
     else {
@@ -1731,16 +1488,10 @@ int main(int argc, char **argv) {
 	static_cast<double>(tb->retire_two_valid);
       
       uint64_t pa = tb->retire_pc;
-      if(tb->paging_active) {
-	pa = translate(tb->retire_pc, tb->page_table_root, true, false);
-      }
       tip_map[pa]+= 1.0 / total;
       insn_cnts[pa]++;
       if(tb->retire_two_valid) {
 	pa = tb->retire_two_pc;
-	if(tb->paging_active) {
-	  pa = translate(tb->retire_two_pc, tb->page_table_root, true, false);
-	}	
 	tip_map[pa]+= 1.0 / total;
 	insn_cnts[pa]++;
       }
@@ -1779,7 +1530,7 @@ int main(int argc, char **argv) {
 		  << tb->retire_pc
 		  << std::dec
 		  << " "
-		  << getAsmString(tb->retire_pc, tb->page_table_root, tb->paging_active)	  
+		  << insn_at(tb->retire_pc)	  
 		  << std::fixed
 		  << ", " << w_ipc << " IPC "
 		  << ", insns_retired "
@@ -1813,7 +1564,7 @@ int main(int argc, char **argv) {
 		    << tb->retire_two_pc
 		    << std::dec
 		    << " "
-		    << getAsmString(tb->retire_two_pc, tb->page_table_root, tb->paging_active)	  	    
+		    << insn_at(tb->retire_two_pc)	  	    
 		    << std::fixed
 		    << ", " << w_ipc << " IPC "
 		    << ", insns_retired "
@@ -1838,7 +1589,7 @@ int main(int argc, char **argv) {
       }
        
       
-      if(enable_checker and globals::is_alpha) {
+      if(enable_checker) {
 	bool mismatch = (tb->retire_pc != ssa->pc);
 	if(mismatch) {
 	  std::cout << "alpha pc mismatch : rtl " << std::hex << tb->retire_pc
@@ -1876,181 +1627,6 @@ int main(int argc, char **argv) {
 	last_check = 0;
 	last_match_pc = tb->retire_pc;
       }
-      else if( enable_checker) {
-	//printf("checking rtl %lx, sim %lx\n", tb->retire_pc, ss->pc);	
-	int cnt = 0;
-	bool mismatch = (tb->retire_pc != ss->pc), exception = false;
-	uint64_t initial_pc = ss->pc;
-	
-	/* Interrupt detection for the checker: the RTL asynchronously jumps to the
-	 * trap vector (mtvec/stvec) while the ISS is still running normal code and did
-	 * NOT take a synchronous exception -> the RTL took an interrupt the ISS missed.
-	 * Inject the SAME trap into the ISS so it stays in sync. (took_irq is unreliable
-	 * here, so detect by the trap-vector landing instead.) */
-	if((tb->retire_pc != ss->pc) and
-	   (tb->retire_pc == (ss->mtvec & ~3UL) or tb->retire_pc == (ss->stvec & ~3UL))) {
-	  ss->cosim_take_irq = true;
-	  execRiscv(ss);
-	  pending_irq = false;
-	  mismatch = (tb->retire_pc != ss->pc);
-	  if(mismatch) {
-	    printf("irq inject failed: RTL %lx sim %lx mtvec %lx stvec %lx epc %lx\n",
-		   (unsigned long)tb->retire_pc, (unsigned long)ss->pc,
-		   (unsigned long)ss->mtvec, (unsigned long)ss->stvec, (unsigned long)tb->epc);
-	  }
-	}
-	
-	while( (tb->retire_pc != ss->pc) and (cnt < 3)) {
-	  std::cout << "did not match, moving checker : RTL "
-		    << std::hex << tb->retire_pc
-		    << ", sim " << ss->pc
-		    << std::dec
-		    << " "
-		    << " pending irq "
-		    << static_cast<int>(tb->pending_irq)
-		    << " "
-		    << insns_retired
-		    << " insns retired\n";
-	  
-	  execRiscv(ss);
-	  exception |= ss->took_exception;
-	  cnt++;
-	}
-
-	if(mismatch and not(exception)) {
-	  std::cout << "mismatch without an exception at icnt " << insns_retired << "\n";
-	  std::cout << std::hex << "last match " << std::hex << last_match_pc << std::dec << "\n";
-	  std::cout << std::hex << "rtl : " << tb->retire_pc << ", sim : " << initial_pc << std::dec << "\n";
-	  std::cout << "irq : " << pending_irq << "\n";
-	  break;
-	}
-	
-	if(tb->retire_pc == ss->pc) {
-	  execRiscv(ss);
-	  
-	  bool diverged = false;
-	  if(ss->pc == (tb->retire_pc + 4)) {
-
-	    
-	    for(int i = 0; i < 32; i++) {
-	      if((ss->gpr[i] != s->gpr[i])) {
-		/* time/CSR reads legitimately differ (ISS clock != RTL clock): accept the
-		 * RTL value instead of flagging a false corruption. */
-		if(ss->did_rdtime || ss->did_system) {
-		  ss->gpr[i] = s->gpr[i];
-		  continue;
-		}
-
-		int wrong_bits = __builtin_popcountll(ss->gpr[i] ^ s->gpr[i]);
-		++mismatches;
-		std::cout << "register " << getGPRName(i)
-			  << " does not match : rtl "
-			  << std::hex
-			  << s->gpr[i]
-			  << " simulator "
-			  << ss->gpr[i]
-			  << std::dec
-			  << " bits in difference "
-			  << wrong_bits
-			  << "\n";
-		
-		if(wrong_bits == 1) {
-		  int b = __builtin_ffsll(ss->gpr[i] ^ s->gpr[i])-1;
-		  std::cout << "bit " << b << " differs\n";
-		}
-		//trace_retirement |= (wrong_bits != 0);
-		diverged = true;
-
-		
-		//(wrong_bits > 16);
-		std::cout << "incorrect "
-			  << std::hex
-			  << ss->pc 
-			  << std::dec
-			  << " : "
-			  << getAsmString(ss->pc, tb->page_table_root, tb->paging_active)	  	    		  
-			  << "\n";
-		
-	      }
-	    }
-
-	    
-	  }
-	  
-	  if(diverged) {
-	    incorrect = true;
-	    std::cout << "incorrect "
-		      << std::hex
-		      << tb->retire_pc
-		      << std::dec
-		      << " : "
-		      << getAsmString(tb->retire_pc, tb->page_table_root, tb->paging_active)	  	    		  	      
-		      << "\n";
-	    for(int i = 0; i < 32; i+=4) {
-	      std::cout << "reg "
-			<< getGPRName(i)
-			<< " = "
-			<< std::hex
-			<< s->gpr[i]
-			<< " reg "
-			<< getGPRName(i+1)
-			<< " = "
-			<< s->gpr[i+1]
-			<< " reg "
-			<< getGPRName(i+2)
-			<< " = "
-			<< s->gpr[i+2]
-			<< " reg "
-			<< getGPRName(i+3)
-			<< " = "
-			<< s->gpr[i+3]
-			<< std::dec <<"\n";
-	    }
-	    break;
-	  }
-
-
-	  
-	  ++n_checks;
-	  last_check = 0;
-	  last_match_pc =  tb->retire_pc; 
-	}
-	else {
-	  ++last_check;
-	  if(last_check > 0) {
-	    std::cerr << "no match in " << last_check << " insts, last match : "
-		      << std::hex
-		      << last_match_pc
-		      << " "
-		      << getAsmString(last_match_pc, tb->page_table_root, tb->paging_active)	  	    		  	      	      
-		      << ", rtl pc =" << tb->retire_pc
-		      << ", sim pc =" << ss->pc
-		      << std::dec
-		      <<"\n";
-	    for(int i = 0; i < 32; i+=4) {
-	      std::cout << "reg "
-			<< getGPRName(i)
-			<< " = "
-			<< std::hex
-			<< s->gpr[i]
-			<< " reg "
-			<< getGPRName(i+1)
-			<< " = "
-			<< s->gpr[i+1]
-			<< " reg "
-			<< getGPRName(i+2)
-			<< " = "
-			<< s->gpr[i+2]
-			<< " reg "
-			<< getGPRName(i+3)
-			<< " = "
-			<< s->gpr[i+3]
-			<< std::dec <<"\n";
-	    }
-	    break;
-	  }
-	}
-      }
       //do       
     }
     
@@ -2064,42 +1640,32 @@ int main(int argc, char **argv) {
     
 
     if(enable_checker && tb->retire_two_valid) {
-      if(globals::is_alpha) {
-	if(tb->retire_two_pc == ssa->pc) {
-	  execAlpha(ssa);
-	  bool bdiverged = false;
-	  if(alpha_gpr_diverged(ssa, s, tb->retire_two_pc, " (port b)")) {
-	    bdiverged = true;
-	  }
-	  if(alpha_fpr_diverged(ssa, tb->retire_two_pc, " (port b)")) {
-	    bdiverged = true;
-	  }
-	  if(bdiverged) {
-	    incorrect = true;
-	    break;
-	  }
-	  ++n_checks;
-	  last_check = 0;
-	  last_match_pc = tb->retire_two_pc;
-	}
-	else {
-	  std::cout << "alpha pc mismatch (port b) : rtl " << std::hex
-		    << tb->retire_two_pc << ", sim " << ssa->pc << std::dec << "\n";
+      if(tb->retire_two_pc == ssa->pc) {
+	execAlpha(ssa);
+	bool bdiverged = false;
+	if(alpha_gpr_diverged(ssa, s, tb->retire_two_pc, " (port b)")) {
+	  bdiverged = true;
+      }
+	if(alpha_fpr_diverged(ssa, tb->retire_two_pc, " (port b)")) {
+	  bdiverged = true;
+      }
+	if(bdiverged) {
 	  incorrect = true;
 	  break;
-	}
       }
-      else if(tb->retire_two_pc == ss->pc) {
-	execRiscv(ss);
 	++n_checks;
 	last_check = 0;
-	last_match_pc =  tb->retire_two_pc; 
+	last_match_pc = tb->retire_two_pc;
+      }
+      else {
+	std::cout << "alpha pc mismatch (port b) : rtl " << std::hex
+		    << tb->retire_two_pc << ", sim " << ssa->pc << std::dec << "\n";
+	incorrect = true;
+	break;
       }
     }
 
     if(not(tb->in_flush_mode) and was_in_flush_mode) {
-      //int mem_eq = memcmp(ss->mem, s->mem, 1UL<<32);
-      //printf("%lx, %lx\n", *(uint64_t*)&s->mem[0xffffe028],  *(uint64_t*)&ss->mem[0xffffe028]);
       //std::cout << "flush completes, mem eq = " << mem_eq << ", cycle " << cycle << "\n";
       //assert(mem_eq == 0);
     }
@@ -2271,10 +1837,6 @@ int main(int argc, char **argv) {
       tb->monitor_ack = 0;
       got_monitor = false;
     }
-    if(got_putchar) {
-      tb->putchar_fifo_pop = 0;
-      got_putchar = false;
-    }
     ++cycle;
     /* HW_TOPDOWN: sweep the select; pmu_value is the select of two cycles ago */
     g_pmu_val[(cycle - 2) & 31] = tb->pmu_value;
@@ -2299,8 +1861,8 @@ int main(int argc, char **argv) {
   }
 
   if(enable_checker) {
-    int mem_eq = memcmp(globals::is_alpha ? ssa->mem : ss->mem, s->mem, 1UL<<32);
-    if(mem_eq != 0 and globals::is_alpha) {
+    int mem_eq = memcmp(ssa->mem, s->mem, 1UL<<32);
+    if(mem_eq != 0) {
       uint64_t *a = reinterpret_cast<uint64_t*>(ssa->mem);
       uint64_t *b = reinterpret_cast<uint64_t*>(s->mem);
       int shown = 0;
@@ -2311,7 +1873,7 @@ int main(int argc, char **argv) {
 	}
       }
     }
-    if(globals::is_alpha and not(g_rtl_dev.log.empty() and g_iss_dev.log.empty())) {
+    if(not(g_rtl_dev.log.empty() and g_iss_dev.log.empty())) {
       if(uc_logs_equal()) {
 	std::cout << "checker I/O equal rtl I/O (" << g_rtl_dev.log.size() << " ops)\n";
       }
@@ -2325,7 +1887,7 @@ int main(int argc, char **argv) {
     else {
       std::cout << "checker mem does not equal rtl mem\n";
       for(uint64_t p = 0; (p < (1UL<<32)) and verbose; p+=8) {
-	uint64_t t0 = *reinterpret_cast<uint64_t*>(ss->mem + p);
+	uint64_t t0 = *reinterpret_cast<uint64_t*>(ssa->mem + p);
 	uint64_t t1 = *reinterpret_cast<uint64_t*>(s->mem + p);
 	if(t0 != t1) {
 	  std::cout << "qword at " << std::hex << p << " does not match SIM "
@@ -2421,11 +1983,6 @@ int main(int argc, char **argv) {
     out << "fetch_slots = " << fetch_slots << "\n";
     out << "total_slots = " << (cycle*2) << "\n";
     out << "retire_slots = " << insns_retired << "\n";
-
-    out << "priv[0] = " << priv[0] << "\n";
-    out << "priv[1] = " << priv[1] << "\n";
-    out << "priv[2] = " << priv[2] << "\n";
-    out << "priv[3] = " << priv[3] << "\n";
 
     out << "avg load lat = "
 	<< static_cast<double>(total_load_lat)/n_logged_loads
@@ -2562,8 +2119,6 @@ int main(int argc, char **argv) {
     std::cout << "total_cycle  = " << total_cycle << "\n";
     std::cout << "total ipc    = " << static_cast<double>(total_retire) / total_cycle << "\n";
 
-    std::cout << "mmu walks    = " << count_histo(mmu_walk_lat) << "\n";
-    std::cout << "avg mmu lat  = " << avg_histo(mmu_walk_lat) << "\n";
 
     uint64_t l1i_misses = tb->l1i_cache_accesses -
       tb->l1i_cache_hits;
@@ -2649,9 +2204,9 @@ int main(int argc, char **argv) {
 
   
   munmap(s->mem, 1UL<<32);
-  munmap(ss->mem, 1UL<<32);
+  munmap(ssa->mem, 1UL<<32);
   delete s;
-  delete ss;
+  delete ssa;
   delete [] insns_delivered;
   if(pl) {
     delete pl;

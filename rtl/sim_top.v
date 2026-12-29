@@ -27,7 +27,7 @@ module sim_top();
      begin
 	//load_mem();
 	//$readmemh("/home/dsheffie/linux.mem", r_mem);
-	//$dumpfile("rv64.vcd");
+	//$dumpfile("axpcore.vcd");
 	//$dumpvars(0, sim_top);
 	//$dumpoff;
 	clk = 1'b0;

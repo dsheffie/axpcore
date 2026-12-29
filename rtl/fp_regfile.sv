@@ -1,6 +1,6 @@
 `include "machine.vh"
 
-/* FP register file (r9999 fp_regfile) : two banks by the MSB of the physical
+/* FP register file : two banks by the MSB of the physical
  * name, each with one writer so both map to LUTRAM.
  *   bank 0 (MSB 0) : FP pipe results
  *   bank 1 (MSB 1) : mem pipe results (lds / ldt, itofs / itoft)

@@ -3,8 +3,8 @@
 Today f0-f31 are arch 32-63 of one rename space.  The register file
 (`rf6r3w`) has three write ports, FP operations issue from the integer
 scheduler into pipe 0 and write back through the multiplier's port.  This
-change moves the *plumbing* to the r9999 shape : a second rename table and
-free list, an FP register file, a small FP scheduler (r9999's in-order queue,
+change moves the *plumbing* to a split shape : a second rename table and
+free list, an FP register file, a small FP scheduler (an in-order queue,
 or out of order : see Knobs) and an FP pipe that
 completes on port 2.  `alpha_fp.sv` (alpha_fpu, alpha_fdiv), the results and
 the IEEE behaviour do not change.
@@ -23,7 +23,7 @@ the IEEE behaviour do not change.
 | FP branches | resolved in the FP pipe.  A branch restarts only when mispredicted, so its ROB entry gets that address (the way not predicted) at allocation, and the pipe returns only the direction |
 | FP loads | the LSU as before; `fp_dst` travels with the request and the response, the response writes FP bank 1 |
 | FP stores | address from the int PRF, data (`fp_srcB`) from the FP regfile; STS narrows at capture as today |
-| ITOFT, ITOFS, FTOIT, FTOIS | r9999's `MEM_MOV` : through the LSU and the L1D response port, with no memory access, no dtlb check, no link break.  They may pass older stores (their own LSU class) and free their slot at issue.  This needs the age matrix (e8fc96a); a 1-bit epoch would let a reused slot look older than it is |
+| ITOFT, ITOFS, FTOIT, FTOIS | `MEM_MOV` : through the LSU and the L1D response port, with no memory access, no dtlb check, no link break.  They may pass older stores (their own LSU class) and free their slot at issue.  This needs the age matrix (e8fc96a); a 1-bit epoch would let a reused slot look older than it is |
 | mt/mf_fpcr | MTFPCR is serializing, so FPCR only changes with nothing else in flight, and it restarts at the pc+4 its ROB entry was allocated with.  MFFPCR is not serializing; it issues after every older FP op has |
 | PALshadow | stay int.  Internally arch 32-39 (`N_ARCH_REGS` 40).  The retire port, the checker mirrors and the traces keep the old external numbers (0-31 int, 32-63 FP, 64-71 shadow), translated where they leave the ROB, so `top.cc` does not change |
 | recovery | the same one-cycle copy as the int side : RAT <- retire RAT, free list <- retire free list, on `t_rat_copy`.  FP operations already issued run to completion and write a name that is free by then, as int multiplies do; DRAIN waits for them |
@@ -45,7 +45,7 @@ bypass and scoreboard compare on the load response is qualified by `!fp_dst`.
 
 ## Results (2026-12-19, co-sim against alpha_interp)
 
-Cycles.  "in-order" is the first version, r9999's 8-entry FIFO; "OOO" is the
+Cycles.  "in-order" is the first version, an 8-entry FIFO; "OOO" is the
 tree now.
 
 | test | unified PRF | in-order | OOO, 8 entries | OOO, 4 entries |
@@ -122,7 +122,7 @@ pipe result retires with data 0.  FP loads and moves still carry theirs.
 Two defines in machine.vh, both off : the Ultra96-v2 is short of LUTs.  A big
 part (AWS) can turn both on.
 
-* `FP_OOO_SCHED` : the out-of-order scheduler; off = r9999's in-order queue
+* `FP_OOO_SCHED` : the out-of-order scheduler; off = an in-order queue
 * `FP_BYPASS` : an op picked in the cycle its source is written takes the FP
   result or FP load data from a register instead of the register file, one cycle
   sooner.  FP store data and ftoix still read the register file
@@ -158,13 +158,13 @@ are caught.
 
 ## Bypass test : tests/gen_bypass.py
 
-rv64core's generator for alpha : every producer x consumer operand x distance
+Every producer x consumer operand x distance
 x fetch alignment x late producer, 13968 int and 13440 fp cases, a few seconds
 a half.  Setup uses no bypass, so the first mismatch names its case.
 
 The head this branch starts from fails it at mull / mulq -> ldq base (and, for
 late fp loads, mulq -> ldt / lds base) : the LSU woke a memory op in the cycle
-the multiply completed, with no bypass for the value.  Fixed as in rv64core, by
+the multiply completed, with no bypass for the value.  Fixed by
 waking it a cycle later (r_mul_complete), when it reads the PRF.
 
 Checked by breaking one bypass or wakeup at a time, 54 in all, with and
